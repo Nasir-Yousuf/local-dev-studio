@@ -109,3 +109,13 @@ Executed in **Windows Sandbox** or clean Windows 10/11 VM before every beta/stab
 - Integration tests **never** touch `C:\laragon\`, `C:\xampp\`, `C:\LocalDev\`, or `%WINDIR%\System32\drivers\etc\hosts` (except explicit VM/Sandbox Layer 5 tests).
 - All automated tests use unique temporary directories under the system temp folder (or configured `LOCALDEV_TEST_ROOT`) and high ephemeral loopback ports.
 - Any test verifying crash recovery runs strictly on a disposable test-created MySQL data directory.
+
+## 5. Toolchain Verification Policy (GNU vs. MSVC)
+
+- Initial pure-crate unit and Win32 tests for `localdev-core` and `localdev-win` were run on `stable-x86_64-pc-windows-gnu` while Visual Studio C++ Build Tools were absent on the workstation. **GNU-only runs are historical/logic verification only.**
+- **Native Tauri 2 build, launch, single-instance, CSP, and live IPC verification MUST run on `stable-x86_64-pc-windows-msvc`** once MSVC Build Tools and Windows 10/11 SDK are installed (see [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md)).
+- Do not mark a desktop phase complete based solely on mocked tests or GNU-only compilation.
+
+- Integration tests **never** touch `C:\laragon\`, `C:\xampp\`, `C:\LocalDev\`, or `%WINDIR%\System32\drivers\etc\hosts` (except explicit VM/Sandbox Layer 5 tests).
+- All automated tests use unique temporary directories under the system temp folder (or configured `LOCALDEV_TEST_ROOT`) and high ephemeral loopback ports.
+- Any test verifying crash recovery runs strictly on a disposable test-created MySQL data directory.

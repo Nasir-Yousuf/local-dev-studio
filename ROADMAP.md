@@ -43,10 +43,13 @@ flowchart LR
   - [x] `crates/localdev-win`: WebView2 & VC++ Redistributable checks, Rust MSVC & VS C++ Build Tools detector with official Microsoft link (OQ-8), disk space & write probe, `GetExtendedTcpTable` read-only port conflict detector with `8080`/`3307` suggestions (OQ-5), Windows Credential Manager wrapper (**6/6 real Win32 tests passing, clippy clean**).
   - [x] React 19 + TypeScript + Vite + Tailwind v4 compact UI shell (Doctor, Port Conflicts with confirmation modal, App Logs, Settings) (**typecheck clean, 2/2 Vitest tests passing, production build succeeded**).
   - [x] `src-tauri/` scaffolded with strict CSP, minimal capability ACLs, single-instance guard, allow-listed external URL opener, and typed IPC handlers (JSON configs validated).
-- **Remaining / Blocked on Host Prerequisite:**
-  - [ ] Install **Visual Studio C++ Build Tools (Desktop development with C++)** + Windows 10/11 SDK on this workstation (OQ-8), switch default to `stable-x86_64-pc-windows-msvc`, add app icon assets, include `src-tauri` in root `Cargo.toml` workspace `members`, and run `npm run tauri dev` to verify the compiled desktop binary end-to-end.
-  - [ ] Add `localdev-win` owner-only NTFS DACL temp-file helper (can be completed right before MySQL `--defaults-extra-file` in Phase 3E).
-  - [ ] Review `npm audit` findings in frontend dev dependencies (e.g., `esbuild`/`vitest`) before Phase 7.
+  - [x] Windows application icons generated and wired into `tauri.conf.json` (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, multi-frame `icon.ico`).
+  - [x] All 8 `npm audit` dev-dependency vulnerabilities resolved (`vitest` → `5.1.2`, `jsdom` → `31.3.0`; **0 vulnerabilities**).
+  - [x] Rust workspace formatting verified (`cargo fmt --all -- --check` clean).
+- **Remaining / Blocked on Host Prerequisite (see [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md)):**
+  - [ ] Install **Visual Studio C++ Build Tools (Desktop development with C++)** + Windows 10/11 SDK on this workstation (OQ-8). Reinspection on 2026-12-28 confirmed `vswhere.exe`, `cl.exe`, `link.exe`, and SDK `Include`/`Lib`/`bin` are still missing (`cargo +stable-x86_64-pc-windows-msvc check -p localdev-core` fails with `linker 'link.exe' not found`).
+  - [ ] Switch default to `stable-x86_64-pc-windows-msvc`, add `"src-tauri"` to root `Cargo.toml` workspace `members`, build natively, launch the desktop window, and run live IPC/Laragon-coexistence/single-instance smoke tests.
+  - [ ] Add `localdev-win` owner-only NTFS DACL temp-file helper (paired with MySQL `--defaults-extra-file` in Phase 3E).
 - **Exit Gate:** Native MSVC `src-tauri` binary compiles, opens cleanly, Doctor displays live WebView2/VC++/MSVC/Laragon port conflicts (`80`/`3306`/`8000`) inside WebView2, and redaction + settings persistence work end-to-end in the desktop window.
 
 ---

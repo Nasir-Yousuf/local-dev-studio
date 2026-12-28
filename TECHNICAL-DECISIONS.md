@@ -16,7 +16,7 @@ Each Architecture Decision Record documents the **context**, **decision**, **tra
   - Tauri 2 treats MSVC as a first-class Windows target. Under MSVC, `WebView2LoaderStatic.lib` is linked statically into the `.exe`.
   - Under GNU/MinGW, `WebView2Loader.dll` must be dynamically shipped alongside every build and frequently causes startup crashes during development and packaging.
   - Native Windows crate linking (`windows-sys`, `rusqlite` bundled C build, NSIS) is far more reliable on MSVC.
-- **Consequence:** Before Phase 1 compilation begins, verify/complete Visual Studio Build Tools with the C++ workload and switch default toolchain to `stable-x86_64-pc-windows-msvc`.
+- **Consequence:** Before Phase 1 native Tauri compilation can succeed, install Visual Studio Build Tools 2022 with the **Desktop development with C++** workload and Windows 10/11 SDK, then switch default toolchain to `stable-x86_64-pc-windows-msvc`. Reinspection on 2026-12-28 confirmed `link.exe` is still absent (`cargo +stable-x86_64-pc-windows-msvc check -p localdev-core` failed with `error: linker 'link.exe' not found`). GNU-only crate tests (`localdev-core`, `localdev-win`) are retained as logic/Win32 verification only — not native Tauri verification.
 
 ---
 
