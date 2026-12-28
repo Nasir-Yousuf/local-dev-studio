@@ -14,7 +14,9 @@ pub enum ComposerError {
     #[error("Composer installation '{0}' not found.")]
     NotFound(String),
 
-    #[error("Composer installation '{0}' already exists. Existing installations are never overwritten.")]
+    #[error(
+        "Composer installation '{0}' already exists. Existing installations are never overwritten."
+    )]
     AlreadyExists(String),
 
     #[error("Invalid or corrupted PHAR file: {0}")]

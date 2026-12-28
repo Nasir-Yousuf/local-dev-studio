@@ -19,8 +19,14 @@ pub struct ComposerConfigUpdateResult {
 
 fn validate_url_without_credentials(url: &str, require_https: bool) -> Result<(), ComposerError> {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
-        return Err(ComposerError::Validation("URL cannot be empty or contain control characters.".into()));
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err(ComposerError::Validation(
+            "URL cannot be empty or contain control characters.".into(),
+        ));
     }
     let after_scheme = if let Some(r) = trimmed.strip_prefix("https://") {
         r
@@ -29,7 +35,11 @@ fn validate_url_without_credentials(url: &str, require_https: bool) -> Result<()
     } else {
         return Err(ComposerError::Validation(format!(
             "Invalid URL scheme in '{trimmed}' ({}).",
-            if require_https { "https:// required" } else { "http:// or https:// required" }
+            if require_https {
+                "https:// required"
+            } else {
+                "http:// or https:// required"
+            }
         )));
     };
     let authority = after_scheme.split('/').next().unwrap_or("");
@@ -81,7 +91,9 @@ pub fn managed_composer_config_path(paths: &StoragePaths) -> PathBuf {
 
 /// Reads LocalDev's isolated Composer config (`<DataRoot>\config\composer\config.json`).
 /// Never reads or mutates `%APPDATA%\Composer\`.
-pub fn read_managed_composer_config(paths: &StoragePaths) -> Result<ComposerConfigSettings, ComposerError> {
+pub fn read_managed_composer_config(
+    paths: &StoragePaths,
+) -> Result<ComposerConfigSettings, ComposerError> {
     let path = managed_composer_config_path(paths);
     if !path.is_file() {
         return Ok(ComposerConfigSettings::default());
@@ -90,8 +102,9 @@ pub fn read_managed_composer_config(paths: &StoragePaths) -> Result<ComposerConf
         path: path.display().to_string(),
         source,
     })?;
-    let parsed: ComposerConfigSettings = serde_json::from_str(&raw)
-        .map_err(|e| ComposerError::Validation(format!("Invalid managed composer config.json: {e}")))?;
+    let parsed: ComposerConfigSettings = serde_json::from_str(&raw).map_err(|e| {
+        ComposerError::Validation(format!("Invalid managed composer config.json: {e}"))
+    })?;
     Ok(parsed)
 }
 
@@ -152,10 +165,11 @@ pub fn write_managed_composer_config(
             path: tmp.display().to_string(),
             source,
         })?;
-        f.write_all(payload.as_bytes()).map_err(|source| ComposerError::Io {
-            path: tmp.display().to_string(),
-            source,
-        })?;
+        f.write_all(payload.as_bytes())
+            .map_err(|source| ComposerError::Io {
+                path: tmp.display().to_string(),
+                source,
+            })?;
         f.sync_all().map_err(|source| ComposerError::Io {
             path: tmp.display().to_string(),
             source,
