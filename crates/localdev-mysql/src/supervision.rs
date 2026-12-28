@@ -332,9 +332,17 @@ pub async fn stop_managed_mysql(
             return Ok(diag.summary);
         }
         if tokio::time::Instant::now() >= deadline {
+            let pid_info = diag
+                .summary
+                .identity
+                .as_ref()
+                .map(|i| format!("pid={} alive={}", i.pid, localdev_win::is_pid_alive(i.pid)))
+                .unwrap_or_else(|| "pid=none".into());
+            let port_free = std::net::TcpListener::bind((host.as_str(), port)).is_ok();
             return Err(MysqlError::OperationFailed(format!(
-                "MySQL graceful shutdown timed out after {}s. Data directory preserved; do NOT force-kill unless recovery is required.",
-                graceful_timeout.as_secs()
+                "MySQL graceful shutdown timed out after {}s (state={:?}, {pid_info}, port_free={port_free}). Data directory preserved; do NOT force-kill unless recovery is required.",
+                graceful_timeout.as_secs(),
+                diag.summary.state,
             )));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
