@@ -57,6 +57,9 @@ interface MysqlManagerSectionProps {
   onLoadLogs: (instanceId: string) => void;
 }
 
+const MAX_MYSQL_USERNAME_LEN = 32;
+const MYSQL_IDENTIFIER_RE = /^[A-Za-z0-9_]+$/;
+
 function StateBadge({ state }: { state: MysqlState }) {
   const cls =
     state === "Healthy" || state === "Installed" || state === "Configured"
@@ -464,10 +467,11 @@ export function MysqlManagerSection({
               <div className="flex flex-wrap items-center gap-1.5">
                 <input
                   type="text"
-                  placeholder="app_user"
+                  placeholder="app_user (max 32)"
+                  maxLength={MAX_MYSQL_USERNAME_LEN}
                   value={newUserName}
                   onChange={(e) => setNewUserName(e.target.value)}
-                  className="w-32 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                  className="w-36 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
                 />
                 <select
                   value={newUserHost}
@@ -487,7 +491,13 @@ export function MysqlManagerSection({
                 />
                 <button
                   type="button"
-                  disabled={busy || !newUserName.trim() || newUserPw.length < 8}
+                  disabled={
+                    busy ||
+                    !newUserName.trim() ||
+                    newUserName.trim().length > MAX_MYSQL_USERNAME_LEN ||
+                    !MYSQL_IDENTIFIER_RE.test(newUserName.trim()) ||
+                    newUserPw.length < 8
+                  }
                   onClick={() => {
                     onCreateUser(activeInst.id, newUserName.trim(), newUserHost, newUserPw);
                     setNewUserName("");
