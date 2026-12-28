@@ -21,3 +21,8 @@ tokio-util.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 uuid.workspace = true
+
+[[bin]]
+name = "proc-fixture"
+path = "tests/fixture/main.rs"
+test = false
