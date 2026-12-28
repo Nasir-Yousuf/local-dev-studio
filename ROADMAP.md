@@ -96,15 +96,19 @@ flowchart LR
 
 ---
 
-## Phase 5 — Laravel Project Manager
+## Phase 5 — Laravel Project Manager *(Automated Complete — Live Packagist & `OQ-4.4` Gated)*
 - **Goal:** Complete day-to-day Laravel developer workflow.
-- **Deliverables:**
-  - `localdev-laravel` crate: scaffold Laravel 12/13 (empty-folder guard), read-only import of existing projects, unregister (never deletes files/DB).
-  - Line-preserving `.env` editor with timestamped backup and secret masking.
-  - Curated typed Artisan runner (`key:generate`, `migrate`, `migrate:status`, `db:seed` with confirmation, cache clears, `route:list`, `storage:link`, `about`) using project-specific PHP.
-  - One-click DB + least-privilege user provisioning wired into `.env` (with user preview/approval).
-  - Dual serve modes: Apache VirtualHost (default/recommended) and built-in `php artisan serve` (with Windows single-threaded note).
-- **Exit Gate:** Real E2E test creates a brand-new Laravel project, provisions MySQL DB, migrates, configures `*.test`, and serves `HTTP 200` with verified DB query.
+- **Completed & Verified (2026-12-29 — see [PHASE-5-VERIFICATION.md](./PHASE-5-VERIFICATION.md)):**
+  - [x] **M0:** Unified `<DataRoot>\projects` boundary & junction refusal, fail-closed Apache FastCGI & PHP/`.env` denial, Composer `env_clear()` + Job Object + cancel tokens, MySQL 8.4 32-char username limit, 13-variant `ErrorCode` sync ([PHASE-5-M0-VERIFICATION.md](./PHASE-5-M0-VERIFICATION.md)).
+  - [x] **M1:** SQLite Migration V5 (`VACUUM INTO` V4 backup, case-insensitive `canonical_root_key`), `ProjectDbRow` CRUD, concurrency-safe `TaskRegistry` + `task_list`/`task_cancel` IPC ([PHASE-5-M1-VERIFICATION.md](./PHASE-5-M1-VERIFICATION.md)).
+  - [x] **M2:** `crates/localdev-laravel` (pure Rust) — read-only discovery, semver/extension/FastCGI compatibility engine, line-preserving `.env` editor (masking/TOCTOU/backup/rollback), bounded redacted log reader ([PHASE-5-M2-VERIFICATION.md](./PHASE-5-M2-VERIFICATION.md)).
+  - [x] **M3:** Guarded project creation wrapper, allow-listed Artisan runner (`key:generate` & `db:seed` gated by explicit confirmation), scoped MySQL 8.4 provisioning with Windows Credential Manager storage ([PHASE-5-M3-VERIFICATION.md](./PHASE-5-M3-VERIFICATION.md)).
+  - [x] **M4:** `src-tauri/src/projects_ipc.rs` (22 typed IPC commands; **107** total), shared Apache VirtualHost sync, Phase 4 `.test` domain integration, narrow Open Folder & argv-only Terminal helpers ([PHASE-5-M4-VERIFICATION.md](./PHASE-5-M4-VERIFICATION.md)).
+  - [x] **M5:** Modular React `src/features/projects/` UI — dashboard, 3-step creation wizard, read-only import modal, tabbed detail view, masked `.env` editor, live `TaskDrawer` ([PHASE-5-M5-VERIFICATION.md](./PHASE-5-M5-VERIFICATION.md)).
+  - [x] **M6:** End-to-end lifecycle & canary secret scan (`src-tauri/tests/projects_e2e.rs`), full regression suite (**161 Rust passed, 0 failed, 1 ignored; 0 Clippy warnings across 12 crates; 18/18 Vitest; Vite production build; release `localdev-studio.exe` `22.95 MiB` & `localdev-helper.exe` `1.98 MiB`**).
+  - [ ] **Gated (requires separate approval):** Live Packagist `composer create-project laravel/laravel` E2E test and Phase 4 interactive Windows `hosts`/UAC smoke test (`OQ-4.4`).
+- **Deferred from Phase 5:** `php artisan serve` dual mode (shared Apache VirtualHost is the approved architecture), per-project `php.ini` copies, domain aliases, custom shell/Artisan commands, project deletion.
+- **Exit Gate:** Automated E2E, security, canary redaction, real Apache/PHP/Composer/MySQL checks, and release builds passed; live Packagist scaffold & `OQ-4.4` await explicit user approval.
 
 ---
 
