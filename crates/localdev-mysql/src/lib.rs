@@ -2,7 +2,9 @@ pub mod config;
 pub mod detect;
 pub mod error;
 pub mod instance;
+pub mod logs;
 pub mod model;
+pub mod supervision;
 
 pub use config::{
     MysqlConfigUpdateResult, apply_managed_my_ini, format_mysql_path, managed_error_log_path,
@@ -22,6 +24,7 @@ pub use instance::{
     parse_temporary_root_password, read_instance_marker, root_credential_target,
     validate_instance_id, validate_new_datadir_empty,
 };
+pub use logs::read_mysql_error_log_tail;
 pub use model::{
     BackupRecord, DEFAULT_MYSQL_BIND_ADDRESS, DEFAULT_MYSQL_GRACEFUL_TIMEOUT_SECS,
     DEFAULT_MYSQL_PORT, DatabaseCapabilities, DatabaseEngine, DatabaseInfo, DatabaseVersion,
@@ -30,4 +33,9 @@ pub use model::{
     MysqlValidationReport, OFFICIAL_MYSQL_DOCS_URL, OFFICIAL_MYSQL_DOWNLOAD_URL,
     OFFICIAL_MYSQL_LICENSE_URL, OFFICIAL_MYSQL_WINDOWS_DOCS_URL, SYSTEM_DATABASES, TableInfo,
     is_system_database,
+};
+pub use supervision::{
+    MysqlStartParams, MysqlStopParams, build_client_cnf_content, build_mysql_process_spec,
+    map_process_state, mysql_process_id, set_default_mysql_runtime, start_managed_mysql,
+    stop_managed_mysql,
 };
