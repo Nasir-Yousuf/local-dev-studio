@@ -7,10 +7,17 @@ use localdev_core::{MetadataDb, StoragePaths, VirtualHostDbRow};
 use localdev_php::PhpBuildInfo;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{managed_httpd_conf_path, run_httpd_check, validate_document_root};
+use crate::config::{
+    httpd_conf_includes_fcgid, managed_fcgid_conf_path, managed_httpd_conf_path, run_httpd_check,
+    validate_document_root,
+};
 use crate::detect::strip_verbatim_path;
 use crate::error::ApacheError;
-use crate::fastcgi::{format_apache_path, validate_fastcgi_integration};
+use crate::fastcgi::{
+    default_fcgid_max_requests, format_apache_path, render_dotenv_deny_block,
+    render_fcgid_cmd_options, render_php_deny_block, render_php_non_exec_deny_block,
+    validate_fastcgi_integration,
+};
 use crate::model::ApacheBuildInfo;
 
 const MAX_VHOST_BACKUPS: usize = 20;
@@ -182,9 +189,53 @@ fn write_atomic_vhost(target: &Path, content: &str) -> Result<(), ApacheError> {
     Ok(())
 }
 
+/// Checks whether any other enabled VirtualHost already binds the same `php-cgi.exe` path
+/// to a different `PHPRC=` directory (which would collide inside `mod_fcgid`'s process class).
+pub fn detect_fcgid_phprc_collision(
+    vhosts_dir: &Path,
+    exclude_id: &str,
+    php_cgi_apache: &str,
+    phprc_apache: &str,
+) -> Option<String> {
+    let Ok(entries) = fs::read_dir(vhosts_dir) else {
+        return None;
+    };
+    let target_cmd = format!("FcgidCmdOptions \"{php_cgi_apache}\"").to_ascii_lowercase();
+    let target_phprc = format!("PHPRC={phprc_apache}").to_ascii_lowercase();
+    let exclude_name = format!("{exclude_id}.conf");
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".conf") || name.eq_ignore_ascii_case(&exclude_name) || !path.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let lower = content.to_ascii_lowercase();
+        if !lower.contains(&target_cmd) {
+            continue;
+        }
+        // Extract PHPRC=... within that vhost file and flag mismatch.
+        if let Some(idx) = lower.find("initialenv \"phprc=") {
+            let rest = &content[idx + "InitialEnv \"PHPRC=".len()..];
+            let end = rest.find('"').unwrap_or(rest.len());
+            let found = format!("PHPRC={}", &rest[..end]).to_ascii_lowercase();
+            if found != target_phprc {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Renders a single isolated Apache `<VirtualHost>` configuration file.
 /// Enforces strict server name validation, document root boundary checks, disabled directory
-/// listings by default, and (when PHP is attached) PHP NTS x64 FastCGI wrapper directives.
+/// listings by default, fail-closed `.env`/PHP source protection (never wrapped in `<IfModule>`),
+/// and complete `FcgidCmdOptions` environment setup when PHP NTS x64 FastCGI is attached.
 /// Never modifies the Windows hosts file.
 pub fn render_vhost_conf(
     paths: &StoragePaths,
@@ -214,6 +265,7 @@ pub fn render_vhost_conf(
     } else {
         "Options -Indexes +FollowSymLinks"
     };
+    let dotenv_deny = render_dotenv_deny_block("    ");
 
     let php_block = if let Some(php) = php_info {
         let report = validate_fastcgi_integration(apache_info, fcgid_override, php);
@@ -223,28 +275,51 @@ pub fn render_vhost_conf(
         let php_cgi = report.php_cgi_exe.ok_or_else(|| {
             ApacheError::FastCgiIncompatible("Validated PHP FastCGI executable missing.".into())
         })?;
-        let php_cgi_apache = format_apache_path(Path::new(&php_cgi))?;
+        let php_cgi_path = Path::new(&php_cgi);
+        let php_cgi_apache = format_apache_path(php_cgi_path)?;
+        let php_dir_apache = php_cgi_path
+            .parent()
+            .ok_or_else(|| ApacheError::FastCgiIncompatible("Invalid php-cgi.exe parent.".into()))
+            .and_then(format_apache_path)?;
         let ini_dir = php
             .managed_ini
             .as_deref()
             .or(php.loaded_ini.as_deref())
             .and_then(|p| Path::new(p).parent())
-            .or_else(|| Path::new(&php.executable_path).parent());
-        let cmd_opts = if let Some(dir) = ini_dir {
-            let phprc = format_apache_path(dir)?;
-            format!("    FcgidCmdOptions \"{php_cgi_apache}\" InitialEnv \"PHPRC={phprc}\"\r\n")
-        } else {
-            String::new()
-        };
+            .or_else(|| Path::new(&php.executable_path).parent())
+            .ok_or_else(|| ApacheError::FastCgiIncompatible("Invalid PHPRC directory.".into()))?;
+        let phprc_apache = format_apache_path(ini_dir)?;
+
+        if let Some(conflict_file) = detect_fcgid_phprc_collision(
+            &paths.config_apache_vhosts_dir(),
+            &valid_id,
+            &php_cgi_apache,
+            &phprc_apache,
+        ) {
+            return Err(ApacheError::FastCgiIncompatible(format!(
+                "PHPRC collision: '{conflict_file}' already binds '{php_cgi_apache}' to a different PHPRC directory. \
+                 Use a shared php.ini per PHP runtime."
+            )));
+        }
+
+        let cmd_opts = render_fcgid_cmd_options(
+            &php_cgi_apache,
+            &php_dir_apache,
+            &phprc_apache,
+            default_fcgid_max_requests(),
+        )?;
+        let non_exec_deny = render_php_non_exec_deny_block("    ");
+        // Deliberately NOT wrapped in `<IfModule fcgid_module>`: fail closed during `httpd.exe -t`
+        // if mod_fcgid is not loaded rather than silently serving `.php` files as plaintext.
         format!(
-            "\r\n    <IfModule fcgid_module>\r\n\
+            "\r\n{non_exec_deny}\
              {cmd_opts}\
-                 <FilesMatch \"\\.php$\">\r\n\
+                 <FilesMatch \"\\.(?i:php[0-9]?|phtml)$\">\r\n\
                      SetHandler fcgid-script\r\n\
                      Options +ExecCGI\r\n\
                      FcgidWrapper \"{php_cgi_apache}\" .php\r\n\
-                 </FilesMatch>\r\n\
-             </IfModule>\r\n"
+                     FcgidWrapper \"{php_cgi_apache}\" .phtml\r\n\
+                 </FilesMatch>\r\n"
         )
     } else if spec.php_runtime_id.is_some() {
         return Err(ApacheError::FastCgiIncompatible(
@@ -252,12 +327,16 @@ pub fn render_vhost_conf(
                 .into(),
         ));
     } else {
-        String::new()
+        // Static-only VirtualHost: fail closed so PHP files can never be served as plaintext.
+        format!(
+            "\r\n    # Static-only VirtualHost: deny PHP source files.\r\n{}",
+            render_php_deny_block("    ")
+        )
     };
 
     let conf = format!(
         "# Managed by LocalDev Studio — VirtualHost '{valid_id}'\r\n\
-         # Windows hosts file is NOT modified by LocalDev Studio in Phase 3F.\r\n\
+         # Windows hosts file is NOT modified by LocalDev Studio.\r\n\
          <VirtualHost *:{port}>\r\n\
              ServerName {server_name}\r\n\
              DocumentRoot \"{doc_root_apache}\"\r\n\
@@ -266,6 +345,7 @@ pub fn render_vhost_conf(
                  AllowOverride {allow_override}\r\n\
                  Require all granted\r\n\
              </Directory>\r\n\
+         {dotenv_deny}\
              ErrorLog \"{logs_dir}/vhost-{valid_id}-error.log\"\r\n\
              CustomLog \"{logs_dir}/vhost-{valid_id}-access.log\" common\r\n\
          {php_block}\
@@ -315,6 +395,17 @@ pub fn upsert_virtual_host(
     fcgid_override: Option<&Path>,
 ) -> Result<VirtualHostApplyResult, ApacheError> {
     paths.ensure_layout()?;
+    let main_conf = managed_httpd_conf_path(paths);
+    if spec.enabled && spec.php_runtime_id.is_some() {
+        let fcgid_conf = managed_fcgid_conf_path(paths);
+        if !fcgid_conf.is_file() || !httpd_conf_includes_fcgid(&main_conf) {
+            return Err(ApacheError::FastCgiIncompatible(
+                "Apache FastCGI (fcgid.conf) must be enabled and included in httpd.conf before enabling a PHP VirtualHost. \
+                 Enable FastCGI in Apache settings with a managed PHP NTS x64 runtime first."
+                    .into(),
+            ));
+        }
+    }
     let (rendered, canon_doc) =
         render_vhost_conf(paths, spec, apache_info, php_info, fcgid_override)?;
     let valid_id = validate_vhost_id(&spec.id)?;
@@ -344,7 +435,6 @@ pub fn upsert_virtual_host(
         let _ = fs::remove_file(opposite_path);
     }
 
-    let main_conf = managed_httpd_conf_path(paths);
     let validation = validate_against_main_httpd(apache_info, &main_conf);
     let (val_t, val_s) = match validation {
         Ok(pair) => pair,
@@ -416,6 +506,17 @@ pub fn set_virtual_host_enabled(
             "VirtualHost config file missing: {}",
             from_path.display()
         )));
+    }
+
+    if enabled && existing.php_runtime_id.is_some() {
+        let main_conf = managed_httpd_conf_path(paths);
+        let fcgid_conf = managed_fcgid_conf_path(paths);
+        if !fcgid_conf.is_file() || !httpd_conf_includes_fcgid(&main_conf) {
+            return Err(ApacheError::FastCgiIncompatible(
+                "Cannot enable PHP VirtualHost because fcgid.conf is missing or not included in httpd.conf."
+                    .into(),
+            ));
+        }
     }
 
     let backup = backup_vhost_file(paths, &valid_id, &from_path)?;

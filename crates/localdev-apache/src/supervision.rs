@@ -8,7 +8,7 @@ use localdev_process::{
 };
 use localdev_runtime::{RuntimeKind, list_registered_runtimes};
 
-use crate::config::run_httpd_check;
+use crate::config::{find_enabled_php_vhosts_in_dir, httpd_conf_includes_fcgid, run_httpd_check};
 use crate::detect::strip_verbatim_path;
 use crate::error::ApacheError;
 use crate::model::{ApacheBuildInfo, ApacheState};
@@ -123,8 +123,9 @@ pub fn set_default_apache(
     Ok(settings.default_apache_runtime_id)
 }
 
-/// Validates config with `httpd.exe -t`, (re-)registers Apache with `ProcessManager`,
-/// and starts it. Never kills external processes holding the port.
+/// Validates FastCGI fail-closed consistency and config syntax with `httpd.exe -t`,
+/// (re-)registers Apache with `ProcessManager`, and starts it. Never kills external processes
+/// holding the port.
 pub async fn start_managed_apache(
     manager: &ProcessManager,
     apache_info: &ApacheBuildInfo,
@@ -132,6 +133,17 @@ pub async fn start_managed_apache(
     bind_address: &str,
     port: u16,
 ) -> Result<ProcessSummary, ApacheError> {
+    if let Some(vhosts_dir) = conf_path.parent().map(|p| p.join("vhosts")) {
+        let php_vhosts = find_enabled_php_vhosts_in_dir(&vhosts_dir);
+        if !php_vhosts.is_empty() && !httpd_conf_includes_fcgid(conf_path) {
+            return Err(ApacheError::FastCgiIncompatible(format!(
+                "Refused to start Apache: PHP-enabled VirtualHost(s) ({}) are active, \
+                 but httpd.conf does not include fcgid.conf.",
+                php_vhosts.join(", ")
+            )));
+        }
+    }
+
     // Preflight config check before starting.
     let (ok, output) = run_httpd_check(Path::new(&apache_info.httpd_exe), conf_path, "-t")?;
     if !ok {

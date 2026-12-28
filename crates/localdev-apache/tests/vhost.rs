@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use localdev_apache::{
     APACHE_PROCESS_ID, ApacheConfigSettings, ApacheError, VirtualHostSpec,
-    apply_managed_apache_config, ensure_default_web_assets, list_virtual_hosts,
-    managed_httpd_conf_path, probe_apache_installation, remove_virtual_host, render_vhost_conf,
-    set_virtual_host_enabled, start_managed_apache, upsert_virtual_host, validate_server_name,
-    validate_vhost_id, vhost_conf_path,
+    apply_managed_apache_config, detect_fcgid_phprc_collision, ensure_default_web_assets,
+    find_enabled_php_vhosts, httpd_conf_includes_fcgid, list_virtual_hosts,
+    managed_httpd_conf_path, probe_apache_installation, remove_virtual_host,
+    render_fcgid_cmd_options, render_vhost_conf, set_virtual_host_enabled, start_managed_apache,
+    upsert_virtual_host, validate_server_name, validate_vhost_id, vhost_conf_path,
 };
 use localdev_core::{MetadataDb, SecretRedactor, StoragePaths};
 use localdev_php::detect_external_php_installations;
@@ -299,4 +300,161 @@ async fn real_apache_multiple_vhosts_lifecycle_rollback_and_http_serving() {
         fs::read_to_string(site_b_dir.join("index.html")).unwrap(),
         "BETA_VHOST_OK"
     );
+}
+
+#[test]
+fn fastcgi_cmd_options_includes_full_env_and_detects_phprc_collision() {
+    let (_tmp, paths, _) = setup_env();
+    let opts = render_fcgid_cmd_options(
+        "C:/LocalDev/runtimes/php/php-8.4/php-cgi.exe",
+        "C:/LocalDev/runtimes/php/php-8.4",
+        "C:/LocalDev/config/php/php-8.4",
+        1000,
+    )
+    .unwrap();
+    for required in [
+        "InitialEnv \"PATH=C:/LocalDev/runtimes/php/php-8.4;",
+        "InitialEnv \"SystemRoot=",
+        "InitialEnv \"SystemDrive=",
+        "InitialEnv \"TEMP=",
+        "InitialEnv \"TMP=",
+        "InitialEnv \"windir=",
+        "InitialEnv \"PHPRC=C:/LocalDev/config/php/php-8.4\"",
+        "InitialEnv \"PHP_FCGI_MAX_REQUESTS=1000\"",
+    ] {
+        assert!(opts.contains(required), "Missing {required} in:\n{opts}");
+    }
+
+    let vhosts_dir = paths.config_apache_vhosts_dir();
+    fs::write(vhosts_dir.join("proj-a.conf"), &opts).unwrap();
+    // Same (php-cgi.exe, PHPRC) pair is allowed (shared php.ini per runtime).
+    assert!(
+        detect_fcgid_phprc_collision(
+            &vhosts_dir,
+            "proj-b",
+            "C:/LocalDev/runtimes/php/php-8.4/php-cgi.exe",
+            "C:/LocalDev/config/php/php-8.4",
+        )
+        .is_none()
+    );
+    // Different PHPRC for same php-cgi.exe collides and must be rejected!
+    assert_eq!(
+        detect_fcgid_phprc_collision(
+            &vhosts_dir,
+            "proj-b",
+            "C:/LocalDev/runtimes/php/php-8.4/php-cgi.exe",
+            "C:/LocalDev/config/php/other-ini",
+        ),
+        Some("proj-a.conf".into())
+    );
+}
+
+#[tokio::test]
+async fn real_apache_fail_closed_denies_php_and_env_plaintext_without_fastcgi() {
+    let Some(apache_root) = find_host_apache_root() else {
+        eprintln!("No host Apache found; skipping fail-closed Apache HTTP test.");
+        return;
+    };
+
+    let (_tmp, paths, db) = setup_env();
+    let apache_info = probe_apache_installation(
+        &apache_root,
+        false,
+        Some("host-apache-fc".into()),
+        "host-readonly",
+    )
+    .unwrap();
+    let doc_default = ensure_default_web_assets(&paths).unwrap();
+    let port = pick_free_port();
+
+    let mut cfg = ApacheConfigSettings::default_for_root(doc_default.display().to_string());
+    cfg.port = port;
+    cfg.server_name = "localhost".into();
+    cfg.directory_index = "index.html".into();
+    cfg.fastcgi_enabled = false;
+    apply_managed_apache_config(&paths, &apache_info, &cfg, None).unwrap();
+
+    // Verify rendered httpd.conf never wraps PHP protection in `<IfModule>`.
+    let main_conf = managed_httpd_conf_path(&paths);
+    let main_text = fs::read_to_string(&main_conf).unwrap();
+    assert!(!httpd_conf_includes_fcgid(&main_conf));
+    assert!(main_text.contains("Require all denied"));
+    assert!(!main_text.contains("<IfModule fcgid_module>"));
+
+    // Place a static file, a PHP file with secret marker, and a `.env` file in a vhost docroot.
+    let site_dir = paths.default_projects_dir().join("static-site").join("public");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::write(site_dir.join("index.html"), "STATIC_OK").unwrap();
+    fs::write(site_dir.join("secret.php"), "<?php echo 'PHP_SECRET_CANARY_42';").unwrap();
+    fs::write(site_dir.join(".env"), "DB_PASSWORD=ENV_SECRET_CANARY_99\n").unwrap();
+
+    let spec = VirtualHostSpec {
+        id: "static-site".into(),
+        project_id: None,
+        server_name: "static-site.test".into(),
+        document_root: site_dir.display().to_string(),
+        port,
+        php_runtime_id: None,
+        allow_override: "All".into(),
+        enable_directory_listing: false,
+        enabled: true,
+    };
+    upsert_virtual_host(&paths, &db, &apache_info, &spec, None, None).unwrap();
+
+    // Start real Apache and assert static=200, .php=403 (NO plaintext!), .env=403 (NO plaintext!).
+    let mgr = ProcessManager::new(SecretRedactor::new());
+    start_managed_apache(&mgr, &apache_info, &main_conf, "127.0.0.1", port)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Ok(d) = mgr.diagnostics(APACHE_PROCESS_ID).await
+            && d.summary.state == ProcessState::Healthy
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Apache failed to become Healthy");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let ok_static = http_get_host(port, "static-site.test", "/index.html");
+    let deny_php = http_get_host(port, "static-site.test", "/secret.php");
+    let deny_env = http_get_host(port, "static-site.test", "/.env");
+    let _ = mgr.stop(APACHE_PROCESS_ID).await;
+
+    assert!(ok_static.contains("200 OK"), "static: {ok_static}");
+    assert!(ok_static.contains("STATIC_OK"), "static: {ok_static}");
+    assert!(deny_php.contains("403 Forbidden"), "php must be 403: {deny_php}");
+    assert!(!deny_php.contains("PHP_SECRET_CANARY_42"), "PHP source leaked!");
+    assert!(!deny_php.contains("<?php"), "PHP tag leaked!");
+    assert!(deny_env.contains("403 Forbidden"), ".env must be 403: {deny_env}");
+    assert!(!deny_env.contains("ENV_SECRET_CANARY_99"), ".env leaked!");
+
+    // Refuses disabling FastCGI when an enabled PHP vhost exists, and refuses starting Apache
+    // when a PHP vhost exists without `fcgid.conf` included in `httpd.conf`.
+    let rogue_php_vhost = paths.config_apache_vhosts_dir().join("php-app.conf");
+    fs::write(
+        &rogue_php_vhost,
+        "<VirtualHost *:8080>\r\n    ServerName php-app.test\r\n    SetHandler fcgid-script\r\n    FcgidWrapper \"C:/php/php-cgi.exe\" .php\r\n</VirtualHost>\r\n",
+    )
+    .unwrap();
+    assert_eq!(find_enabled_php_vhosts(&paths), vec!["php-app.conf".to_string()]);
+    assert!(matches!(
+        apply_managed_apache_config(&paths, &apache_info, &cfg, None),
+        Err(ApacheError::FastCgiIncompatible(_))
+    ));
+    let start_err = start_managed_apache(&mgr, &apache_info, &main_conf, "127.0.0.1", port).await;
+    assert!(matches!(start_err, Err(ApacheError::FastCgiIncompatible(_))));
+    let _ = fs::remove_file(&rogue_php_vhost);
+
+    // Refuses creating a PHP-enabled VirtualHost when `fcgid.conf` is missing.
+    let php_spec = VirtualHostSpec {
+        id: "needs-php".into(),
+        php_runtime_id: Some("php-8.4".into()),
+        ..spec
+    };
+    assert!(matches!(
+        upsert_virtual_host(&paths, &db, &apache_info, &php_spec, None, None),
+        Err(ApacheError::FastCgiIncompatible(_))
+    ));
 }

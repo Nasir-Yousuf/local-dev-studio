@@ -16,7 +16,10 @@ use localdev_win::CREATE_NO_WINDOW;
 
 use crate::detect::strip_verbatim_path;
 use crate::error::ApacheError;
-use crate::fastcgi::{format_apache_path, render_fcgid_conf, validate_fastcgi_integration};
+use crate::fastcgi::{
+    format_apache_path, render_dotenv_deny_block, render_fcgid_conf, render_php_deny_block,
+    render_php_non_exec_deny_block, validate_fastcgi_integration,
+};
 use crate::model::{ApacheBuildInfo, ApacheConfigSettings, ApacheConfigUpdateResult};
 
 const MAX_CONFIG_BACKUPS: usize = 20;
@@ -49,6 +52,54 @@ pub fn managed_fcgid_conf_path(paths: &StoragePaths) -> PathBuf {
 
 pub fn managed_health_file_path(paths: &StoragePaths) -> PathBuf {
     paths.apache_run_dir().join("health.txt")
+}
+
+/// Scans an Apache `vhosts` directory for enabled `*.conf` files that require PHP FastCGI
+/// (`SetHandler fcgid-script` or `FcgidWrapper`).
+pub fn find_enabled_php_vhosts_in_dir(vhosts_dir: &Path) -> Vec<String> {
+    if !vhosts_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    if let Ok(entries) = fs::read_dir(vhosts_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".conf") || !path.is_file() {
+                continue;
+            }
+            if let Ok(content) = fs::read_to_string(&path)
+                && content.lines().any(|line| {
+                    let t = line.trim_start();
+                    !t.starts_with('#')
+                        && (t.contains("SetHandler fcgid-script") || t.contains("FcgidWrapper"))
+                })
+            {
+                hits.push(name.to_string());
+            }
+        }
+    }
+    hits.sort();
+    hits
+}
+
+pub fn find_enabled_php_vhosts(paths: &StoragePaths) -> Vec<String> {
+    find_enabled_php_vhosts_in_dir(&paths.config_apache_vhosts_dir())
+}
+
+/// Returns `true` if `httpd_conf` has an active (uncommented) `Include` referencing `fcgid.conf`.
+pub fn httpd_conf_includes_fcgid(httpd_conf: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(httpd_conf) else {
+        return false;
+    };
+    content.lines().any(|line| {
+        let t = line.trim_start();
+        !t.starts_with('#')
+            && (t.starts_with("Include ") || t.starts_with("IncludeOptional "))
+            && t.to_ascii_lowercase().contains("fcgid.conf")
+    })
 }
 
 /// Validates a candidate document root so sensitive directories (DataRoot itself, MySQL data,
@@ -201,10 +252,19 @@ pub fn render_managed_httpd_conf(
         "Options -Indexes +FollowSymLinks"
     };
 
-    let fcgid_include = match fcgid_conf_path {
-        Some(p) => format!("Include \"{}\"\r\n", format_apache_path(p)?),
-        None => String::new(),
+    let (fcgid_include, php_policy_block) = match fcgid_conf_path {
+        Some(p) => (
+            format!("Include \"{}\"\r\n", format_apache_path(p)?),
+            render_php_non_exec_deny_block(""),
+        ),
+        None => (String::new(), render_php_deny_block("")),
     };
+    let dotenv_deny = render_dotenv_deny_block("");
+    let default_vhost_php_deny = match fcgid_conf_path {
+        Some(_) => render_php_non_exec_deny_block("    "),
+        None => render_php_deny_block("    "),
+    };
+    let default_vhost_dotenv_deny = render_dotenv_deny_block("    ");
 
     // Wrap IPv6 literals in brackets for Apache `Listen`.
     let listen_addr = match settings.bind_address.parse::<IpAddr>() {
@@ -263,13 +323,18 @@ pub fn render_managed_httpd_conf(
          <Files \".ht*\">\r\n\
              Require all denied\r\n\
          </Files>\r\n\
+         {dotenv_deny}\
          \r\n\
          {fcgid_include}\
+         # Fail-closed PHP source protection (never wrapped in <IfModule>)\r\n\
+         {php_policy_block}\
          # Default VirtualHost prevents user vhosts from hijacking localhost / health probes.\r\n\
          <VirtualHost *:{port}>\r\n\
              ServerName {server_name}\r\n\
              DocumentRoot \"{doc_root}\"\r\n\
              Alias /__localdev_health \"{health_file}\"\r\n\
+         {default_vhost_dotenv_deny}\
+         {default_vhost_php_deny}\
          </VirtualHost>\r\n\
          \r\n\
          IncludeOptional \"{vhosts_dir}/*.conf\"\r\n\
@@ -413,6 +478,14 @@ pub fn apply_managed_apache_config(
         let so_path = PathBuf::from(report.fcgid_module_path.unwrap());
         Some(render_fcgid_conf(settings, php, &so_path)?)
     } else {
+        let php_vhosts = find_enabled_php_vhosts(paths);
+        if !php_vhosts.is_empty() {
+            return Err(ApacheError::FastCgiIncompatible(format!(
+                "Cannot disable Apache FastCGI while PHP-enabled VirtualHost(s) are active: {}. \
+                 Disable or switch those VirtualHosts to static mode first so PHP source cannot be exposed.",
+                php_vhosts.join(", ")
+            )));
+        }
         None
     };
 

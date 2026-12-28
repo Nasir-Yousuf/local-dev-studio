@@ -4,7 +4,84 @@ use localdev_php::PhpBuildInfo;
 
 use crate::detect::{inspect_pe_arch, strip_verbatim_path};
 use crate::error::ApacheError;
-use crate::model::{ApacheBuildInfo, ApacheConfigSettings, FastCgiValidationReport};
+use crate::model::{
+    ApacheBuildInfo, ApacheConfigSettings, DEFAULT_FCGID_MAX_REQUESTS_PER_PROCESS,
+    FastCgiValidationReport,
+};
+
+/// Matches PHP source/script extensions that must NEVER be served as plaintext HTTP responses.
+pub const PHP_SOURCE_FILES_PATTERN: &str = r"\.(?i:php[0-9]?|phtml|phps|pht|phar)$";
+/// Matches non-executable PHP source/archive variants that must stay denied even with FastCGI.
+pub const PHP_NON_EXEC_SOURCE_PATTERN: &str = r"\.(?i:phps|pht|phar)$";
+/// Matches dotenv files (`.env`, `.env.local`, `.env.backup`, etc.) that must never be exposed.
+pub const DOTENV_FILES_PATTERN: &str = r"^\.env(\..*)?$";
+
+/// Unconditional Apache deny block (never wrapped in `<IfModule>`) used to fail closed whenever
+/// PHP FastCGI is disabled, missing, or intentionally excluded from a static-only VirtualHost.
+pub fn render_php_deny_block(indent: &str) -> String {
+    format!(
+        "{indent}<FilesMatch \"{PHP_SOURCE_FILES_PATTERN}\">\r\n\
+         {indent}    Require all denied\r\n\
+         {indent}</FilesMatch>\r\n"
+    )
+}
+
+/// Unconditional deny block for non-executable PHP source/archive extensions (`.phps`, `.pht`, `.phar`).
+pub fn render_php_non_exec_deny_block(indent: &str) -> String {
+    format!(
+        "{indent}<FilesMatch \"{PHP_NON_EXEC_SOURCE_PATTERN}\">\r\n\
+         {indent}    Require all denied\r\n\
+         {indent}</FilesMatch>\r\n"
+    )
+}
+
+/// Unconditional deny block preventing exposure of Laravel `.env` files.
+pub fn render_dotenv_deny_block(indent: &str) -> String {
+    format!(
+        "{indent}<FilesMatch \"{DOTENV_FILES_PATTERN}\">\r\n\
+         {indent}    Require all denied\r\n\
+         {indent}</FilesMatch>\r\n"
+    )
+}
+
+fn resolved_windows_env_paths() -> Result<(String, String, String, String), ApacheError> {
+    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let sys_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let windir = std::env::var("windir").unwrap_or_else(|_| sys_root.clone());
+    let sys_root_apache = format_apache_path(Path::new(&sys_root))?;
+    let windir_apache = format_apache_path(Path::new(&windir))?;
+    let temp_dir = format_apache_path(&std::env::temp_dir())?;
+    let clean_drive = sys_drive.trim_end_matches(['\\', '/']).to_string();
+    Ok((sys_root_apache, clean_drive, windir_apache, temp_dir))
+}
+
+/// Renders complete `FcgidCmdOptions` for a specific `(php-cgi.exe, PHPRC)` pair so per-vhost
+/// FastCGI process classes never lose Windows baseline env vars or `PHP_FCGI_MAX_REQUESTS` parity.
+pub fn render_fcgid_cmd_options(
+    php_cgi_apache: &str,
+    php_dir_apache: &str,
+    phprc_apache: &str,
+    max_requests: u32,
+) -> Result<String, ApacheError> {
+    let (sys_root, sys_drive, windir, temp_dir) = resolved_windows_env_paths()?;
+    let eff_max = max_requests.max(1);
+    Ok(format!(
+        "    FcgidCmdOptions \"{php_cgi_apache}\" \\\r\n\
+             InitialEnv \"PATH={php_dir_apache};{sys_root}/system32;{sys_root};{sys_root}/System32/Wbem\" \\\r\n\
+             InitialEnv \"SystemRoot={sys_root}\" \\\r\n\
+             InitialEnv \"SystemDrive={sys_drive}\" \\\r\n\
+             InitialEnv \"TEMP={temp_dir}\" \\\r\n\
+             InitialEnv \"TMP={temp_dir}\" \\\r\n\
+             InitialEnv \"windir={windir}\" \\\r\n\
+             InitialEnv \"PHPRC={phprc_apache}\" \\\r\n\
+             InitialEnv \"PHP_FCGI_MAX_REQUESTS={eff_max}\"\r\n"
+    ))
+}
+
+/// Resolves the default `FcgidMaxRequestsPerProcess` for parity in per-vhost `FcgidCmdOptions`.
+pub fn default_fcgid_max_requests() -> u32 {
+    DEFAULT_FCGID_MAX_REQUESTS_PER_PROCESS
+}
 
 /// Converts a Windows path into an Apache-safe forward-slash string and rejects injection chars.
 pub fn format_apache_path(path: &Path) -> Result<String, ApacheError> {
@@ -213,39 +290,42 @@ pub fn render_fcgid_conf(
     let php_dir_apache = format_apache_path(php_dir)?;
     let php_cgi_apache = format_apache_path(Path::new(php_cgi_str))?;
     let phprc_apache = format_apache_path(ini_dir)?;
-    let temp_dir = format_apache_path(&std::env::temp_dir())?;
+    let (sys_root, sys_drive, windir, temp_dir) = resolved_windows_env_paths()?;
+    let non_exec_deny = render_php_non_exec_deny_block("    ");
 
     // Maintain parity between Apache and PHP recycling limits to avoid HTTP 500 errors.
     let max_req = settings.fcgid_max_requests_per_process;
 
+    // Deliberately NOT wrapped in `<IfModule fcgid_module>`: fail closed during `httpd.exe -t`
+    // if `mod_fcgid.so` cannot be loaded instead of silently exposing PHP source as plaintext.
     Ok(format!(
         "# Managed by LocalDev Studio — PHP NTS FastCGI (mod_fcgid)\r\n\
          # Do not edit manually; put custom overrides in config/apache/custom/.\r\n\
          LoadModule fcgid_module \"{fcgid_apache}\"\r\n\
          \r\n\
-         <IfModule fcgid_module>\r\n\
-             FcgidInitialEnv PATH \"{php_dir_apache};C:/Windows/system32;C:/Windows;C:/Windows/System32/Wbem\"\r\n\
-             FcgidInitialEnv SystemRoot \"C:/Windows\"\r\n\
-             FcgidInitialEnv SystemDrive \"C:\"\r\n\
-             FcgidInitialEnv TEMP \"{temp_dir}\"\r\n\
-             FcgidInitialEnv TMP \"{temp_dir}\"\r\n\
-             FcgidInitialEnv windir \"C:/Windows\"\r\n\
-             FcgidInitialEnv PHPRC \"{phprc_apache}\"\r\n\
-             FcgidInitialEnv PHP_FCGI_MAX_REQUESTS {max_req}\r\n\
+         FcgidInitialEnv PATH \"{php_dir_apache};{sys_root}/system32;{sys_root};{sys_root}/System32/Wbem\"\r\n\
+         FcgidInitialEnv SystemRoot \"{sys_root}\"\r\n\
+         FcgidInitialEnv SystemDrive \"{sys_drive}\"\r\n\
+         FcgidInitialEnv TEMP \"{temp_dir}\"\r\n\
+         FcgidInitialEnv TMP \"{temp_dir}\"\r\n\
+         FcgidInitialEnv windir \"{windir}\"\r\n\
+         FcgidInitialEnv PHPRC \"{phprc_apache}\"\r\n\
+         FcgidInitialEnv PHP_FCGI_MAX_REQUESTS {max_req}\r\n\
          \r\n\
-             FcgidMaxProcesses {max_proc}\r\n\
-             FcgidMaxProcessesPerClass {max_per_class}\r\n\
-             FcgidMaxRequestsPerProcess {max_req}\r\n\
-             FcgidMaxRequestLen {max_len}\r\n\
-             FcgidIOTimeout {io_timeout}\r\n\
-             FcgidConnectTimeout {conn_timeout}\r\n\
+         FcgidMaxProcesses {max_proc}\r\n\
+         FcgidMaxProcessesPerClass {max_per_class}\r\n\
+         FcgidMaxRequestsPerProcess {max_req}\r\n\
+         FcgidMaxRequestLen {max_len}\r\n\
+         FcgidIOTimeout {io_timeout}\r\n\
+         FcgidConnectTimeout {conn_timeout}\r\n\
          \r\n\
-             <FilesMatch \"\\.php$\">\r\n\
-                 SetHandler fcgid-script\r\n\
-                 Options +ExecCGI\r\n\
-                 FcgidWrapper \"{php_cgi_apache}\" .php\r\n\
-             </FilesMatch>\r\n\
-         </IfModule>\r\n",
+         {non_exec_deny}\
+         <FilesMatch \"\\.(?i:php[0-9]?|phtml)$\">\r\n\
+             SetHandler fcgid-script\r\n\
+             Options +ExecCGI\r\n\
+             FcgidWrapper \"{php_cgi_apache}\" .php\r\n\
+             FcgidWrapper \"{php_cgi_apache}\" .phtml\r\n\
+         </FilesMatch>\r\n",
         max_proc = settings.fcgid_max_processes,
         max_per_class = settings.fcgid_max_processes_per_class,
         max_len = settings.fcgid_max_request_len,
