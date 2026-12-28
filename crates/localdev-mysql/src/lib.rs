@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod backup;
 pub mod config;
 pub mod connection;
 pub mod detect;
@@ -12,6 +13,10 @@ pub use admin::{
     create_database, create_user, delete_user, drop_database, grant_database_privileges,
     list_databases, list_tables, list_users, update_user_password, validate_mysql_host,
     validate_sql_identifier,
+};
+pub use backup::{
+    MysqlBackupParams, MysqlRestoreParams, create_mysql_backup, list_mysql_backups,
+    managed_instance_backups_dir, restore_mysql_backup, verify_dump_completion_marker,
 };
 pub use config::{
     MysqlConfigUpdateResult, apply_managed_my_ini, format_mysql_path, managed_error_log_path,
