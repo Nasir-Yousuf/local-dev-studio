@@ -35,6 +35,8 @@ pub struct AppSettings {
     pub auto_start_mysql: bool,
     pub theme: ThemePreference,
     pub default_php_runtime_id: Option<String>,
+    #[serde(default)]
+    pub default_composer_runtime_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -49,6 +51,7 @@ impl Default for AppSettings {
             auto_start_mysql: false,
             theme: ThemePreference::System,
             default_php_runtime_id: None,
+            default_composer_runtime_id: None,
         }
     }
 }

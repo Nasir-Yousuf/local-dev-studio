@@ -113,6 +113,10 @@ impl StoragePaths {
         self.config_dir().join("mysql")
     }
 
+    pub fn config_composer_dir(&self) -> PathBuf {
+        self.config_dir().join("composer")
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.data_root.join("backups")
     }
@@ -165,6 +169,10 @@ impl StoragePaths {
         self.data_root.join("cache").join("ipc")
     }
 
+    pub fn cache_composer_dir(&self) -> PathBuf {
+        self.data_root.join("cache").join("composer")
+    }
+
     pub fn default_projects_dir(&self) -> PathBuf {
         self.data_root.join("projects")
     }
@@ -184,6 +192,7 @@ impl StoragePaths {
             self.config_apache_custom_dir(),
             self.config_php_dir(),
             self.config_mysql_dir(),
+            self.config_composer_dir(),
             self.backups_mysql_dir(),
             self.backups_config_dir(),
             self.backups_hosts_dir(),
@@ -195,6 +204,7 @@ impl StoragePaths {
             self.cache_downloads_dir(),
             self.cache_staging_dir(),
             self.cache_ipc_dir(),
+            self.cache_composer_dir(),
             self.default_projects_dir(),
         ];
 

@@ -30,6 +30,7 @@ export interface AppSettings {
   auto_start_mysql: boolean;
   theme: ThemePreference;
   default_php_runtime_id: string | null;
+  default_composer_runtime_id?: string | null;
 }
 
 export interface PathWarnings {
