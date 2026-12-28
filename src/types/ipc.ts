@@ -369,6 +369,14 @@ export type ComposerAction =
   | { action: "update"; dry_run?: boolean }
   | { action: "require"; package: string; dev?: boolean }
   | { action: "remove"; package: string; dev?: boolean }
+  | {
+      action: "create_project";
+      package: string;
+      target_dir: string;
+      version?: string | null;
+      stability?: string | null;
+      prefer_dist?: boolean;
+    }
   | { action: "dump_autoload"; optimize?: boolean }
   | { action: "clear_cache" };
 
@@ -398,6 +406,94 @@ export interface ComposerConfigSettings {
 export interface ComposerConfigUpdateResult {
   config_path: string;
   backup_path: string | null;
+}
+
+export interface CaBundleInfo {
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  certificate_count: number;
+  sha256: string | null;
+}
+
+export interface CaBundleImportResult {
+  bundle_path: string;
+  backup_path: string | null;
+  certificate_count: number;
+  sha256: string;
+  verification_status: VerificationStatus;
+}
+
+export interface VirtualHostSpec {
+  id: string;
+  project_id: string | null;
+  server_name: string;
+  document_root: string;
+  port: number;
+  php_runtime_id: string | null;
+  allow_override: string;
+  enable_directory_listing: boolean;
+  enabled: boolean;
+}
+
+export interface VirtualHostDbRow {
+  id: string;
+  project_id: string | null;
+  domain: string;
+  document_root: string;
+  php_runtime_id: string | null;
+  enabled: boolean;
+  config_path: string;
+  hosts_synced: boolean;
+}
+
+export interface VirtualHostApplyResult {
+  row: VirtualHostDbRow;
+  backup_path: string | null;
+  validation_syntax: string;
+  validation_vhosts: string;
+}
+
+export type RecoveryStatus =
+  | "reattached"
+  | "stopped"
+  | "stale_pid"
+  | "identity_mismatch"
+  | "orphaned_unknown";
+
+export interface RecoveryOutcome {
+  service_name: string;
+  runtime_id: string | null;
+  pid: number | null;
+  status: RecoveryStatus;
+  detail: string;
+}
+
+export interface StackStepResult {
+  step: string;
+  succeeded: boolean;
+  detail: string;
+}
+
+export interface StackOperationReport {
+  operation: string;
+  succeeded: boolean;
+  partial_failure: boolean;
+  steps: StackStepResult[];
+  message: string;
+}
+
+export interface StackStatus {
+  mysql_instance_id: string | null;
+  mysql_port: number | null;
+  mysql_state: string;
+  mysql_pid: number | null;
+  apache_port: number | null;
+  apache_state: string;
+  apache_pid: number | null;
+  any_running: boolean;
+  active_services: string[];
+  recovery_outcomes: RecoveryOutcome[];
 }
 
 export type ApacheState =

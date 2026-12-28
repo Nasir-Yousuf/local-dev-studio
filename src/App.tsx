@@ -1,20 +1,20 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Cpu,
-  Database,
   ExternalLink,
   FileText,
   FolderGit2,
   Globe,
   Package,
+  Play,
   RefreshCw,
-  Server,
   Settings as SettingsIcon,
   ShieldAlert,
-  Terminal,
+  Square,
   XCircle,
 } from "lucide-react";
 import {
@@ -33,13 +33,17 @@ import {
   getMysqlLogs,
   getProcessDiagnostics,
   getSettings,
+  getStackStatus,
   getVendorGuides,
   grantMysqlDatabase,
   hasTauriBridge,
+  importCaBundle,
   importRuntimeArchive,
   initializeMysqlInstance,
+  inspectCaBundle,
   installComposerPhar,
   listApacheInstallations,
+  listApacheVhosts,
   listComposerInstallations,
   listMysqlBackups,
   listMysqlDatabases,
@@ -49,10 +53,12 @@ import {
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
+  quitAppWithMode,
   readAppLogTail,
   readComposerConfig,
   recoverInterruptedImports,
   reloadApache,
+  removeApacheVhost,
   removeRuntime,
   restartApache,
   restartProcess,
@@ -60,22 +66,27 @@ import {
   runComposerAction,
   setActiveApacheVersion,
   setActiveMysqlRuntime,
+  setApacheVhostEnabled,
   setDefaultCliPhp,
   setDefaultComposer,
   startApache,
   startMysql,
   startProcess,
+  startStackAll,
   stopApache,
   stopMysql,
   stopProcess,
+  stopStackAll,
   testMysqlConnection,
   updateApacheConfig,
   updateComposerConfig,
   updateMysqlUserPassword,
   updateManagedPhpIni,
   updateSettings,
+  upsertApacheVhost,
   validateApacheConfig,
   validateRuntime,
+  wireCaBundle,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
@@ -91,6 +102,7 @@ import type {
   ApiError,
   AppSettings,
   BackupRecord,
+  CaBundleInfo,
   ComposerConfigSettings,
   ComposerExecutionResult,
   ComposerOverview,
@@ -109,6 +121,9 @@ import type {
   ProcessDiagnostics,
   ProcessSummary,
   RuntimeMetadata,
+  StackOperationReport,
+  StackStatus,
+  VirtualHostDbRow,
 } from "./types/ipc";
 
 type NavSection = "overview" | "runtimes" | "processes" | "logs" | "settings";
@@ -174,6 +189,11 @@ export default function App() {
   const [mysqlUsers, setMysqlUsers] = useState<MysqlUserInfo[]>([]);
   const [mysqlBackups, setMysqlBackups] = useState<BackupRecord[]>([]);
   const [mysqlLogs, setMysqlLogs] = useState<MysqlLogResult | null>(null);
+  const [caBundle, setCaBundle] = useState<CaBundleInfo | null>(null);
+  const [vhosts, setVhosts] = useState<VirtualHostDbRow[]>([]);
+  const [stackStatus, setStackStatus] = useState<StackStatus | null>(null);
+  const [lastStackReport, setLastStackReport] = useState<StackOperationReport | null>(null);
+  const [exitPromptServices, setExitPromptServices] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -198,6 +218,9 @@ export default function App() {
         compCfg,
         apData,
         myData,
+        caData,
+        vhData,
+        stkData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -211,6 +234,9 @@ export default function App() {
         readComposerConfig(),
         listApacheInstallations(),
         listMysqlInstallations(),
+        inspectCaBundle(),
+        listApacheVhosts(),
+        getStackStatus(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -225,6 +251,9 @@ export default function App() {
       setComposerConfig(compCfg);
       setApacheOverview(apData);
       setMysqlOverview(myData);
+      setCaBundle(caData);
+      setVhosts(vhData);
+      setStackStatus(stkData);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -240,6 +269,16 @@ export default function App() {
 
   useEffect(() => {
     void refreshAll();
+    if (!bridgeAvailable) return;
+    let unlisten: (() => void) | undefined;
+    void listen<string[]>("localdev://exit-requested", (event) => {
+      setExitPromptServices(Array.isArray(event.payload) ? event.payload : ["Managed services"]);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -293,11 +332,8 @@ export default function App() {
   }
 
   const plannedModules = [
-    { label: "PHP Manager", icon: Terminal, phase: "Phase 3" },
-    { label: "Apache", icon: Server, phase: "Phase 3" },
-    { label: "MySQL", icon: Database, phase: "Phase 3" },
-    { label: "Projects", icon: FolderGit2, phase: "Phase 5" },
-    { label: "Domains", icon: Globe, phase: "Phase 4" },
+    { label: "Local Domains", icon: Globe, phase: "Phase 4" },
+    { label: "Laravel Projects", icon: FolderGit2, phase: "Phase 5" },
   ];
 
   return (
@@ -309,7 +345,7 @@ export default function App() {
             LocalDev Studio
           </div>
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-            v0.1.0 · Phase 1 Foundation
+            v0.1.0 · Local Stack Manager
           </div>
         </div>
 
@@ -434,6 +470,94 @@ export default function App() {
 
           {section === "overview" && doctor && (
             <>
+              {/* Compact Managed Stack Orchestrator Card */}
+              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+                  <span className="text-xs font-semibold">Managed Stack Status</span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={loading || !bridgeAvailable}
+                      onClick={() => {
+                        setLoading(true);
+                        setError(null);
+                        void startStackAll()
+                          .then((rep) => {
+                            setLastStackReport(rep);
+                            if (rep.succeeded) setNotice(rep.message);
+                            else setError(rep.message);
+                            return refreshAll();
+                          })
+                          .catch((e) => setError(formatError(e)))
+                          .finally(() => setLoading(false));
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                    >
+                      <Play className="h-3 w-3" /> Start All
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading || !bridgeAvailable}
+                      onClick={() => {
+                        setLoading(true);
+                        setError(null);
+                        void stopStackAll()
+                          .then((rep) => {
+                            setLastStackReport(rep);
+                            if (rep.succeeded) setNotice(rep.message);
+                            else setError(rep.message);
+                            return refreshAll();
+                          })
+                          .catch((e) => setError(formatError(e)))
+                          .finally(() => setLoading(false));
+                      }}
+                      className="inline-flex items-center gap-1 rounded border border-red-300 bg-red-50 px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300"
+                    >
+                      <Square className="h-3 w-3" /> Stop All
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 p-3 text-xs sm:grid-cols-2">
+                  <div className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800">
+                    <div>
+                      <div className="font-medium">MySQL</div>
+                      <div className="text-[10px] text-slate-500">
+                        {stackStatus?.mysql_instance_id ?? "No initialized instance"}
+                        {stackStatus?.mysql_port ? ` · :${stackStatus.mysql_port}` : ""}
+                        {stackStatus?.mysql_pid ? ` · PID ${stackStatus.mysql_pid}` : ""}
+                      </div>
+                    </div>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
+                      {stackStatus?.mysql_state ?? "NotStarted"}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800">
+                    <div>
+                      <div className="font-medium">Apache HTTP Server</div>
+                      <div className="text-[10px] text-slate-500">
+                        {stackStatus?.apache_port ? `:${stackStatus.apache_port}` : "Unconfigured"}
+                        {stackStatus?.apache_pid ? ` · PID ${stackStatus.apache_pid}` : ""}
+                      </div>
+                    </div>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
+                      {stackStatus?.apache_state ?? "NotStarted"}
+                    </span>
+                  </div>
+                </div>
+                {lastStackReport && (
+                  <div className="border-t border-slate-200 bg-slate-50 px-3 py-2 text-[10px] dark:border-slate-800 dark:bg-slate-950">
+                    <div className="font-semibold">{lastStackReport.message}</div>
+                    <div className="mt-1 space-y-0.5 font-mono">
+                      {lastStackReport.steps.map((s) => (
+                        <div key={s.step}>
+                          [{s.succeeded ? "OK" : "FAIL"}] {s.step}: {s.detail}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </section>
+
               {/* Non-loopback warning */}
               {!doctor.is_loopback_bind && (
                 <div className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
@@ -562,6 +686,7 @@ export default function App() {
             <div className="space-y-4">
               <PhpManagerSection
                 overview={phpOverview}
+                caBundle={caBundle}
                 busy={loading}
                 onSetActive={(runtimeId) => {
                   setLoading(true);
@@ -586,6 +711,30 @@ export default function App() {
                       setNotice(
                         `Extension '${toggle.name}' ${toggle.enabled ? "enabled" : "disabled"} and validated.`,
                       );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onImportCaBundle={(sourcePath, expectedSha256) => {
+                  setLoading(true);
+                  setError(null);
+                  void importCaBundle(sourcePath, expectedSha256)
+                    .then((res) => {
+                      setNotice(
+                        `Imported CA bundle (${res.certificate_count} cert(s), ${res.verification_status}).`,
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onWireCaBundle={(runtimeId) => {
+                  setLoading(true);
+                  setError(null);
+                  void wireCaBundle(runtimeId)
+                    .then(() => {
+                      setNotice(`Wired curl.cainfo and openssl.cafile into '${runtimeId}'.`);
                       return refreshAll();
                     })
                     .catch((e) => setError(formatError(e)))
@@ -680,8 +829,50 @@ export default function App() {
                 phpOverview={phpOverview}
                 diagnostics={apacheDiagnostics}
                 logs={apacheLogs}
+                vhosts={vhosts}
                 busy={loading}
                 onOpenOfficialUrl={requestOpenUrl}
+                onUpsertVhost={(spec) => {
+                  setLoading(true);
+                  setError(null);
+                  void upsertApacheVhost(spec)
+                    .then((res) => {
+                      setNotice(`VirtualHost '${res.row.domain}' saved (${res.validation_syntax}).`);
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onToggleVhost={(id, enabled) => {
+                  setLoading(true);
+                  setError(null);
+                  void setApacheVhostEnabled(id, enabled)
+                    .then((res) => {
+                      setNotice(
+                        `VirtualHost '${res.row.domain}' ${enabled ? "enabled" : "disabled"}.`,
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestRemoveVhost={(vh) => {
+                  setPending({
+                    title: `Remove VirtualHost '${vh.domain}'?`,
+                    description: `Deletes the managed Apache VirtualHost config (backup saved first). Your project files in '${vh.document_root}' are NEVER modified or deleted.`,
+                    confirmLabel: "Remove VirtualHost",
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        await removeApacheVhost(vh.id);
+                        setNotice(`Removed VirtualHost '${vh.domain}'.`);
+                        await refreshAll();
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
                 onSetActive={(runtimeId) => {
                   setLoading(true);
                   setError(null);
@@ -1226,6 +1417,66 @@ export default function App() {
           void action.run().catch((e) => setError(formatError(e)));
         }}
       />
+
+      {exitPromptServices && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="exit-safety-title"
+        >
+          <div className="w-full max-w-md space-y-3 rounded border border-slate-300 bg-white p-4 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+            <h2 id="exit-safety-title" className="text-sm font-semibold">
+              Managed services are still running
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              Active services: <strong>{exitPromptServices.join(", ")}</strong>. Choose how to close
+              LocalDev Studio safely. MySQL is never force-killed.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setExitPromptServices(null)}
+                className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExitPromptServices(null);
+                  void quitAppWithMode("leave_running").catch((e) => setError(formatError(e)));
+                }}
+                className="rounded border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+              >
+                Leave Running & Quit
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  void quitAppWithMode("stop_all")
+                    .then((rep) => {
+                      if (rep && !rep.succeeded) {
+                        setLastStackReport(rep);
+                        setError(rep.message);
+                        setExitPromptServices(null);
+                      }
+                    })
+                    .catch((e) => {
+                      setError(formatError(e));
+                      setExitPromptServices(null);
+                    })
+                    .finally(() => setLoading(false));
+                }}
+                className="rounded bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600"
+              >
+                Stop All & Quit
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

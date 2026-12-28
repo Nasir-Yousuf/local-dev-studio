@@ -1,12 +1,15 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Lock, Terminal, XCircle } from "lucide-react";
-import type { ExtensionToggle, PhpInspection, PhpOverview } from "../../types/ipc";
+import { AlertTriangle, CheckCircle2, Lock, ShieldCheck, Terminal, XCircle } from "lucide-react";
+import type { CaBundleInfo, ExtensionToggle, PhpInspection, PhpOverview } from "../../types/ipc";
 
 interface PhpManagerSectionProps {
   overview: PhpOverview | null;
+  caBundle?: CaBundleInfo | null;
   busy: boolean;
   onSetActive: (runtimeId: string | null) => void;
   onToggleExtension: (runtimeId: string, toggle: ExtensionToggle) => void;
+  onImportCaBundle?: (sourcePath: string, expectedSha256: string | null) => void;
+  onWireCaBundle?: (runtimeId: string) => void;
 }
 
 function PhpCard({
@@ -157,11 +160,16 @@ function PhpCard({
 
 export function PhpManagerSection({
   overview,
+  caBundle = null,
   busy,
   onSetActive,
   onToggleExtension,
+  onImportCaBundle,
+  onWireCaBundle,
 }: PhpManagerSectionProps) {
   const activeId = overview?.active_selection?.runtime_id ?? null;
+  const [caPath, setCaPath] = useState("");
+  const [caSha, setCaSha] = useState("");
 
   return (
     <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
@@ -193,6 +201,60 @@ export function PhpManagerSection({
         Selection is app-scoped (reversible anytime; Windows PATH is never modified). External PHP
         installations (XAMPP, Laragon, system PATH) are strictly read-only.
       </div>
+
+      {onImportCaBundle && (
+        <div className="space-y-1.5 border-b border-slate-200 bg-slate-50/60 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/60">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 font-medium">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+              Managed CA Bundle (cacert.pem)
+            </span>
+            <span className="font-mono text-[10px] text-slate-500">
+              {caBundle?.exists
+                ? `${caBundle.certificate_count} cert(s) · sha256 ${caBundle.sha256?.slice(0, 12) ?? "?"}…`
+                : "Not imported"}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              placeholder="C:\path\to\cacert.pem"
+              value={caPath}
+              onChange={(e) => setCaPath(e.target.value)}
+              className="min-w-48 flex-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <input
+              type="text"
+              placeholder="Expected SHA-256 (optional)"
+              value={caSha}
+              onChange={(e) => setCaSha(e.target.value)}
+              className="w-44 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              disabled={busy || !caPath.trim()}
+              onClick={() => {
+                onImportCaBundle(caPath.trim(), caSha.trim() || null);
+                setCaPath("");
+                setCaSha("");
+              }}
+              className="rounded border border-slate-300 px-2 py-0.5 text-[10px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+            >
+              Import PEM
+            </button>
+            {onWireCaBundle && (
+              <button
+                type="button"
+                disabled={busy || !activeId || !caBundle?.exists}
+                onClick={() => activeId && onWireCaBundle(activeId)}
+                className="rounded border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-800 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+              >
+                Wire to Active PHP
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {overview && overview.managed.length > 0 && (
         <div className="divide-y divide-slate-200 dark:divide-slate-800">

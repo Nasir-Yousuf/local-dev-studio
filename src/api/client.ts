@@ -6,12 +6,16 @@ import type {
   ApacheLogResult,
   ApacheOverview,
   AppSettings,
+  BackupRecord,
+  CaBundleImportResult,
+  CaBundleInfo,
   ComposerAction,
   ComposerConfigSettings,
   ComposerConfigUpdateResult,
   ComposerExecutionResult,
   ComposerInstallation,
   ComposerOverview,
+  DatabaseInfo,
   DetectedArchive,
   DoctorSnapshot,
   ExtensionToggle,
@@ -20,8 +24,6 @@ import type {
   IniUpdateResult,
   InstallComposerRequest,
   LogTailResult,
-  BackupRecord,
-  DatabaseInfo,
   MysqlConfigSettings,
   MysqlIdentityProbe,
   MysqlInstanceSummary,
@@ -34,9 +36,15 @@ import type {
   PortConflictReport,
   ProcessDiagnostics,
   ProcessSummary,
+  RecoveryOutcome,
   RecoveryReport,
   RuntimeMetadata,
+  StackOperationReport,
+  StackStatus,
   ValidationReport,
+  VirtualHostApplyResult,
+  VirtualHostDbRow,
+  VirtualHostSpec,
 } from "../types/ipc";
 
 function isTauriRuntime(): boolean {
@@ -400,4 +408,65 @@ export async function getMysqlLogs(
   maxLines = 200,
 ): Promise<MysqlLogResult> {
   return invoke<MysqlLogResult>("mysql_get_logs", { instanceId, maxLines });
+}
+
+export async function inspectCaBundle(): Promise<CaBundleInfo> {
+  return invoke<CaBundleInfo>("php_inspect_ca_bundle");
+}
+
+export async function importCaBundle(
+  sourcePath: string,
+  expectedSha256: string | null = null,
+): Promise<CaBundleImportResult> {
+  return invoke<CaBundleImportResult>("php_import_ca_bundle", {
+    sourcePath,
+    expectedSha256,
+  });
+}
+
+export async function wireCaBundle(runtimeId: string): Promise<IniUpdateResult> {
+  return invoke<IniUpdateResult>("php_wire_ca_bundle", { runtimeId });
+}
+
+export async function listApacheVhosts(): Promise<VirtualHostDbRow[]> {
+  return invoke<VirtualHostDbRow[]>("apache_list_vhosts");
+}
+
+export async function upsertApacheVhost(
+  spec: VirtualHostSpec,
+): Promise<VirtualHostApplyResult> {
+  return invoke<VirtualHostApplyResult>("apache_upsert_vhost", { spec });
+}
+
+export async function setApacheVhostEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<VirtualHostApplyResult> {
+  return invoke<VirtualHostApplyResult>("apache_set_vhost_enabled", { id, enabled });
+}
+
+export async function removeApacheVhost(id: string): Promise<string | null> {
+  return invoke<string | null>("apache_remove_vhost", { id });
+}
+
+export async function getStackStatus(): Promise<StackStatus> {
+  return invoke<StackStatus>("stack_get_status");
+}
+
+export async function recoverStackProcesses(): Promise<RecoveryOutcome[]> {
+  return invoke<RecoveryOutcome[]>("stack_recover_processes");
+}
+
+export async function startStackAll(): Promise<StackOperationReport> {
+  return invoke<StackOperationReport>("stack_start_all");
+}
+
+export async function stopStackAll(): Promise<StackOperationReport> {
+  return invoke<StackOperationReport>("stack_stop_all");
+}
+
+export async function quitAppWithMode(
+  mode: "stop_all" | "leave_running",
+): Promise<StackOperationReport | null> {
+  return invoke<StackOperationReport | null>("app_quit_with_mode", { mode });
 }

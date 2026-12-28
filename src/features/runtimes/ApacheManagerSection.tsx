@@ -21,6 +21,8 @@ import type {
   ApacheOverview,
   ApacheState,
   PhpOverview,
+  VirtualHostDbRow,
+  VirtualHostSpec,
 } from "../../types/ipc";
 
 interface ApacheManagerSectionProps {
@@ -28,6 +30,7 @@ interface ApacheManagerSectionProps {
   phpOverview: PhpOverview | null;
   diagnostics: ApacheDiagnostics | null;
   logs: ApacheLogResult | null;
+  vhosts?: VirtualHostDbRow[];
   busy: boolean;
   onOpenOfficialUrl: (label: string, url: string) => void;
   onSetActive: (runtimeId: string | null) => void;
@@ -39,6 +42,9 @@ interface ApacheManagerSectionProps {
   onReload: () => void;
   onLoadDiagnostics: () => void;
   onLoadLogs: (kind: "error" | "access") => void;
+  onUpsertVhost?: (spec: VirtualHostSpec) => void;
+  onToggleVhost?: (id: string, enabled: boolean) => void;
+  onRequestRemoveVhost?: (vhost: VirtualHostDbRow) => void;
 }
 
 function StateBadge({ state }: { state: ApacheState }) {
@@ -139,6 +145,7 @@ export function ApacheManagerSection({
   phpOverview,
   diagnostics,
   logs,
+  vhosts = [],
   busy,
   onOpenOfficialUrl,
   onSetActive,
@@ -150,9 +157,16 @@ export function ApacheManagerSection({
   onReload,
   onLoadDiagnostics,
   onLoadLogs,
+  onUpsertVhost,
+  onToggleVhost,
+  onRequestRemoveVhost,
 }: ApacheManagerSectionProps) {
   const [showConfig, setShowConfig] = useState(false);
   const [draft, setDraft] = useState<ApacheConfigSettings | null>(null);
+  const [vhId, setVhId] = useState("");
+  const [vhDomain, setVhDomain] = useState("");
+  const [vhDocRoot, setVhDocRoot] = useState("");
+  const [vhPhpId, setVhPhpId] = useState("");
 
   const status = overview?.status ?? null;
   const activeId = status?.active_runtime_id ?? null;
@@ -472,6 +486,122 @@ export function ApacheManagerSection({
           <pre className="max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
             {logs.lines.length > 0 ? logs.lines.join("\n") : "(log is empty)"}
           </pre>
+        </div>
+      )}
+
+      {/* Managed VirtualHosts (Windows hosts file untouched in Phase 3F) */}
+      {onUpsertVhost && (
+        <div className="space-y-2 border-t border-slate-200 p-3 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold">Managed VirtualHosts ({vhosts.length})</span>
+            <span className="text-[10px] text-slate-500">
+              Validated via httpd.exe -t/-S · Windows hosts file untouched
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              placeholder="id (e.g. myapp)"
+              value={vhId}
+              onChange={(e) => setVhId(e.target.value)}
+              className="w-28 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <input
+              type="text"
+              placeholder="myapp.test"
+              value={vhDomain}
+              onChange={(e) => setVhDomain(e.target.value)}
+              className="w-32 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <input
+              type="text"
+              placeholder="C:\projects\myapp\public"
+              value={vhDocRoot}
+              onChange={(e) => setVhDocRoot(e.target.value)}
+              className="min-w-44 flex-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <select
+              value={vhPhpId}
+              onChange={(e) => setVhPhpId(e.target.value)}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            >
+              <option value="">Static only</option>
+              {(phpOverview?.managed ?? []).map((p) => (
+                <option key={p.info.runtime_id ?? p.info.executable_path} value={p.info.runtime_id ?? ""}>
+                  PHP {p.info.version} ({p.info.is_nts ? "NTS" : "TS"})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={busy || !hasActive || !vhId.trim() || !vhDomain.trim() || !vhDocRoot.trim()}
+              onClick={() => {
+                onUpsertVhost({
+                  id: vhId.trim(),
+                  project_id: null,
+                  server_name: vhDomain.trim(),
+                  document_root: vhDocRoot.trim(),
+                  port: status?.port ?? 8080,
+                  php_runtime_id: vhPhpId.trim() || null,
+                  allow_override: "All",
+                  enable_directory_listing: false,
+                  enabled: true,
+                });
+                setVhId("");
+                setVhDomain("");
+                setVhDocRoot("");
+                setVhPhpId("");
+              }}
+              className="rounded border border-slate-300 px-2 py-0.5 text-[10px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+            >
+              Add VHost
+            </button>
+          </div>
+          {vhosts.length > 0 && (
+            <div className="space-y-1">
+              {vhosts.map((v) => (
+                <div
+                  key={v.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 px-2 py-1 text-[10px] dark:border-slate-800"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold">{v.domain}</span>
+                    <code className="text-slate-500">{v.document_root}</code>
+                    {v.php_runtime_id && (
+                      <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">
+                        {v.php_runtime_id}
+                      </code>
+                    )}
+                    <span className="text-slate-400">
+                      {v.hosts_synced ? "hosts synced" : "hosts not modified"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {onToggleVhost && (
+                      <button
+                        type="button"
+                        disabled={busy || !hasActive}
+                        onClick={() => onToggleVhost(v.id, !v.enabled)}
+                        className="rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700"
+                      >
+                        {v.enabled ? "Disable" : "Enable"}
+                      </button>
+                    )}
+                    {onRequestRemoveVhost && (
+                      <button
+                        type="button"
+                        disabled={busy || !hasActive}
+                        onClick={() => onRequestRemoveVhost(v)}
+                        className="rounded border border-red-300 px-1.5 py-0.5 text-red-700 dark:border-red-800 dark:text-red-300"
+                      >
+                        Remove…
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

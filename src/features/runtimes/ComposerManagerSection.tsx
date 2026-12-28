@@ -154,6 +154,12 @@ export function ComposerManagerSection({
   const [packageSpec, setPackageSpec] = useState("");
   const [devDep, setDevDep] = useState(false);
 
+  // Create-project state
+  const [cpPackage, setCpPackage] = useState("laravel/laravel");
+  const [cpTargetDir, setCpTargetDir] = useState("");
+  const [cpVersion, setCpVersion] = useState("");
+  const [cpStability, setCpStability] = useState("stable");
+
   // Config draft state
   const [draftConfig, setDraftConfig] = useState<ComposerConfigSettings | null>(null);
 
@@ -638,6 +644,66 @@ export function ComposerManagerSection({
               className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
             >
               remove…
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-200 pt-2 dark:border-slate-800">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+              Create Project:
+            </span>
+            <input
+              type="text"
+              placeholder="laravel/laravel"
+              value={cpPackage}
+              onChange={(e) => setCpPackage(e.target.value)}
+              className="w-36 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <input
+              type="text"
+              placeholder="Empty target dir (outside DataRoot)"
+              value={cpTargetDir}
+              onChange={(e) => setCpTargetDir(e.target.value)}
+              className="min-w-44 flex-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <input
+              type="text"
+              placeholder="version (^12.0)"
+              value={cpVersion}
+              onChange={(e) => setCpVersion(e.target.value)}
+              className="w-24 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            />
+            <select
+              value={cpStability}
+              onChange={(e) => setCpStability(e.target.value)}
+              className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] dark:border-slate-700 dark:bg-slate-900"
+            >
+              <option value="stable">stable</option>
+              <option value="RC">RC</option>
+              <option value="beta">beta</option>
+              <option value="alpha">alpha</option>
+              <option value="dev">dev</option>
+            </select>
+            <button
+              type="button"
+              disabled={!canExecute || !cpPackage.trim() || !cpTargetDir.trim()}
+              onClick={() =>
+                onRequestProjectAction(
+                  `Create Composer project '${cpPackage.trim()}'?`,
+                  `Executes guarded 'composer create-project ${cpPackage.trim()}' inside:\n${cpTargetDir.trim()}\n\nNon-empty directories and LocalDev Studio's Data Root are always refused.`,
+                  "Create Project",
+                  {
+                    action: "create_project",
+                    package: cpPackage.trim(),
+                    target_dir: cpTargetDir.trim(),
+                    version: cpVersion.trim() || null,
+                    stability: cpStability,
+                    prefer_dist: true,
+                  },
+                  cpTargetDir.trim(),
+                )
+              }
+              className="rounded border border-sky-300 bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300"
+            >
+              create-project…
             </button>
           </div>
         </div>
