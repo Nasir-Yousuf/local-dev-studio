@@ -1,8 +1,15 @@
+pub mod ca_bundle;
 pub mod detect;
 pub mod error;
 pub mod ini;
 pub mod model;
 pub mod selection;
+
+pub use ca_bundle::{
+    CA_BUNDLE_FILENAME, CaBundleImportResult, CaBundleInfo, import_ca_bundle,
+    inspect_managed_ca_bundle, managed_ca_bundle_path, validate_pem_bundle,
+    wire_ca_bundle_into_php_ini,
+};
 
 pub use detect::{
     detect_external_php_installations, discover_managed_php_installations, probe_php_binary,

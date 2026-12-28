@@ -25,6 +25,8 @@ pub const EDITABLE_INI_KEYS: &[&str] = &[
     "date.timezone",
     "opcache.enable",
     "extension_dir",
+    "curl.cainfo",
+    "openssl.cafile",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
