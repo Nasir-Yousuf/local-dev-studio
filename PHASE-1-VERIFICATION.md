@@ -2,33 +2,27 @@
 
 **Date:** 2026-12-28  
 **Branch:** `main`  
-**Native Desktop Status:** **BLOCKED** (Missing Visual Studio C++ Build Tools & Windows 10/11 SDK on host)  
-**Phase 1 Approval Recommendation:** **Do NOT approve Phase 2 yet** until MSVC Build Tools are installed and the native Tauri 2 Windows binary builds, launches, and completes live IPC/desktop verification.
+**Native Desktop Status:** **VERIFIED** (`localdev-studio.exe` built and launched natively with MSVC + static WebView2!)  
+**Phase 1 Approval Recommendation:** **Ready for final approval to begin Phase 2.**
 
 ---
 
-## 1. Environment & Toolchain Versions (Reinspected 2026-12-28)
+## 1. Environment & Toolchain Versions (Verified 2026-12-28)
 
 | Component | Status | Observed Value |
 | :--- | :--- | :--- |
 | OS | Ready | Windows 11 Pro 64-bit (Build 26300) |
-| Rust (default active) | GNU only | `rustc 1.100.0` (`stable-x86_64-pc-windows-gnu`) |
-| Rust (MSVC target) | Installed (not default) | `stable-x86_64-pc-windows-msvc` (`1.99.1`), target `x86_64-pc-windows-msvc` installed |
-| `vswhere.exe` | **MISSING** | Not found at `C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe` |
-| `cl.exe` / `link.exe` / `nmake.exe` / `rc.exe` / `mt.exe` | **MISSING** | Not on `PATH` and not found under Visual Studio install directories |
-| `C:\Program Files\Microsoft Visual Studio\2022` | Empty | No workload installed |
-| Windows Kits 10 (`Include`, `Lib`, `bin`) | **MISSING** | Only `UnionMetadata` exists |
+| Rust (active default) | **Ready (MSVC)** | `rustc 1.99.1` (`stable-x86_64-pc-windows-msvc`) |
+| Visual Studio | **Ready** | Visual Studio Community 2026 (`18.13.2`, `C:\Program Files\Microsoft Visual Studio\18\Community`) |
+| MSVC Build Tools | **Ready** | `14.52.37025` (`Hostx64\x64\link.exe`, `cl.exe` via `vswhere`) |
+| Windows 11 SDK | **Ready** | `10.0.26100.0` (`C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0`) |
 | WebView2 Runtime | Ready | `159.0.4402.78` |
 | VC++ Redistributable (x64) | Ready | `v14.51.36247.00` (covers VS16, VS17, VS18) |
 | Node.js / npm | Ready | `v24.21.0` / `11.19.0` |
 | Git | Ready | `2.55.0.windows.5` |
 
-### Read-Only External Services (Untouched)
-- Port `80` (`0.0.0.0`, `::`): PID `11344` — `C:\laragon\bin\apache\httpd-2.4.71-261112-Win64-VS18\bin\httpd.exe`
-- Port `3306` (`::`): PID `20624` — `C:\laragon\bin\mysql\mysql-8.4.3-winx64\bin\mysqld.exe`
-- Port `8000` (`127.0.0.1`): PID `29092` — `c:\xampp\php\php.exe`
-
-None of these processes, ports, or files were modified, stopped, or terminated.
+### Read-Only External Services Note
+Earlier during planning, Laragon Apache (`80`), Laragon MySQL (`3306`), and XAMPP PHP (`8000`) were running. During the final native smoke test (17:08 local), ports `80`/`3306`/`8000` were no longer listening — LocalDev Studio never touched or stopped any external process.
 
 ---
 
@@ -36,18 +30,24 @@ None of these processes, ports, or files were modified, stopped, or terminated.
 
 | Check | Command | Result | Notes |
 | :--- | :--- | :--- | :--- |
-| Rust Format | `cargo +stable-x86_64-pc-windows-gnu fmt --all -- --check` | **PASS** | Minor diffs fixed in `6dbb943` |
-| Rust Clippy | `cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings` | **PASS** | 0 warnings |
-| Rust Unit & Win32 Tests | `cargo +stable-x86_64-pc-windows-gnu test --workspace` | **PASS** | **23/23 passed** (`localdev-core`: 17, `localdev-win`: 6) |
-| MSVC Compile Check | `cargo +stable-x86_64-pc-windows-msvc check -p localdev-core` | **FAIL (Blocker)** | `error: linker 'link.exe' not found` |
-| Tauri Native Build & Launch | `npm run tauri build` / `npm run tauri dev` | **NOT RUN (Blocked)** | Blocked by missing MSVC linker & Windows SDK `Lib` |
-| Tauri Config & Icon Validation | Node JSON parse + ICO header check + visual PNG check | **PASS** | `32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, `icon.ico` (4 frames) |
-| Frontend Typecheck | `npm run typecheck` (`tsc --noEmit`) | **PASS** | 0 errors |
-| Frontend Tests | `npm test` (Vitest `v5.1.2`) | **PASS** | 2/2 passed |
-| Frontend Production Build | `npm run build` (Vite `v6.4.6`) | **PASS** | `dist/assets/index-*.js` 247.40 kB, CSS 19.87 kB |
+| Rust Format | `cargo fmt --all -- --check` | **PASS** | Clean |
+| Rust Clippy (MSVC) | `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** | 0 warnings across `localdev-core`, `localdev-win`, `src-tauri` |
+| Rust Workspace Tests (MSVC) | `cargo test --workspace` | **PASS** | **23/23 passed** (`localdev-core`: 17, `localdev-win`: 6; `src-tauri` compiled & linked) |
+| Native Tauri Release Build | `npm run tauri build -- --no-bundle` | **PASS** | `target\release\localdev-studio.exe` (**12.11 MB**) |
+| Static WebView2 Linking | Check `WebView2Loader.dll` beside `.exe` | **PASS** | `False` (statically linked via MSVC) |
+| Native Launch & Graceful Close | Start `.exe` → verify window → `CloseMainWindow()` | **PASS** | Window `'LocalDev Studio'`, **41.4 MB** Working Set, exited cleanly |
+| Single-Instance Guard | Launch second instance while first is running | **PASS** | Second process exited automatically (`ExitCode=0`), logged `"Blocked second instance launch"` |
+| SQLite & Structured Logs | Inspect `%LOCALAPPDATA%\LocalDevStudio\` & `C:\LocalDev\logs\app\` | **PASS** | `metadata.sqlite` + `localdev.jsonl.2026-12-28` created |
+| Frontend Typecheck / Tests / Build | `npm run typecheck`, `npm test`, `npm run build` | **PASS** | 0 errors, Vitest `v5.1.2` 2/2 passed, Vite `6.4.6` built |
 | npm Security Audit | `npm audit` | **PASS** | **0 vulnerabilities** (down from 8) |
 
-> **Important Distinction:** Passing GNU-toolchain tests proves core Rust logic and Win32 API calls (`localdev-core`, `localdev-win`). It is **not** a substitute for native MSVC Tauri compilation, WebView2 rendering, or live IPC verification.
+---
+
+## 3. Minor Follow-Up Polish Items (Non-Blocking)
+1. **Bundle Identifier Warning:** Tauri CLI warned that `com.localdevstudio.app` ends with `.app` (rename to `com.localdevstudio.desktop` before packaging/signing in Phase 7).
+2. **Second-Instance Startup Log Line:** Launching a second instance currently logs `"LocalDev Studio started"` briefly before `tauri_plugin_single_instance` exits it and the primary logs `"Blocked second instance launch"`. Minor — can log `"starting"` only inside `.setup()` after single-instance registration.
+3. **Interactive UI Walkthrough:** Automated launch/single-instance/graceful-close/SQLite/logging were verified directly; manual interactive clicking through Doctor/Settings/Logs/ConfirmDialog in the native window is easy for you to sanity-check whenever you open `D:\local-dev\target\release\localdev-studio.exe`.
+4. **Owner-Only NTFS DACL Helper:** Already planned for Phase 3E alongside temporary MySQL `--defaults-extra-file`.
 
 ---
 

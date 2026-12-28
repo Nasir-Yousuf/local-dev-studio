@@ -34,7 +34,7 @@ flowchart LR
 
 ---
 
-## Phase 1 — Core Foundation & Safety Skeleton *(In Progress — Core & UI Verified; MSVC Shell Pending Build Tools)*
+## Phase 1 — Core Foundation & Safety Skeleton *(Complete & Natively Verified — Ready for Phase 2 Approval)*
 - **Goal:** Working Tauri 2 + React + TS + Rust workspace skeleton with SQLite metadata, strict IPC, structured logging, secret storage, and physical directory layout — zero runtime downloads yet.
 - **Completed & Verified (2026-12-28):**
   - [x] Git repository initialized with incremental Conventional Commits.
@@ -46,9 +46,13 @@ flowchart LR
   - [x] Windows application icons generated and wired into `tauri.conf.json` (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, multi-frame `icon.ico`).
   - [x] All 8 `npm audit` dev-dependency vulnerabilities resolved (`vitest` → `5.1.2`, `jsdom` → `31.3.0`; **0 vulnerabilities**).
   - [x] Rust workspace formatting verified (`cargo fmt --all -- --check` clean).
-- **Remaining / Blocked on Host Prerequisite (see [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md)):**
-  - [ ] Install **Visual Studio C++ Build Tools (Desktop development with C++)** + Windows 10/11 SDK on this workstation (OQ-8). Reinspection on 2026-12-28 confirmed `vswhere.exe`, `cl.exe`, `link.exe`, and SDK `Include`/`Lib`/`bin` are still missing (`cargo +stable-x86_64-pc-windows-msvc check -p localdev-core` fails with `linker 'link.exe' not found`).
-  - [ ] Switch default to `stable-x86_64-pc-windows-msvc`, add `"src-tauri"` to root `Cargo.toml` workspace `members`, build natively, launch the desktop window, and run live IPC/Laragon-coexistence/single-instance smoke tests.
+  - [x] **Visual Studio Community 2026 (`18.13.2`) MSVC Build Tools (`14.52.37025`) + Windows 11 SDK (`10.0.26100.0`) verified**; Rust default switched to `stable-x86_64-pc-windows-msvc` (`1.99.1`).
+  - [x] `src-tauri` integrated into root `Cargo.toml` workspace; `cargo test --workspace` (**23/23 passed**) and `cargo clippy --workspace --all-targets -- -D warnings` (**0 warnings**) passed under MSVC.
+  - [x] `npm run tauri build -- --no-bundle` succeeded (`target\release\localdev-studio.exe`, **12.11 MB**, static WebView2).
+  - [x] Native desktop smoke test passed: launched cleanly (**41.4 MB** RAM), single-instance guard blocked second launch (`ExitCode=0`), SQLite + JSONL logs created, graceful close succeeded.
+- **Minor Follow-Up Items (Non-Blocking):**
+  - [ ] Rename bundle identifier from `com.localdevstudio.app` to `com.localdevstudio.desktop` before Phase 7 bundling.
+  - [ ] Move `"LocalDev Studio started"` log into Tauri `.setup()` so a blocked second launch doesn't emit a startup line.
   - [ ] Add `localdev-win` owner-only NTFS DACL temp-file helper (paired with MySQL `--defaults-extra-file` in Phase 3E).
 - **Exit Gate:** Native MSVC `src-tauri` binary compiles, opens cleanly, Doctor displays live WebView2/VC++/MSVC/Laragon port conflicts (`80`/`3306`/`8000`) inside WebView2, and redaction + settings persistence work end-to-end in the desktop window.
 

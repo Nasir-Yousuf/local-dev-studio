@@ -9,14 +9,14 @@ Each Architecture Decision Record documents the **context**, **decision**, **tra
 
 ## ADR-001: Rust Edition 2024 + Tauri 2 on MSVC Toolchain {#adr-001}
 
-- **Status:** Accepted (Action Required on Dev Machine)
+- **Status:** Accepted & Verified (2026-12-28)
 - **Context:** The workstation currently defaults to `stable-x86_64-pc-windows-gnu` (llvm-mingw). `stable-x86_64-pc-windows-msvc` is installed in `rustup`, and Visual Studio / Windows Kits directories exist, but `vswhere.exe`, `cl.exe`, and `link.exe` are not on `PATH`.
 - **Decision:** Target **`x86_64-pc-windows-msvc`** with `rust-toolchain.toml` and `edition = "2024"` (`resolver = "3"`).
 - **Rationale:**
   - Tauri 2 treats MSVC as a first-class Windows target. Under MSVC, `WebView2LoaderStatic.lib` is linked statically into the `.exe`.
   - Under GNU/MinGW, `WebView2Loader.dll` must be dynamically shipped alongside every build and frequently causes startup crashes during development and packaging.
   - Native Windows crate linking (`windows-sys`, `rusqlite` bundled C build, NSIS) is far more reliable on MSVC.
-- **Consequence:** Before Phase 1 native Tauri compilation can succeed, install Visual Studio Build Tools 2022 with the **Desktop development with C++** workload and Windows 10/11 SDK, then switch default toolchain to `stable-x86_64-pc-windows-msvc`. Reinspection on 2026-12-28 confirmed `link.exe` is still absent (`cargo +stable-x86_64-pc-windows-msvc check -p localdev-core` failed with `error: linker 'link.exe' not found`). GNU-only crate tests (`localdev-core`, `localdev-win`) are retained as logic/Win32 verification only — not native Tauri verification.
+- **Consequence:** Completed on 2026-12-28: Visual Studio Community 2026 (`18.13.2`) with MSVC `14.52.37025` + Windows 11 SDK `10.0.26100.0` is installed, default toolchain is `stable-x86_64-pc-windows-msvc` (`1.99.1`), and the full workspace + `localdev-studio.exe` (`12.11 MB`, statically linked WebView2) builds and launches cleanly.
 
 ---
 
