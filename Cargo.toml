@@ -7,6 +7,7 @@ members = [
     "crates/localdev-runtime",
     "crates/localdev-php",
     "crates/localdev-composer",
+    "crates/localdev-apache",
     "src-tauri",
 ]
 
