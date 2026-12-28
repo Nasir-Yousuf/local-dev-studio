@@ -149,7 +149,7 @@ localdev-studio/
 │   ├── localdev-core/                # Shared errors, paths, SQLite repo, settings, secrets, redaction
 │   ├── localdev-win/                 # Win32 helpers (Job Objects, ACLs, ports/PIDs, VC++ check, Credential Manager, DNS flush)
 │   ├── localdev-process/             # Supervised runner, cancellation, timeouts, health checks, crash watcher
-│   ├── localdev-runtime/             # Manifest catalog, resumable reqwest downloader, SHA-256/GPG/sig verifier, safe zip extractor
+│   ├── localdev-runtime/             # Runtime metadata, guided vendor import, SHA-256/384 verifier, hardened Zip/PHAR extractor, registry & recovery
 │   ├── localdev-php/                 # Version discovery, php.ini AST/editor, ext toggle, Laravel req checker, CLI shim
 │   ├── localdev-apache/              # Config generator, mod_fcgid wiring, httpd -t, Win32 event stop/restart, error parser
 │   ├── localdev-mysql/               # Safe init, my.ini, mysqladmin stop, real ping, DB/user admin, mysqldump backup/restore
