@@ -284,6 +284,13 @@ pub fn render_managed_httpd_conf(
          </Files>\r\n\
          \r\n\
          {fcgid_include}\
+         # Default VirtualHost prevents user vhosts from hijacking localhost / health probes.\r\n\
+         <VirtualHost *:{port}>\r\n\
+             ServerName {server_name}\r\n\
+             DocumentRoot \"{doc_root}\"\r\n\
+             Alias /__localdev_health \"{health_file}\"\r\n\
+         </VirtualHost>\r\n\
+         \r\n\
          IncludeOptional \"{vhosts_dir}/*.conf\"\r\n\
          IncludeOptional \"{custom_dir}/*.conf\"\r\n",
         server_name = settings.server_name.trim(),
