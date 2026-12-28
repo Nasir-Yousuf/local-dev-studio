@@ -84,15 +84,15 @@ flowchart LR
 
 ---
 
-## Phase 4 — Local Domain Manager & Elevated UAC Helper
+## Phase 4 — Local Domain Manager & Elevated UAC Helper *(Automated Complete — Real `hosts` Smoke Test Gated Under `OQ-4.4`)*
 - **Goal:** Safe `.test` domains linked to Apache VirtualHosts and managed Windows `hosts` entries.
-- **Deliverables:**
-  - `localdev-domains` crate: strict `.test` validator, managed marker-block `hosts` parser/diff builder, backup catalog.
-  - `localdev-helper` standalone minimal binary: independent re-validation, atomic write, DNS flush, zero extra capabilities.
-  - UI diff preview & explicit confirmation modal before invoking UAC `runas`.
-  - VirtualHost creation/editing linked to per-project PHP version (`PHPRC` + `FcgidWrapper`).
-  - Restore previous `hosts` backup flow.
-- **Exit Gate:** Fuzz/negative helper tests pass; real Windows UAC test confirms single prompt, user entries untouched, cancel fails safely, and `http://<name>.test` resolves & serves concurrently across two PHP versions.
+- **Completed & Verified (2026-12-29 — see [PHASE-4-VERIFICATION.md](./PHASE-4-VERIFICATION.md)):**
+  - [x] `localdev-domains` crate: strict RFC 2606 `.test` validator, lossless byte/BOM/CRLF/LF/legacy-ANSI `hosts` parser & managed-block diff codec, duplicate/conflict detector, backup catalog (`<DataRoot>\backups\hosts\`), DNS/HTTP loopback probe, `ShellExecuteExW("runas")` client.
+  - [x] SQLite Migration V4 (`VACUUM INTO` backup) extending `virtual_hosts` (`include_ipv6`, `desired_hosts_sync`, `last_hosts_hash`, `last_synced_at`, `last_error`) + `ErrorCode::{PermissionDenied, ElevationCancelled, Conflict}`.
+  - [x] `localdev-helper` standalone minimal binary (`1.98 MB` release — zero Tauri/WebView2/Tokio/SQLite/network): independent re-validation, request SHA-256 binding, reparse-point refusal, TOCTOU hash guard, sibling `hosts.localdev.last.bak`, atomic `MoveFileExW` replacement, `ipconfig.exe /flushdns`.
+  - [x] 9 typed Tauri IPC commands + compact **Local Domains** UI with mandatory UAC checkbox diff modal, conflict blocking, effective port display, optional hosts removal on disable, and backup restore preview.
+  - [x] **131 Rust tests passed, 0 failed, 1 gated (`OQ-4.4`); 0 Clippy warnings across 11 crates; 11/11 Vitest; release builds passed.**
+  - [ ] **Gated (`OQ-4.4`):** Real interactive Windows UAC / `hosts` smoke test (`localdev-phase4-smoke.test` add + remove with hash restore) awaiting separate explicit approval.
 
 ---
 
