@@ -1,0 +1,18 @@
+[package]
+name = "localdev-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+windows-sys.workspace = true
+uuid.workspace = true
+localdev-core = { path = "../localdev-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

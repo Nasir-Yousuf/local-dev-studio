@@ -1,0 +1,301 @@
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::windows::ffi::OsStringExt;
+
+use localdev_core::config::{SUGGESTED_ALT_APACHE_PORT, SUGGESTED_ALT_MYSQL_PORT};
+use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_LISTENER,
+};
+use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub local_address: String,
+    pub port: u16,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortOwner {
+    pub pid: u32,
+    pub process_name: Option<String>,
+    pub executable_path: Option<String>,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortConflictReport {
+    pub service: String,
+    pub configured_port: u16,
+    pub in_use: bool,
+    pub owners: Vec<PortOwner>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
+}
+
+/// Lists all TCP listening sockets across IPv4 and IPv6 using `GetExtendedTcpTable`.
+/// Purely read-only — never interacts with or terminates external processes.
+pub fn list_listening_tcp_ports() -> Vec<ListeningPort> {
+    let mut ports = list_tcp_v4();
+    ports.extend(list_tcp_v6());
+    ports.sort_by_key(|p| (p.port, p.pid));
+    ports
+}
+
+fn list_tcp_v4() -> Vec<ListeningPort> {
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u8; size as usize + 64];
+    let ret = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if ret != NO_ERROR {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    // SAFETY: Buffer is allocated for at least `size` bytes returned by GetExtendedTcpTable.
+    unsafe {
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        for row in rows {
+            let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
+            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+            results.push(ListeningPort {
+                local_address: ip.to_string(),
+                port,
+                pid: row.dwOwningPid,
+            });
+        }
+    }
+    results
+}
+
+fn list_tcp_v6() -> Vec<ListeningPort> {
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+        return Vec::new();
+    }
+
+    let mut buf = vec![0u8; size as usize + 64];
+    let ret = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            AF_INET6 as u32,
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if ret != NO_ERROR {
+        return Vec::new();
+    }
+
+    let mut results = Vec::new();
+    unsafe {
+        let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        for row in rows {
+            let ip = Ipv6Addr::from(row.ucLocalAddr);
+            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+            results.push(ListeningPort {
+                local_address: IpAddr::V6(ip).to_string(),
+                port,
+                pid: row.dwOwningPid,
+            });
+        }
+    }
+    results
+}
+
+/// Resolves executable path and process name for a PID if permitted by Windows.
+fn resolve_process_info(pid: u32) -> (Option<String>, Option<String>) {
+    if pid == 0 {
+        return (Some("System Idle Process".into()), None);
+    }
+    if pid == 4 {
+        return (Some("System".into()), None);
+    }
+
+    // SAFETY: Standard Win32 handle open/query/close lifecycle.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return (None, None);
+    }
+
+    let mut buf = vec![0u16; 1024];
+    let mut len: u32 = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+
+    if ok == 0 || len == 0 {
+        return (None, None);
+    }
+
+    let path = OsString::from_wide(&buf[..len as usize])
+        .to_string_lossy()
+        .into_owned();
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    (name, Some(path))
+}
+
+fn find_free_fallback(preferred: u16, occupied: &BTreeSet<u16>) -> u16 {
+    if !occupied.contains(&preferred) {
+        return preferred;
+    }
+    for candidate in (preferred + 1)..=preferred.saturating_add(50) {
+        if !occupied.contains(&candidate) {
+            return candidate;
+        }
+    }
+    preferred
+}
+
+/// Evaluates Apache and MySQL ports against active listeners and suggests non-conflicting
+/// alternatives (`8080` / `3307`) **without** modifying config or killing processes (OQ-5).
+pub fn inspect_service_ports(apache_port: u16, mysql_port: u16) -> Vec<PortConflictReport> {
+    let listeners = list_listening_tcp_ports();
+    let occupied: BTreeSet<u16> = listeners.iter().map(|l| l.port).collect();
+
+    vec![
+        build_report("apache", apache_port, SUGGESTED_ALT_APACHE_PORT, &listeners, &occupied),
+        build_report("mysql", mysql_port, SUGGESTED_ALT_MYSQL_PORT, &listeners, &occupied),
+    ]
+}
+
+fn build_report(
+    service: &str,
+    configured_port: u16,
+    preferred_alt: u16,
+    listeners: &[ListeningPort],
+    occupied: &BTreeSet<u16>,
+) -> PortConflictReport {
+    let matching: Vec<&ListeningPort> = listeners
+        .iter()
+        .filter(|l| l.port == configured_port)
+        .collect();
+
+    if matching.is_empty() {
+        return PortConflictReport {
+            service: service.into(),
+            configured_port,
+            in_use: false,
+            owners: Vec::new(),
+            suggested_port: None,
+            explanation: None,
+        };
+    }
+
+    let mut by_pid: std::collections::BTreeMap<u32, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for entry in matching {
+        by_pid
+            .entry(entry.pid)
+            .or_default()
+            .push(entry.local_address.clone());
+    }
+
+    let owners: Vec<PortOwner> = by_pid
+        .into_iter()
+        .map(|(pid, mut addresses)| {
+            addresses.sort();
+            addresses.dedup();
+            let (process_name, executable_path) = resolve_process_info(pid);
+            PortOwner {
+                pid,
+                process_name,
+                executable_path,
+                addresses,
+            }
+        })
+        .collect();
+
+    let suggested = find_free_fallback(preferred_alt, occupied);
+    let primary_owner = owners
+        .first()
+        .and_then(|o| o.process_name.as_deref())
+        .unwrap_or("another process");
+
+    let explanation = format!(
+        "Port {configured_port} is currently in use by {primary_owner}. LocalDev Studio will not stop or modify it. You can switch {service} to port {suggested} after confirming."
+    );
+
+    PortConflictReport {
+        service: service.into(),
+        configured_port,
+        in_use: true,
+        owners,
+        suggested_port: Some(suggested),
+        explanation: Some(explanation),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn detects_real_bound_tcp_listener_as_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        let current_pid = std::process::id();
+
+        let reports = inspect_service_ports(port, 0);
+        let apache = &reports[0];
+        assert!(apache.in_use, "expected bound port {port} to be detected");
+        assert!(apache.owners.iter().any(|o| o.pid == current_pid));
+        assert!(apache.suggested_port.is_some());
+        assert!(apache.explanation.is_some());
+    }
+
+    #[test]
+    fn fallback_skips_occupied_preferred_port() {
+        let mut occupied = BTreeSet::new();
+        occupied.insert(8080);
+        occupied.insert(8081);
+        assert_eq!(find_free_fallback(8080, &occupied), 8082);
+    }
+}
