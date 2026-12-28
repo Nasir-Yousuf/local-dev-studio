@@ -35,6 +35,8 @@ export interface AppSettings {
   apache_fastcgi_enabled?: boolean;
   apache_php_runtime_id?: string | null;
   apache_document_root?: string | null;
+  default_mysql_runtime_id?: string | null;
+  active_mysql_instance_id?: string | null;
 }
 
 export interface PathWarnings {

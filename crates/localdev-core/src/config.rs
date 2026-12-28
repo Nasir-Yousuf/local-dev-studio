@@ -45,6 +45,10 @@ pub struct AppSettings {
     pub apache_php_runtime_id: Option<String>,
     #[serde(default)]
     pub apache_document_root: Option<String>,
+    #[serde(default)]
+    pub default_mysql_runtime_id: Option<String>,
+    #[serde(default)]
+    pub active_mysql_instance_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -64,6 +68,8 @@ impl Default for AppSettings {
             apache_fastcgi_enabled: false,
             apache_php_runtime_id: None,
             apache_document_root: None,
+            default_mysql_runtime_id: None,
+            active_mysql_instance_id: None,
         }
     }
 }

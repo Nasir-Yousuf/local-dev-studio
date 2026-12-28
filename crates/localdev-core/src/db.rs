@@ -130,6 +130,33 @@ pub struct RuntimeDbRow {
     pub arch: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MysqlInstanceDbRow {
+    pub id: String,
+    pub runtime_id: String,
+    pub data_dir: String,
+    pub port: u16,
+    pub bind_address: String,
+    pub pipe_name: Option<String>,
+    pub credential_ref: Option<String>,
+    pub initialized_at: Option<String>,
+    pub last_clean_stop_at: Option<String>,
+    pub last_pid: Option<u32>,
+    pub last_pid_start_time: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupDbRow {
+    pub id: String,
+    pub kind: String,
+    pub target_id: String,
+    pub file_path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub created_at: String,
+    pub notes: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
@@ -495,6 +522,165 @@ impl MetadataDb {
         self.conn
             .execute("DELETE FROM runtimes WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    pub fn upsert_mysql_instance(&self, row: &MysqlInstanceDbRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO mysql_instances (
+                id, runtime_id, data_dir, port, bind_address, pipe_name,
+                credential_ref, initialized_at, last_clean_stop_at, last_pid, last_pid_start_time
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(id) DO UPDATE SET
+                runtime_id = excluded.runtime_id,
+                port = excluded.port,
+                bind_address = excluded.bind_address,
+                pipe_name = excluded.pipe_name,
+                credential_ref = excluded.credential_ref,
+                initialized_at = excluded.initialized_at,
+                last_clean_stop_at = excluded.last_clean_stop_at,
+                last_pid = excluded.last_pid,
+                last_pid_start_time = excluded.last_pid_start_time",
+            params![
+                row.id,
+                row.runtime_id,
+                row.data_dir,
+                row.port as i64,
+                row.bind_address,
+                row.pipe_name,
+                row.credential_ref,
+                row.initialized_at,
+                row.last_clean_stop_at,
+                row.last_pid.map(i64::from),
+                row.last_pid_start_time,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mysql_instance(&self, id: &str) -> Result<Option<MysqlInstanceDbRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, runtime_id, data_dir, port, bind_address, pipe_name,
+                        credential_ref, initialized_at, last_clean_stop_at, last_pid, last_pid_start_time
+                 FROM mysql_instances WHERE id = ?1",
+                params![id],
+                |row| {
+                    let port: i64 = row.get(3)?;
+                    let last_pid: Option<i64> = row.get(9)?;
+                    Ok(MysqlInstanceDbRow {
+                        id: row.get(0)?,
+                        runtime_id: row.get(1)?,
+                        data_dir: row.get(2)?,
+                        port: port.clamp(0, u16::MAX as i64) as u16,
+                        bind_address: row.get(4)?,
+                        pipe_name: row.get(5)?,
+                        credential_ref: row.get(6)?,
+                        initialized_at: row.get(7)?,
+                        last_clean_stop_at: row.get(8)?,
+                        last_pid: last_pid.map(|p| p as u32),
+                        last_pid_start_time: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_mysql_instances(&self) -> Result<Vec<MysqlInstanceDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, runtime_id, data_dir, port, bind_address, pipe_name,
+                    credential_ref, initialized_at, last_clean_stop_at, last_pid, last_pid_start_time
+             FROM mysql_instances ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let port: i64 = row.get(3)?;
+            let last_pid: Option<i64> = row.get(9)?;
+            Ok(MysqlInstanceDbRow {
+                id: row.get(0)?,
+                runtime_id: row.get(1)?,
+                data_dir: row.get(2)?,
+                port: port.clamp(0, u16::MAX as i64) as u16,
+                bind_address: row.get(4)?,
+                pipe_name: row.get(5)?,
+                credential_ref: row.get(6)?,
+                initialized_at: row.get(7)?,
+                last_clean_stop_at: row.get(8)?,
+                last_pid: last_pid.map(|p| p as u32),
+                last_pid_start_time: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_backup(&self, row: &BackupDbRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO backups (id, kind, target_id, file_path, size_bytes, sha256, created_at, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.id,
+                row.kind,
+                row.target_id,
+                row.file_path,
+                row.size_bytes as i64,
+                row.sha256,
+                row.created_at,
+                row.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_backup(&self, id: &str) -> Result<Option<BackupDbRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, target_id, file_path, size_bytes, sha256, created_at, notes
+                 FROM backups WHERE id = ?1",
+                params![id],
+                |row| {
+                    let size: i64 = row.get(4)?;
+                    Ok(BackupDbRow {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        target_id: row.get(2)?,
+                        file_path: row.get(3)?,
+                        size_bytes: size.max(0) as u64,
+                        sha256: row.get(5)?,
+                        created_at: row.get(6)?,
+                        notes: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_backups(&self, kind: &str, target_id: &str) -> Result<Vec<BackupDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, target_id, file_path, size_bytes, sha256, created_at, notes
+             FROM backups WHERE kind = ?1 AND target_id = ?2 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![kind, target_id], |row| {
+            let size: i64 = row.get(4)?;
+            Ok(BackupDbRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                target_id: row.get(2)?,
+                file_path: row.get(3)?,
+                size_bytes: size.max(0) as u64,
+                sha256: row.get(5)?,
+                created_at: row.get(6)?,
+                notes: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
 
