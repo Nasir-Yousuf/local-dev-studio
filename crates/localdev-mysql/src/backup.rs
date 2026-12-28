@@ -139,7 +139,7 @@ pub fn list_mysql_backups(
 /// promotes atomically (never overwrites an existing backup!).
 pub async fn create_mysql_backup(
     paths: &StoragePaths,
-    db: &MetadataDb,
+    db_path: &Path,
     redactor: &SecretRedactor,
     params: MysqlBackupParams<'_>,
     cancel: &CancellationToken,
@@ -336,7 +336,7 @@ pub async fn create_mysql_backup(
         .map(ToString::to_string)
         .or_else(|| validated_db.as_ref().map(|d| format!("db:{d}")));
 
-    db.insert_backup(&BackupDbRow {
+    let db_row = BackupDbRow {
         id: backup_id.clone(),
         kind: "mysql".into(),
         target_id: params.instance_id.to_string(),
@@ -345,7 +345,14 @@ pub async fn create_mysql_backup(
         sha256: sha256.clone(),
         created_at: now.clone(),
         notes: note_str.clone(),
-    })?;
+    };
+    let db_path_owned = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path_owned)?;
+        db.insert_backup(&db_row)
+    })
+    .await
+    .map_err(|e| MysqlError::BackupFailed(format!("SQLite catalog task failed: {e}")))??;
 
     Ok(BackupRecord {
         id: backup_id,
@@ -366,7 +373,7 @@ pub async fn create_mysql_backup(
 /// 4. Optional pre-restore safety backup succeeds before touching existing data.
 pub async fn restore_mysql_backup(
     paths: &StoragePaths,
-    db: &MetadataDb,
+    db_path: &Path,
     redactor: &SecretRedactor,
     params: MysqlRestoreParams<'_>,
     cancel: &CancellationToken,
@@ -378,9 +385,15 @@ pub async fn restore_mysql_backup(
         .as_deref()
         .ok_or_else(|| MysqlError::InvalidInstallation("mysql.exe not found.".into()))?;
 
-    let row = db.get_backup(params.backup_id)?.ok_or_else(|| {
-        MysqlError::BackupFailed(format!("Backup '{}' not found.", params.backup_id))
-    })?;
+    let db_path_owned = db_path.to_path_buf();
+    let backup_id_owned = params.backup_id.to_string();
+    let row = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path_owned)?;
+        db.get_backup(&backup_id_owned)
+    })
+    .await
+    .map_err(|e| MysqlError::BackupFailed(format!("SQLite lookup task failed: {e}")))??
+    .ok_or_else(|| MysqlError::BackupFailed(format!("Backup '{}' not found.", params.backup_id)))?;
     if row.kind != "mysql" || row.target_id != params.instance_id {
         return Err(MysqlError::BackupFailed(
             "Backup does not belong to the selected MySQL instance.".into(),
@@ -415,7 +428,7 @@ pub async fn restore_mysql_backup(
         Some(
             create_mysql_backup(
                 paths,
-                db,
+                db_path,
                 redactor,
                 MysqlBackupParams {
                     info: params.info,

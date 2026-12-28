@@ -505,7 +505,7 @@ async fn real_mysql_843_full_lifecycle_connection_admin_backup_and_restore() {
     let cancel = CancellationToken::new();
     let backup = create_mysql_backup(
         &paths,
-        &db,
+        &paths.metadata_db_path(),
         &redactor,
         MysqlBackupParams {
             info: &info,
@@ -533,7 +533,7 @@ async fn real_mysql_843_full_lifecycle_connection_admin_backup_and_restore() {
 
     restore_mysql_backup(
         &paths,
-        &db,
+        &paths.metadata_db_path(),
         &redactor,
         MysqlRestoreParams {
             info: &info,
@@ -561,7 +561,7 @@ async fn real_mysql_843_full_lifecycle_connection_admin_backup_and_restore() {
     fs::write(&backup.file_path, raw).unwrap();
     let tampered_res = restore_mysql_backup(
         &paths,
-        &db,
+        &paths.metadata_db_path(),
         &redactor,
         MysqlRestoreParams {
             info: &info,
