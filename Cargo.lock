@@ -2142,12 +2142,18 @@ dependencies = [
  "localdev-core",
  "localdev-mysql",
  "localdev-php",
+ "localdev-process",
  "localdev-win",
+ "mysql_async",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
