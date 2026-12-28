@@ -6,9 +6,11 @@ import {
   ProcessDiagnosticsPanel,
   ProcessStateBadge,
 } from "../features/processes/ProcessDiagnosticsPanel";
+import { ComposerManagerSection } from "../features/runtimes/ComposerManagerSection";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
 import type {
+  ComposerOverview,
   PhpOverview,
   ProcessDiagnostics,
   ProcessState,
@@ -276,5 +278,50 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText("TS")).toBeInTheDocument();
     expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Windows PATH is never modified/i)).toBeInTheDocument();
+  });
+
+  it("renders ComposerManagerSection with read-only external badge and safe controls", () => {
+    const overview: ComposerOverview = {
+      managed: [],
+      external: [
+        {
+          id: "external-laragon",
+          state: "DetectedExternal",
+          version: "2.10.3",
+          phar_path: "C:\\laragon\\bin\\composer\\composer.phar",
+          size_bytes: 3642137,
+          is_managed: false,
+          source_label: "laragon",
+          verified_with_php: "C:\\laragon\\bin\\php\\php-8.3.37-Win32-vs16-x64\\php.exe",
+          checksum: null,
+          signature: null,
+          verification_status: "unverified",
+          warnings: [],
+        },
+      ],
+      active_composer_id: null,
+      active_php: null,
+      config_path: "C:\\LocalDev\\config\\composer\\config.json",
+    };
+
+    render(
+      <ComposerManagerSection
+        overview={overview}
+        config={null}
+        lastResult={null}
+        busy={false}
+        onOpenOfficialUrl={vi.fn()}
+        onInstallPhar={vi.fn()}
+        onSetActive={vi.fn()}
+        onRunAction={vi.fn()}
+        onRequestProjectAction={vi.fn()}
+        onSaveConfig={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Composer Manager")).toBeInTheDocument();
+    expect(screen.getByText("Composer 2.10.3")).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/No automatic downloads or updates/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Diagnose/i })).toBeDisabled();
   });
 });

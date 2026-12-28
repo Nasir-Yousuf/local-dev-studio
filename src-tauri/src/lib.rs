@@ -2,6 +2,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use localdev_composer::{
+    ComposerAction, ComposerConfigSettings, ComposerConfigUpdateResult, ComposerError,
+    ComposerExecutionResult, ComposerInstallation, InstallComposerRequest,
+    OFFICIAL_COMPOSER_DOWNLOAD_URL, OFFICIAL_COMPOSER_HOME_URL, OFFICIAL_COMPOSER_PUBKEYS_URL,
+    build_execution_context, detect_external_composers, discover_managed_composers,
+    install_composer_from_phar, managed_composer_config_path, read_managed_composer_config,
+    run_composer_action, set_default_composer, write_managed_composer_config,
+};
 use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};
 use localdev_core::{
     ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, PathWarnings, SecretRedactor,
@@ -36,7 +44,9 @@ const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     "https://windows.php.net/",
     "https://dev.mysql.com/downloads/mysql/",
     "https://www.apachelounge.com/download/",
-    "https://getcomposer.org/download/",
+    OFFICIAL_COMPOSER_HOME_URL,
+    OFFICIAL_COMPOSER_DOWNLOAD_URL,
+    OFFICIAL_COMPOSER_PUBKEYS_URL,
 ];
 
 pub struct AppState {
@@ -68,6 +78,15 @@ pub struct PhpOverview {
     pub managed: Vec<PhpInspection>,
     pub external: Vec<PhpInspection>,
     pub active_selection: Option<PhpCliSelection>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ComposerOverview {
+    pub managed: Vec<ComposerInstallation>,
+    pub external: Vec<ComposerInstallation>,
+    pub active_composer_id: Option<String>,
+    pub active_php: Option<PhpCliSelection>,
+    pub config_path: String,
 }
 
 fn current_paths(db: &MetadataDb) -> Result<(AppSettings, StoragePaths), ApiError> {
@@ -488,6 +507,196 @@ async fn php_update_managed_ini(
 }
 
 #[tauri::command]
+async fn composer_list_installations(
+    state: State<'_, AppState>,
+) -> Result<ComposerOverview, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let settings = db.get_settings().map_err(ApiError::from)?;
+        let active_php = get_composer_php_context(&paths, &db).ok().flatten();
+        let probe_owned = active_php.as_ref().map(|p| {
+            (
+                PathBuf::from(&p.php_exe),
+                p.php_ini.as_deref().map(PathBuf::from),
+            )
+        });
+        let probe_ref = probe_owned
+            .as_ref()
+            .map(|(exe, ini)| (exe.as_path(), ini.as_deref()));
+
+        let managed = discover_managed_composers(&paths, &db, probe_ref).map_err(ApiError::from)?;
+        let external = detect_external_composers(probe_ref);
+        let config_path = managed_composer_config_path(&paths).display().to_string();
+
+        Ok(ComposerOverview {
+            managed,
+            external,
+            active_composer_id: settings.default_composer_runtime_id,
+            active_php,
+            config_path,
+        })
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("Composer discovery task failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
+async fn composer_install_phar(
+    state: State<'_, AppState>,
+    request: InstallComposerRequest,
+) -> Result<ComposerInstallation, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let php_ctx = get_composer_php_context(&paths, &db)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::from(ComposerError::NoPhpSelected))?;
+        let cancel = CancellationToken::new();
+        install_composer_from_phar(&paths, &db, &php_ctx, &request, &cancel).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("Composer install task failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
+async fn composer_set_default(
+    state: State<'_, AppState>,
+    composer_id: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        set_default_composer(&paths, &db, composer_id.as_deref()).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("Composer selection task failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
+fn composer_read_config(state: State<'_, AppState>) -> Result<ComposerConfigSettings, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    read_managed_composer_config(&paths).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn composer_update_config(
+    state: State<'_, AppState>,
+    config: ComposerConfigSettings,
+) -> Result<ComposerConfigUpdateResult, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    write_managed_composer_config(&paths, &config).map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn composer_run_action(
+    state: State<'_, AppState>,
+    action: ComposerAction,
+    working_dir: Option<String>,
+    explicit_composer_id: Option<String>,
+    explicit_php_runtime_id: Option<String>,
+) -> Result<ComposerExecutionResult, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+
+    let (ctx, cfg) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let ctx = build_execution_context(
+            &paths,
+            &db,
+            explicit_php_runtime_id.as_deref(),
+            explicit_composer_id.as_deref(),
+        )
+        .map_err(ApiError::from)?;
+        let cfg = read_managed_composer_config(&paths).map_err(ApiError::from)?;
+        Ok::<_, ApiError>((ctx, cfg))
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("Composer context setup failed: {e}"),
+        )
+    })??;
+
+    let wd = working_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let timeout = std::time::Duration::from_secs(cfg.process_timeout_secs.clamp(10, 1800));
+    let cancel = CancellationToken::new();
+
+    run_composer_action(
+        &ctx,
+        &cfg,
+        &action,
+        wd.as_deref(),
+        timeout,
+        &redactor,
+        &cancel,
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
 fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), ApiError> {
     if !ALLOWED_EXTERNAL_URLS.contains(&url.as_str()) {
         return Err(ApiError::new(
@@ -564,6 +773,12 @@ pub fn run() {
             php_set_default_cli,
             php_read_managed_ini,
             php_update_managed_ini,
+            composer_list_installations,
+            composer_install_phar,
+            composer_set_default,
+            composer_read_config,
+            composer_update_config,
+            composer_run_action,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");

@@ -312,3 +312,84 @@ export interface IniUpdateResult {
   backup_path: string | null;
   validation_output: string;
 }
+
+export type ComposerState =
+  | "NotInstalled"
+  | "DetectedExternal"
+  | "Downloading"
+  | "Verifying"
+  | "Installed"
+  | "Failed"
+  | "UpdateAvailable";
+
+export interface ComposerInstallation {
+  id: string;
+  state: ComposerState;
+  version: string | null;
+  phar_path: string;
+  size_bytes: number;
+  is_managed: boolean;
+  source_label: string;
+  verified_with_php: string | null;
+  checksum: ChecksumInfo | null;
+  signature: SignatureInfo | null;
+  verification_status: VerificationStatus;
+  warnings: string[];
+}
+
+export interface ComposerOverview {
+  managed: ComposerInstallation[];
+  external: ComposerInstallation[];
+  active_composer_id: string | null;
+  active_php: PhpCliSelection | null;
+  config_path: string;
+}
+
+export interface InstallComposerRequest {
+  id: string;
+  phar_path: string;
+  expected_sha384: string | null;
+  signature_path: string | null;
+  public_key_path: string | null;
+  allow_unverified: boolean;
+  notes: string | null;
+}
+
+export type ComposerAction =
+  | { action: "version" }
+  | { action: "diagnose" }
+  | { action: "validate" }
+  | { action: "install"; no_dev?: boolean; prefer_dist?: boolean }
+  | { action: "update"; dry_run?: boolean }
+  | { action: "require"; package: string; dev?: boolean }
+  | { action: "remove"; package: string; dev?: boolean }
+  | { action: "dump_autoload"; optimize?: boolean }
+  | { action: "clear_cache" };
+
+export interface ComposerExecutionResult {
+  action: string;
+  php_exe: string;
+  php_version: string;
+  composer_phar: string;
+  working_dir: string | null;
+  exit_code: number | null;
+  succeeded: boolean;
+  duration_ms: number;
+  stdout_lines: string[];
+  stderr_lines: string[];
+  modified_project: boolean;
+}
+
+export interface ComposerConfigSettings {
+  process_timeout_secs: number;
+  cache_ttl_secs: number;
+  preferred_install: string;
+  http_proxy: string | null;
+  https_proxy: string | null;
+  extra_repositories: string[];
+}
+
+export interface ComposerConfigUpdateResult {
+  config_path: string;
+  backup_path: string | null;
+}

@@ -27,28 +27,38 @@ import {
   getVendorGuides,
   hasTauriBridge,
   importRuntimeArchive,
+  installComposerPhar,
+  listComposerInstallations,
   listPhpInstallations,
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
   readAppLogTail,
+  readComposerConfig,
   recoverInterruptedImports,
   removeRuntime,
   restartProcess,
+  runComposerAction,
   setDefaultCliPhp,
+  setDefaultComposer,
   startProcess,
   stopProcess,
+  updateComposerConfig,
   updateManagedPhpIni,
   updateSettings,
   validateRuntime,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
+import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
 import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
   ApiError,
   AppSettings,
+  ComposerConfigSettings,
+  ComposerExecutionResult,
+  ComposerOverview,
   DetectedArchive,
   DoctorSnapshot,
   LogTailResult,
@@ -112,6 +122,9 @@ export default function App() {
   const [runtimes, setRuntimes] = useState<RuntimeMetadata[]>([]);
   const [detectedArchives, setDetectedArchives] = useState<DetectedArchive[]>([]);
   const [phpOverview, setPhpOverview] = useState<PhpOverview | null>(null);
+  const [composerOverview, setComposerOverview] = useState<ComposerOverview | null>(null);
+  const [composerConfig, setComposerConfig] = useState<ComposerConfigSettings | null>(null);
+  const [composerResult, setComposerResult] = useState<ComposerExecutionResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -123,7 +136,18 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [doc, cfg, logTail, procList, guideList, rtList, dlList, phpData] = await Promise.all([
+      const [
+        doc,
+        cfg,
+        logTail,
+        procList,
+        guideList,
+        rtList,
+        dlList,
+        phpData,
+        compData,
+        compCfg,
+      ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
         readAppLogTail(200),
@@ -132,6 +156,8 @@ export default function App() {
         listRuntimes(),
         detectDownloads(),
         listPhpInstallations(),
+        listComposerInstallations(),
+        readComposerConfig(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -142,6 +168,8 @@ export default function App() {
       setRuntimes(rtList);
       setDetectedArchives(dlList);
       setPhpOverview(phpData);
+      setComposerOverview(compData);
+      setComposerConfig(compCfg);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -185,7 +213,7 @@ export default function App() {
   function requestOpenUrl(label: string, url: string) {
     setPending({
       title: `Open official download page?`,
-      description: `This will open the official Microsoft page for "${label}" in your default browser:\n${url}`,
+      description: `This will open the official vendor page for "${label}" in your default browser:\n${url}`,
       confirmLabel: "Open in Browser",
       run: async () => {
         await openApprovedExternalUrl(url);
@@ -502,6 +530,89 @@ export default function App() {
                     .then(() => {
                       setNotice(
                         `Extension '${toggle.name}' ${toggle.enabled ? "enabled" : "disabled"} and validated.`,
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+              />
+              <ComposerManagerSection
+                overview={composerOverview}
+                config={composerConfig}
+                lastResult={composerResult}
+                busy={loading}
+                onOpenOfficialUrl={requestOpenUrl}
+                onInstallPhar={(req) => {
+                  setLoading(true);
+                  setError(null);
+                  setNotice(null);
+                  void installComposerPhar(req)
+                    .then((inst) => {
+                      setNotice(
+                        `Installed Composer ${inst.version ?? inst.id} (${inst.verification_status}).`,
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onSetActive={(composerId) => {
+                  setLoading(true);
+                  setError(null);
+                  void setDefaultComposer(composerId)
+                    .then((selected) => {
+                      setNotice(
+                        selected
+                          ? `Active Composer set to '${selected}' (Windows PATH unchanged).`
+                          : "Cleared active Composer selection.",
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRunAction={(action, workingDir) => {
+                  setLoading(true);
+                  setError(null);
+                  void runComposerAction(action, workingDir)
+                    .then((res) => {
+                      setComposerResult(res);
+                      setNotice(
+                        `Composer '${res.action}' finished (exit ${res.exit_code ?? "?"}).`,
+                      );
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestProjectAction={(title, description, confirmLabel, action, workingDir) => {
+                  setPending({
+                    title,
+                    description,
+                    confirmLabel,
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        const res = await runComposerAction(action, workingDir);
+                        setComposerResult(res);
+                        setNotice(
+                          `Composer '${res.action}' finished (exit ${res.exit_code ?? "?"}).`,
+                        );
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onSaveConfig={(nextCfg) => {
+                  setLoading(true);
+                  setError(null);
+                  void updateComposerConfig(nextCfg)
+                    .then((res) => {
+                      setNotice(
+                        res.backup_path
+                          ? `Composer config saved (backup created).`
+                          : "Composer config saved.",
                       );
                       return refreshAll();
                     })

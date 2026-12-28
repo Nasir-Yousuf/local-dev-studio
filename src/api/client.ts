@@ -1,11 +1,18 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  ComposerAction,
+  ComposerConfigSettings,
+  ComposerConfigUpdateResult,
+  ComposerExecutionResult,
+  ComposerInstallation,
+  ComposerOverview,
   DetectedArchive,
   DoctorSnapshot,
   ExtensionToggle,
   ImportRuntimeRequest,
   IniUpdateResult,
+  InstallComposerRequest,
   LogTailResult,
   OfficialVendorGuide,
   PhpCliSelection,
@@ -135,5 +142,45 @@ export async function updateManagedPhpIni(
     runtimeId,
     directives,
     extToggles,
+  });
+}
+
+export async function listComposerInstallations(): Promise<ComposerOverview> {
+  return invoke<ComposerOverview>("composer_list_installations");
+}
+
+export async function installComposerPhar(
+  request: InstallComposerRequest,
+): Promise<ComposerInstallation> {
+  return invoke<ComposerInstallation>("composer_install_phar", { request });
+}
+
+export async function setDefaultComposer(
+  composerId: string | null,
+): Promise<string | null> {
+  return invoke<string | null>("composer_set_default", { composerId });
+}
+
+export async function readComposerConfig(): Promise<ComposerConfigSettings> {
+  return invoke<ComposerConfigSettings>("composer_read_config");
+}
+
+export async function updateComposerConfig(
+  config: ComposerConfigSettings,
+): Promise<ComposerConfigUpdateResult> {
+  return invoke<ComposerConfigUpdateResult>("composer_update_config", { config });
+}
+
+export async function runComposerAction(
+  action: ComposerAction,
+  workingDir: string | null = null,
+  explicitComposerId: string | null = null,
+  explicitPhpRuntimeId: string | null = null,
+): Promise<ComposerExecutionResult> {
+  return invoke<ComposerExecutionResult>("composer_run_action", {
+    action,
+    workingDir,
+    explicitComposerId,
+    explicitPhpRuntimeId,
   });
 }
