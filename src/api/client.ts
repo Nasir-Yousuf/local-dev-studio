@@ -219,6 +219,16 @@ export async function cancelComposerAction(taskId: string): Promise<boolean> {
   return invoke<boolean>("composer_cancel_action", { taskId });
 }
 
+export async function listTasks(
+  limit: number | null = null,
+): Promise<import("../types/ipc").TaskSnapshot[]> {
+  return invoke<import("../types/ipc").TaskSnapshot[]>("task_list", { limit });
+}
+
+export async function cancelTask(taskId: string): Promise<boolean> {
+  return invoke<boolean>("task_cancel", { taskId });
+}
+
 export async function listApacheInstallations(): Promise<ApacheOverview> {
   return invoke<ApacheOverview>("apache_list_installations");
 }

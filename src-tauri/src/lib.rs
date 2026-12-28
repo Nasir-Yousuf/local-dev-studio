@@ -1,10 +1,11 @@
 pub mod domains_ipc;
 pub mod orchestrator;
+pub mod tasks;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use localdev_apache::{
     APACHE_LOUNGE_DOWNLOAD_URL, APACHE_PROCESS_ID, ApacheBuildInfo, ApacheConfigSettings,
@@ -79,6 +80,8 @@ use crate::orchestrator::{
     StackOperationReport, StackStatus, active_managed_services, build_stack_status,
     execute_stack_start_all, execute_stack_stop_all, recover_persisted_services,
 };
+use crate::tasks::{TaskRegistry, TaskSnapshot};
+use localdev_core::TaskStatus;
 use localdev_domains::{
     DomainCheckResult, HelperOperation, HostsDiffPreview, HostsEntry, cleanup_stale_helper_ipc,
     system_hosts_path,
@@ -108,45 +111,9 @@ pub struct AppState {
     redactor: SecretRedactor,
     process_manager: ProcessManager,
     stack_op_lock: tokio::sync::Mutex<()>,
-    active_composer_tasks: Arc<tokio::sync::Mutex<HashMap<String, CancellationToken>>>,
-    composer_task_seq: AtomicU64,
+    task_registry: TaskRegistry,
     allow_exit: AtomicBool,
     _logging_guard: LoggingGuard,
-}
-
-fn validate_composer_task_id(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
-        || !trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return Err(ApiError::new(
-            ErrorCode::ValidationFailed,
-            "Invalid Composer task_id. Use 1–64 ASCII letters, digits, '-' or '_'.",
-        ));
-    }
-    Ok(trimmed.to_string())
-}
-
-struct ComposerTaskGuard {
-    map: Arc<tokio::sync::Mutex<HashMap<String, CancellationToken>>>,
-    task_id: String,
-}
-
-impl Drop for ComposerTaskGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.map.try_lock() {
-            guard.remove(&self.task_id);
-        } else {
-            let map = self.map.clone();
-            let id = self.task_id.clone();
-            tauri::async_runtime::spawn(async move {
-                map.lock().await.remove(&id);
-            });
-        }
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -960,30 +927,18 @@ async fn composer_run_action(
         .map(PathBuf::from);
     let timeout = std::time::Duration::from_secs(cfg.process_timeout_secs.clamp(10, 1800));
 
-    let active_id = match task_id {
-        Some(raw) => validate_composer_task_id(&raw)?,
-        None => format!(
-            "composer-{}",
-            state.composer_task_seq.fetch_add(1, Ordering::Relaxed) + 1
-        ),
-    };
-    let cancel = CancellationToken::new();
-    {
-        let mut tasks = state.active_composer_tasks.lock().await;
-        if tasks.contains_key(&active_id) {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                format!("Composer task '{active_id}' is already running."),
-            ));
-        }
-        tasks.insert(active_id.clone(), cancel.clone());
-    }
-    let _guard = ComposerTaskGuard {
-        map: state.active_composer_tasks.clone(),
-        task_id: active_id,
-    };
+    let (snap, cancel, mut guard) = state
+        .task_registry
+        .start_task(
+            task_id.as_deref(),
+            "composer",
+            None,
+            &format!("Composer action: {:?}", action),
+            None,
+        )
+        .await?;
 
-    run_composer_action_with_root(
+    let result = run_composer_action_with_root(
         &ctx,
         &cfg,
         &action,
@@ -993,8 +948,41 @@ async fn composer_run_action(
         &redactor,
         &cancel,
     )
-    .await
-    .map_err(ApiError::from)
+    .await;
+
+    match result {
+        Ok(res) => {
+            let status = if res.succeeded {
+                TaskStatus::Succeeded
+            } else {
+                TaskStatus::Failed
+            };
+            let err_msg = (!res.succeeded).then(|| {
+                res.stderr_lines
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| format!("Composer exited with code {:?}", res.exit_code))
+            });
+            state
+                .task_registry
+                .finish_task(&snap.id, status, err_msg.as_deref(), Some(&mut guard))
+                .await;
+            Ok(res)
+        }
+        Err(err) => {
+            let status = if matches!(err, ComposerError::Cancelled) {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Failed
+            };
+            let api_err = ApiError::from(err);
+            state
+                .task_registry
+                .finish_task(&snap.id, status, Some(&api_err.message), Some(&mut guard))
+                .await;
+            Err(api_err)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1002,19 +990,20 @@ async fn composer_cancel_action(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<bool, ApiError> {
-    let clean_id = validate_composer_task_id(&task_id)?;
-    let token = state
-        .active_composer_tasks
-        .lock()
-        .await
-        .get(&clean_id)
-        .cloned();
-    if let Some(cancel) = token {
-        cancel.cancel();
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    state.task_registry.cancel_task(&task_id).await
+}
+
+#[tauri::command]
+async fn task_list(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<TaskSnapshot>, ApiError> {
+    Ok(state.task_registry.list_tasks(limit).await)
+}
+
+#[tauri::command]
+async fn task_cancel(state: State<'_, AppState>, task_id: String) -> Result<bool, ApiError> {
+    state.task_registry.cancel_task(&task_id).await
 }
 
 #[tauri::command]
@@ -2729,6 +2718,7 @@ pub fn run() {
 
     let redactor = SecretRedactor::new();
     let process_manager = ProcessManager::new(redactor.clone());
+    let task_registry = TaskRegistry::new(redactor.clone());
     let logging_guard = init_logging(&active_paths.app_logs_dir(), redactor.clone())
         .expect("Failed to initialize tracing logs");
 
@@ -2749,8 +2739,7 @@ pub fn run() {
             redactor,
             process_manager,
             stack_op_lock: tokio::sync::Mutex::new(()),
-            active_composer_tasks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            composer_task_seq: AtomicU64::new(0),
+            task_registry,
             allow_exit: AtomicBool::new(false),
             _logging_guard: logging_guard,
         })
@@ -2808,6 +2797,8 @@ pub fn run() {
             composer_update_config,
             composer_run_action,
             composer_cancel_action,
+            task_list,
+            task_cancel,
             apache_list_installations,
             apache_get_diagnostics,
             apache_set_active_version,

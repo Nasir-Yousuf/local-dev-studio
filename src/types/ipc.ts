@@ -29,6 +29,21 @@ export const ALL_ERROR_CODES: readonly ErrorCode[] = [
   "INTERNAL_ERROR",
 ] as const;
 
+export interface TaskSnapshot {
+  id: string;
+  kind: string;
+  project_id: string | null;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  summary: string;
+  progress: number | null;
+  progress_message: string | null;
+  log_path: string | null;
+  error_message: string | null;
+  started_at: string;
+  finished_at: string | null;
+  cancellable: boolean;
+}
+
 export interface ApiError {
   code: ErrorCode;
   message: string;
