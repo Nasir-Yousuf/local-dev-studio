@@ -42,11 +42,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_JobObjects",
     "Win32_System_Registry",
     "Win32_System_Threading",
+] }
+mysql_async = { version = "0.37", default-features = false, features = [
+    "minimal-rust",
+    "rustls-tls",
+    "tls12",
+    "ring",
 ] }
 tempfile = "3"
 

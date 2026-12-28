@@ -2,6 +2,7 @@ pub mod credentials;
 pub mod ports;
 pub mod prerequisites;
 pub mod process;
+pub mod secure_file;
 
 pub use credentials::{delete_secret, read_secret, store_secret};
 pub use ports::{
@@ -16,3 +17,4 @@ pub use process::{
     CREATE_NO_WINDOW, JobObject, ProcessIdentity, capture_process_identity, is_pid_alive,
     signal_named_event, terminate_verified_process, verify_process_identity,
 };
+pub use secure_file::{SecureTempFile, cleanup_stale_secure_files, ensure_not_reparse_point};
