@@ -31,6 +31,10 @@ export interface AppSettings {
   theme: ThemePreference;
   default_php_runtime_id: string | null;
   default_composer_runtime_id?: string | null;
+  default_apache_runtime_id?: string | null;
+  apache_fastcgi_enabled?: boolean;
+  apache_php_runtime_id?: string | null;
+  apache_document_root?: string | null;
 }
 
 export interface PathWarnings {

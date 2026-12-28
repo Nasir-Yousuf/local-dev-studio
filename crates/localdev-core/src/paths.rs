@@ -97,12 +97,24 @@ impl StoragePaths {
         self.data_root.join("config")
     }
 
+    pub fn config_apache_dir(&self) -> PathBuf {
+        self.config_dir().join("apache")
+    }
+
     pub fn config_apache_vhosts_dir(&self) -> PathBuf {
-        self.config_dir().join("apache").join("vhosts")
+        self.config_apache_dir().join("vhosts")
     }
 
     pub fn config_apache_custom_dir(&self) -> PathBuf {
-        self.config_dir().join("apache").join("custom")
+        self.config_apache_dir().join("custom")
+    }
+
+    pub fn apache_htdocs_dir(&self) -> PathBuf {
+        self.data_root.join("www")
+    }
+
+    pub fn apache_run_dir(&self) -> PathBuf {
+        self.data_root.join("cache").join("apache")
     }
 
     pub fn config_php_dir(&self) -> PathBuf {
@@ -188,8 +200,11 @@ impl StoragePaths {
             self.runtime_composer_dir(),
             self.runtime_ca_dir(),
             self.mysql_data_dir(),
+            self.config_apache_dir(),
             self.config_apache_vhosts_dir(),
             self.config_apache_custom_dir(),
+            self.apache_htdocs_dir(),
+            self.apache_run_dir(),
             self.config_php_dir(),
             self.config_mysql_dir(),
             self.config_composer_dir(),

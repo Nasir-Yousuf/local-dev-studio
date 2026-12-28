@@ -37,6 +37,14 @@ pub struct AppSettings {
     pub default_php_runtime_id: Option<String>,
     #[serde(default)]
     pub default_composer_runtime_id: Option<String>,
+    #[serde(default)]
+    pub default_apache_runtime_id: Option<String>,
+    #[serde(default)]
+    pub apache_fastcgi_enabled: bool,
+    #[serde(default)]
+    pub apache_php_runtime_id: Option<String>,
+    #[serde(default)]
+    pub apache_document_root: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -52,6 +60,10 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             default_php_runtime_id: None,
             default_composer_runtime_id: None,
+            default_apache_runtime_id: None,
+            apache_fastcgi_enabled: false,
+            apache_php_runtime_id: None,
+            apache_document_root: None,
         }
     }
 }
