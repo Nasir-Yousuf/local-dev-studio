@@ -21,6 +21,8 @@ import {
   clearProcessOutput,
   detectDownloads,
   discoverRuntimesFromDisk,
+  getApacheDiagnostics,
+  getApacheLogs,
   getDoctorSnapshot,
   getProcessDiagnostics,
   getSettings,
@@ -28,6 +30,7 @@ import {
   hasTauriBridge,
   importRuntimeArchive,
   installComposerPhar,
+  listApacheInstallations,
   listComposerInstallations,
   listPhpInstallations,
   listProcesses,
@@ -36,24 +39,35 @@ import {
   readAppLogTail,
   readComposerConfig,
   recoverInterruptedImports,
+  reloadApache,
   removeRuntime,
+  restartApache,
   restartProcess,
   runComposerAction,
+  setActiveApacheVersion,
   setDefaultCliPhp,
   setDefaultComposer,
+  startApache,
   startProcess,
+  stopApache,
   stopProcess,
+  updateApacheConfig,
   updateComposerConfig,
   updateManagedPhpIni,
   updateSettings,
+  validateApacheConfig,
   validateRuntime,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
+import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
 import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
+  ApacheDiagnostics,
+  ApacheLogResult,
+  ApacheOverview,
   ApiError,
   AppSettings,
   ComposerConfigSettings,
@@ -125,6 +139,9 @@ export default function App() {
   const [composerOverview, setComposerOverview] = useState<ComposerOverview | null>(null);
   const [composerConfig, setComposerConfig] = useState<ComposerConfigSettings | null>(null);
   const [composerResult, setComposerResult] = useState<ComposerExecutionResult | null>(null);
+  const [apacheOverview, setApacheOverview] = useState<ApacheOverview | null>(null);
+  const [apacheDiagnostics, setApacheDiagnostics] = useState<ApacheDiagnostics | null>(null);
+  const [apacheLogs, setApacheLogs] = useState<ApacheLogResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -147,6 +164,7 @@ export default function App() {
         phpData,
         compData,
         compCfg,
+        apData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -158,6 +176,7 @@ export default function App() {
         listPhpInstallations(),
         listComposerInstallations(),
         readComposerConfig(),
+        listApacheInstallations(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -170,6 +189,7 @@ export default function App() {
       setPhpOverview(phpData);
       setComposerOverview(compData);
       setComposerConfig(compCfg);
+      setApacheOverview(apData);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -618,6 +638,108 @@ export default function App() {
                     })
                     .catch((e) => setError(formatError(e)))
                     .finally(() => setLoading(false));
+                }}
+              />
+              <ApacheManagerSection
+                overview={apacheOverview}
+                phpOverview={phpOverview}
+                diagnostics={apacheDiagnostics}
+                logs={apacheLogs}
+                busy={loading}
+                onOpenOfficialUrl={requestOpenUrl}
+                onSetActive={(runtimeId) => {
+                  setLoading(true);
+                  setError(null);
+                  void setActiveApacheVersion(runtimeId)
+                    .then((selected) => {
+                      setNotice(
+                        selected
+                          ? `Active Apache set to '${selected}' (Windows PATH unchanged).`
+                          : "Cleared active Apache selection.",
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestConfigUpdate={(nextCfg) => {
+                  setPending({
+                    title: "Apply Apache configuration?",
+                    description: `LocalDev Studio will validate the candidate config with httpd.exe -t, back up the existing config, and listen on ${nextCfg.bind_address}:${nextCfg.port}. External Apache installs will never be touched.`,
+                    confirmLabel: "Validate & Apply",
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        const res = await updateApacheConfig(nextCfg);
+                        setNotice(`Apache config applied (${res.validation_output}).`);
+                        await refreshAll();
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onValidateConfig={() => {
+                  setLoading(true);
+                  setError(null);
+                  void validateApacheConfig()
+                    .then((res) => setNotice(`Apache syntax check: ${res.validation_output}`))
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onStart={() => {
+                  setLoading(true);
+                  setError(null);
+                  void startApache()
+                    .then(() => {
+                      setNotice("Apache started (waiting for HTTP health probe).");
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onStop={() => {
+                  setLoading(true);
+                  setError(null);
+                  void stopApache()
+                    .then(() => {
+                      setNotice("Apache stopped gracefully.");
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRestart={() => {
+                  setLoading(true);
+                  setError(null);
+                  void restartApache()
+                    .then(() => {
+                      setNotice("Apache restarted.");
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onReload={() => {
+                  setLoading(true);
+                  setError(null);
+                  void reloadApache()
+                    .then(() => {
+                      setNotice("Apache reloaded after preflight validation.");
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onLoadDiagnostics={() => {
+                  void getApacheDiagnostics()
+                    .then(setApacheDiagnostics)
+                    .catch((e) => setError(formatError(e)));
+                }}
+                onLoadLogs={(kind) => {
+                  void getApacheLogs(kind, 200)
+                    .then(setApacheLogs)
+                    .catch((e) => setError(formatError(e)));
                 }}
               />
               <RuntimeManagerPanel

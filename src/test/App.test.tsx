@@ -6,10 +6,12 @@ import {
   ProcessDiagnosticsPanel,
   ProcessStateBadge,
 } from "../features/processes/ProcessDiagnosticsPanel";
+import { ApacheManagerSection } from "../features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "../features/runtimes/ComposerManagerSection";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
 import type {
+  ApacheOverview,
   ComposerOverview,
   PhpOverview,
   ProcessDiagnostics,
@@ -323,5 +325,114 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
     expect(screen.getByText(/No automatic downloads or updates/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Diagnose/i })).toBeDisabled();
+  });
+
+  it("renders ApacheManagerSection with read-only external badge and third-party note", () => {
+    const overview: ApacheOverview = {
+      managed: [],
+      external: [
+        {
+          id: "external-laragon-2.4.71",
+          state: "DetectedExternal",
+          info: {
+            server_root: "C:\\laragon\\bin\\apache\\httpd-2.4.71-261112-Win64-VS18",
+            httpd_exe: "C:\\laragon\\bin\\apache\\httpd-2.4.71-261112-Win64-VS18\\bin\\httpd.exe",
+            version: "2.4.71",
+            major: 2,
+            minor: 4,
+            patch: 71,
+            arch: "x64",
+            distribution_label: "Apache Lounge (third-party Windows build)",
+            vc_tag: "VS18",
+            mpm: "WinNT",
+            module_magic_number: "20120211:142",
+            apr_info: "APR 1.7.6",
+            banner: "Server version: Apache/2.4.71 (Win64)",
+            conf_dir_exists: true,
+            mime_types_exists: true,
+            missing_core_dlls: [],
+            modules_count: 123,
+            fcgid_module_path: null,
+            is_managed: false,
+            runtime_id: null,
+            source_label: "laragon",
+          },
+          validation: {
+            is_valid: true,
+            is_x64: true,
+            is_2_4: true,
+            vc_runtime_ok: true,
+            core_dlls_ok: true,
+            mime_types_ok: true,
+            has_mod_fcgid: false,
+            warnings: ["mod_fcgid.so not found in modules\\."],
+            errors: [],
+          },
+          verification_status: "unverified",
+        },
+      ],
+      status: {
+        state: "NotInstalled",
+        active_runtime_id: null,
+        version: null,
+        httpd_exe: null,
+        server_root: null,
+        config_path: "C:\\LocalDev\\config\\apache\\httpd.conf",
+        bind_address: "127.0.0.1",
+        port: 80,
+        document_root: "C:\\LocalDev\\www",
+        fastcgi_enabled: false,
+        selected_php_runtime_id: null,
+        selected_php_cgi: null,
+        pid: null,
+        http_healthy: false,
+        last_health_message: null,
+        process: null,
+      },
+      config_settings: {
+        bind_address: "127.0.0.1",
+        port: 80,
+        server_name: "127.0.0.1",
+        document_root: "C:\\LocalDev\\www",
+        directory_index: "index.php index.html",
+        allow_override: "All",
+        enable_directory_listing: false,
+        fastcgi_enabled: false,
+        fcgid_module_path: null,
+        php_runtime_id: null,
+        fcgid_max_processes: 16,
+        fcgid_max_processes_per_class: 4,
+        fcgid_max_request_len: 67108864,
+        fcgid_io_timeout_secs: 120,
+        fcgid_connect_timeout_secs: 15,
+        fcgid_max_requests_per_process: 1000,
+      },
+      fastcgi_report: null,
+    };
+
+    render(
+      <ApacheManagerSection
+        overview={overview}
+        phpOverview={null}
+        diagnostics={null}
+        logs={null}
+        busy={false}
+        onOpenOfficialUrl={vi.fn()}
+        onSetActive={vi.fn()}
+        onRequestConfigUpdate={vi.fn()}
+        onValidateConfig={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onRestart={vi.fn()}
+        onReload={vi.fn()}
+        onLoadDiagnostics={vi.fn()}
+        onLoadLogs={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Apache HTTP Server")).toBeInTheDocument();
+    expect(screen.getByText("Apache 2.4.71")).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/third-party \(Apache Lounge\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Start$/i })).toBeDisabled();
   });
 });

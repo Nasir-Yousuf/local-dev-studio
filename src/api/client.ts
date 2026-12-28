@@ -1,5 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ApacheConfigSettings,
+  ApacheConfigUpdateResult,
+  ApacheDiagnostics,
+  ApacheLogResult,
+  ApacheOverview,
   AppSettings,
   ComposerAction,
   ComposerConfigSettings,
@@ -10,6 +15,7 @@ import type {
   DetectedArchive,
   DoctorSnapshot,
   ExtensionToggle,
+  FastCgiValidationReport,
   ImportRuntimeRequest,
   IniUpdateResult,
   InstallComposerRequest,
@@ -183,4 +189,61 @@ export async function runComposerAction(
     explicitComposerId,
     explicitPhpRuntimeId,
   });
+}
+
+export async function listApacheInstallations(): Promise<ApacheOverview> {
+  return invoke<ApacheOverview>("apache_list_installations");
+}
+
+export async function getApacheDiagnostics(): Promise<ApacheDiagnostics> {
+  return invoke<ApacheDiagnostics>("apache_get_diagnostics");
+}
+
+export async function setActiveApacheVersion(
+  runtimeId: string | null,
+): Promise<string | null> {
+  return invoke<string | null>("apache_set_active_version", { runtimeId });
+}
+
+export async function validateApacheConfig(): Promise<ApacheConfigUpdateResult> {
+  return invoke<ApacheConfigUpdateResult>("apache_validate_config");
+}
+
+export async function updateApacheConfig(
+  config: ApacheConfigSettings,
+): Promise<ApacheConfigUpdateResult> {
+  return invoke<ApacheConfigUpdateResult>("apache_update_config", { config });
+}
+
+export async function validateApacheFastCgi(
+  phpRuntimeId: string,
+  fcgidModulePath: string | null = null,
+): Promise<FastCgiValidationReport> {
+  return invoke<FastCgiValidationReport>("apache_validate_fastcgi", {
+    phpRuntimeId,
+    fcgidModulePath,
+  });
+}
+
+export async function startApache(): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("apache_start");
+}
+
+export async function stopApache(): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("apache_stop");
+}
+
+export async function restartApache(): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("apache_restart");
+}
+
+export async function reloadApache(): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("apache_reload");
+}
+
+export async function getApacheLogs(
+  logKind: "error" | "access",
+  maxLines = 200,
+): Promise<ApacheLogResult> {
+  return invoke<ApacheLogResult>("apache_get_logs", { logKind, maxLines });
 }

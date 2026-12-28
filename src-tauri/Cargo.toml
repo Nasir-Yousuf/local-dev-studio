@@ -28,3 +28,4 @@ localdev-process = { path = "../crates/localdev-process" }
 localdev-runtime = { path = "../crates/localdev-runtime" }
 localdev-php = { path = "../crates/localdev-php" }
 localdev-composer = { path = "../crates/localdev-composer" }
+localdev-apache = { path = "../crates/localdev-apache" }

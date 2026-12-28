@@ -397,3 +397,148 @@ export interface ComposerConfigUpdateResult {
   config_path: string;
   backup_path: string | null;
 }
+
+export type ApacheState =
+  | "NotInstalled"
+  | "DetectedExternal"
+  | "Importing"
+  | "Verifying"
+  | "Installed"
+  | "Configured"
+  | "Starting"
+  | "Running"
+  | "Healthy"
+  | "Degraded"
+  | "Stopping"
+  | "Stopped"
+  | "Crashed"
+  | "Failed";
+
+export interface ApacheBuildInfo {
+  server_root: string;
+  httpd_exe: string;
+  version: string;
+  major: number;
+  minor: number;
+  patch: number;
+  arch: string;
+  distribution_label: string;
+  vc_tag: string | null;
+  mpm: string | null;
+  module_magic_number: string | null;
+  apr_info: string | null;
+  banner: string;
+  conf_dir_exists: boolean;
+  mime_types_exists: boolean;
+  missing_core_dlls: string[];
+  modules_count: number;
+  fcgid_module_path: string | null;
+  is_managed: boolean;
+  runtime_id: string | null;
+  source_label: string;
+}
+
+export interface ApacheValidationReport {
+  is_valid: boolean;
+  is_x64: boolean;
+  is_2_4: boolean;
+  vc_runtime_ok: boolean;
+  core_dlls_ok: boolean;
+  mime_types_ok: boolean;
+  has_mod_fcgid: boolean;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface ApacheInstallation {
+  id: string;
+  state: ApacheState;
+  info: ApacheBuildInfo;
+  validation: ApacheValidationReport;
+  verification_status: VerificationStatus;
+}
+
+export interface FastCgiValidationReport {
+  compatible: boolean;
+  apache_runtime_id: string | null;
+  fcgid_module_path: string | null;
+  fcgid_arch: string | null;
+  php_runtime_id: string | null;
+  php_version: string | null;
+  php_arch: string | null;
+  php_is_nts: boolean;
+  php_cgi_exe: string | null;
+  php_ini_path: string | null;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface ApacheConfigSettings {
+  bind_address: string;
+  port: number;
+  server_name: string;
+  document_root: string;
+  directory_index: string;
+  allow_override: string;
+  enable_directory_listing: boolean;
+  fastcgi_enabled: boolean;
+  fcgid_module_path: string | null;
+  php_runtime_id: string | null;
+  fcgid_max_processes: number;
+  fcgid_max_processes_per_class: number;
+  fcgid_max_request_len: number;
+  fcgid_io_timeout_secs: number;
+  fcgid_connect_timeout_secs: number;
+  fcgid_max_requests_per_process: number;
+}
+
+export interface ApacheConfigUpdateResult {
+  config_path: string;
+  fcgid_config_path: string | null;
+  backup_path: string | null;
+  validation_output: string;
+}
+
+export interface ApacheStatusSnapshot {
+  state: ApacheState;
+  active_runtime_id: string | null;
+  version: string | null;
+  httpd_exe: string | null;
+  server_root: string | null;
+  config_path: string;
+  bind_address: string;
+  port: number;
+  document_root: string;
+  fastcgi_enabled: boolean;
+  selected_php_runtime_id: string | null;
+  selected_php_cgi: string | null;
+  pid: number | null;
+  http_healthy: boolean;
+  last_health_message: string | null;
+  process: ProcessSummary | null;
+}
+
+export interface ApacheDiagnostics {
+  status: ApacheStatusSnapshot;
+  loaded_modules: string[];
+  vhost_dump: string;
+  syntax_ok: boolean;
+  syntax_output: string;
+  orphan_php_cgi_pids: number[];
+  fastcgi: FastCgiValidationReport | null;
+}
+
+export interface ApacheLogResult {
+  log_kind: string;
+  file_path: string;
+  lines: string[];
+  truncated: boolean;
+}
+
+export interface ApacheOverview {
+  managed: ApacheInstallation[];
+  external: ApacheInstallation[];
+  status: ApacheStatusSnapshot;
+  config_settings: ApacheConfigSettings;
+  fastcgi_report: FastCgiValidationReport | null;
+}
