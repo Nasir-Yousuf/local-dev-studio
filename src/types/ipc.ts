@@ -233,3 +233,81 @@ export interface ValidationReport {
   status: InstallStatus;
   issues: string[];
 }
+
+export interface ExtensionStatus {
+  name: string;
+  dll_name: string;
+  enabled: boolean;
+  dll_present: boolean;
+  built_in: boolean;
+  laravel_required: boolean;
+}
+
+export interface PhpBuildInfo {
+  executable_path: string;
+  cgi_executable_path: string | null;
+  version: string;
+  major: number;
+  minor: number;
+  patch: number;
+  thread_safe: boolean;
+  is_nts: boolean;
+  arch: string;
+  vc_tag: string | null;
+  banner: string;
+  loaded_ini: string | null;
+  managed_ini: string | null;
+  extension_dir: string | null;
+  enabled_extensions: string[];
+  available_extension_dlls: string[];
+  is_managed: boolean;
+  runtime_id: string | null;
+  source_label: string;
+}
+
+export interface PhpValidationReport {
+  is_valid: boolean;
+  meets_target_version: boolean;
+  is_nts: boolean;
+  is_x64: boolean;
+  vc_runtime_ok: boolean;
+  has_php_cgi: boolean;
+  extensions_dir_exists: boolean;
+  laravel_extensions: ExtensionStatus[];
+  warnings: string[];
+  errors: string[];
+}
+
+export interface PhpInspection {
+  info: PhpBuildInfo;
+  validation: PhpValidationReport;
+}
+
+export interface PhpCliSelection {
+  runtime_id: string | null;
+  php_exe: string;
+  php_cgi_exe: string | null;
+  php_ini: string | null;
+  version: string;
+  is_nts: boolean;
+  arch: string;
+  verified: boolean;
+  verified_banner: string;
+}
+
+export interface PhpOverview {
+  managed: PhpInspection[];
+  external: PhpInspection[];
+  active_selection: PhpCliSelection | null;
+}
+
+export interface ExtensionToggle {
+  name: string;
+  enabled: boolean;
+}
+
+export interface IniUpdateResult {
+  ini_path: string;
+  backup_path: string | null;
+  validation_output: string;
+}

@@ -57,8 +57,8 @@ pub fn resolve_and_verify_cli_php(
     db: &MetadataDb,
     runtime_id: &str,
 ) -> Result<PhpCliSelection, PhpError> {
-    let runtimes = list_registered_runtimes(db)
-        .map_err(|e| PhpError::InvalidInstallation(e.to_string()))?;
+    let runtimes =
+        list_registered_runtimes(db).map_err(|e| PhpError::InvalidInstallation(e.to_string()))?;
     let rt = runtimes
         .into_iter()
         .find(|r| r.id == runtime_id && r.kind == RuntimeKind::Php)

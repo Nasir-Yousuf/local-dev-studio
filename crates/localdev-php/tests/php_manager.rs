@@ -11,8 +11,7 @@ use localdev_php::{
 
 fn setup_env() -> (tempfile::TempDir, StoragePaths, MetadataDb) {
     let tmp = tempfile::tempdir().unwrap();
-    let paths =
-        StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
+    let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
     paths.ensure_layout().unwrap();
     let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
     (tmp, paths, db)
@@ -83,7 +82,11 @@ fn ensure_managed_ini_never_overwrites_existing_file() {
     let (tmp, paths, _) = setup_env();
     let install_dir = tmp.path().join("php-inst");
     fs::create_dir_all(&install_dir).unwrap();
-    fs::write(install_dir.join("php.ini-development"), "memory_limit = 128M\n").unwrap();
+    fs::write(
+        install_dir.join("php.ini-development"),
+        "memory_limit = 128M\n",
+    )
+    .unwrap();
 
     let created = ensure_managed_ini_from_template(&paths, "php-test", &install_dir).unwrap();
     assert!(created.is_file());
@@ -132,7 +135,10 @@ fn cli_selection_preserves_windows_path_and_rejects_missing_runtime() {
     assert!(cleared.is_none());
 
     let path_after = std::env::var("PATH").unwrap_or_default();
-    assert_eq!(path_before, path_after, "Windows PATH must never be mutated");
+    assert_eq!(
+        path_before, path_after,
+        "Windows PATH must never be mutated"
+    );
 }
 
 #[test]
@@ -182,7 +188,11 @@ fn real_external_php_detection_validation_and_ini_rollback() {
         .as_deref()
         .map(|d| format!("extension_dir = \"{}\"\n", d.replace('\\', "/")))
         .unwrap_or_default();
-    fs::write(&managed_ini, format!("; test comment\n{ext_dir_line}memory_limit = 128M\n")).unwrap();
+    fs::write(
+        &managed_ini,
+        format!("; test comment\n{ext_dir_line}memory_limit = 128M\n"),
+    )
+    .unwrap();
 
     let mut directives = BTreeMap::new();
     directives.insert("memory_limit".into(), "256M".into());
@@ -195,7 +205,11 @@ fn real_external_php_detection_validation_and_ini_rollback() {
         &[],
     )
     .unwrap();
-    assert!(ok.backup_path.as_deref().is_some_and(|p| Path::new(p).is_file()));
+    assert!(
+        ok.backup_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file())
+    );
     let content_after = fs::read_to_string(&managed_ini).unwrap();
     assert!(content_after.contains("memory_limit = 256M"));
     assert!(content_after.contains("; test comment"));

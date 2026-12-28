@@ -1,0 +1,239 @@
+import { useState } from "react";
+import { AlertTriangle, CheckCircle2, Lock, Terminal, XCircle } from "lucide-react";
+import type { ExtensionToggle, PhpInspection, PhpOverview } from "../../types/ipc";
+
+interface PhpManagerSectionProps {
+  overview: PhpOverview | null;
+  busy: boolean;
+  onSetActive: (runtimeId: string | null) => void;
+  onToggleExtension: (runtimeId: string, toggle: ExtensionToggle) => void;
+}
+
+function PhpCard({
+  item,
+  isActive,
+  busy,
+  onSetActive,
+  onToggleExtension,
+}: {
+  item: PhpInspection;
+  isActive: boolean;
+  busy: boolean;
+  onSetActive: (runtimeId: string | null) => void;
+  onToggleExtension: (runtimeId: string, toggle: ExtensionToggle) => void;
+}) {
+  const [showExts, setShowExts] = useState(false);
+  const { info, validation } = item;
+
+  return (
+    <div className="px-3 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-medium">PHP {info.version}</span>
+          <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px] dark:bg-slate-800">
+            {info.arch}
+          </code>
+          <span
+            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              info.is_nts
+                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                : "bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+            }`}
+          >
+            {info.is_nts ? "NTS" : "TS"}
+          </span>
+          {info.vc_tag && (
+            <code className="rounded bg-slate-100 px-1 py-0.5 text-[10px] uppercase dark:bg-slate-800">
+              {info.vc_tag}
+            </code>
+          )}
+          {!info.is_managed && (
+            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              <Lock className="h-2.5 w-2.5" /> Read-only ({info.source_label})
+            </span>
+          )}
+          {isActive && (
+            <span className="inline-flex items-center gap-1 rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/60 dark:text-sky-300">
+              <CheckCircle2 className="h-3 w-3" /> Active CLI
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowExts(!showExts)}
+            className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+          >
+            {showExts ? "Hide Details" : "Extensions & Details"}
+          </button>
+          {info.is_managed && info.runtime_id && (
+            <button
+              type="button"
+              disabled={busy || isActive}
+              onClick={() => onSetActive(info.runtime_id)}
+              className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+            >
+              {isActive ? "Selected" : "Set Active"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-1 space-y-0.5 font-mono text-[10px] text-slate-500">
+        <div>exe: {info.executable_path}</div>
+        <div>ini: {info.managed_ini ?? info.loaded_ini ?? "none loaded"}</div>
+      </div>
+
+      {validation.errors.map((err) => (
+        <div
+          key={err}
+          className="mt-1 flex items-center gap-1 text-[11px] text-red-700 dark:text-red-300"
+        >
+          <XCircle className="h-3 w-3 shrink-0" /> {err}
+        </div>
+      ))}
+      {validation.warnings.map((warn) => (
+        <div
+          key={warn}
+          className="mt-1 flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300"
+        >
+          <AlertTriangle className="h-3 w-3 shrink-0" /> {warn}
+        </div>
+      ))}
+
+      {showExts && (
+        <div className="mt-2 rounded bg-slate-50 p-2 dark:bg-slate-950">
+          <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+            Laravel Extension Matrix ({info.enabled_extensions.length} total loaded)
+          </div>
+          <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">
+            {validation.laravel_extensions.map((ext) => (
+              <div
+                key={ext.name}
+                className="flex items-center justify-between rounded border border-slate-200 bg-white px-2 py-1 text-[10px] dark:border-slate-800 dark:bg-slate-900"
+              >
+                <span className="font-mono">
+                  {ext.name}
+                  {ext.built_in ? " (core)" : ""}
+                </span>
+                {info.is_managed && info.runtime_id && !ext.built_in && ext.dll_present ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() =>
+                      onToggleExtension(info.runtime_id!, {
+                        name: ext.name,
+                        enabled: !ext.enabled,
+                      })
+                    }
+                    className={`rounded px-1.5 py-0.5 font-medium ${
+                      ext.enabled
+                        ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                        : "bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                    }`}
+                  >
+                    {ext.enabled ? "On" : "Off"}
+                  </button>
+                ) : (
+                  <span
+                    className={
+                      ext.enabled
+                        ? "text-emerald-700 dark:text-emerald-400"
+                        : "text-slate-400"
+                    }
+                  >
+                    {ext.enabled ? "On" : ext.dll_present ? "Off" : "Missing"}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function PhpManagerSection({
+  overview,
+  busy,
+  onSetActive,
+  onToggleExtension,
+}: PhpManagerSectionProps) {
+  const activeId = overview?.active_selection?.runtime_id ?? null;
+
+  return (
+    <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+        <span className="inline-flex items-center gap-1.5 font-semibold">
+          <Terminal className="h-3.5 w-3.5" /> PHP Installations
+        </span>
+        <div className="flex items-center gap-2 text-[11px] text-slate-500">
+          <span>
+            Active CLI:{" "}
+            {overview?.active_selection
+              ? `PHP ${overview.active_selection.version}`
+              : "None selected"}
+          </span>
+          {activeId && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onSetActive(null)}
+              className="rounded border border-slate-300 px-2 py-0.5 text-[10px] hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[10px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+        Selection is app-scoped (reversible anytime; Windows PATH is never modified). External PHP
+        installations (XAMPP, Laragon, system PATH) are strictly read-only.
+      </div>
+
+      {overview && overview.managed.length > 0 && (
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {overview.managed.map((item) => (
+            <PhpCard
+              key={item.info.executable_path}
+              item={item}
+              isActive={item.info.runtime_id === activeId}
+              busy={busy}
+              onSetActive={onSetActive}
+              onToggleExtension={onToggleExtension}
+            />
+          ))}
+        </div>
+      )}
+
+      {overview && overview.external.length > 0 && (
+        <div className="border-t border-slate-200 dark:border-slate-800">
+          <div className="bg-slate-50 px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-950">
+            Detected External PHP (Read-Only)
+          </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {overview.external.map((item) => (
+              <PhpCard
+                key={item.info.executable_path}
+                item={item}
+                isActive={false}
+                busy={busy}
+                onSetActive={onSetActive}
+                onToggleExtension={onToggleExtension}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {(!overview || (overview.managed.length === 0 && overview.external.length === 0)) && (
+        <p className="px-3 py-3 text-[11px] text-slate-500 dark:text-slate-400">
+          No PHP installations detected yet. Import an official Windows x64 NTS archive below.
+        </p>
+      )}
+    </section>
+  );
+}

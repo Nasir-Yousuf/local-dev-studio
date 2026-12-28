@@ -27,6 +27,7 @@ import {
   getVendorGuides,
   hasTauriBridge,
   importRuntimeArchive,
+  listPhpInstallations,
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
@@ -34,13 +35,16 @@ import {
   recoverInterruptedImports,
   removeRuntime,
   restartProcess,
+  setDefaultCliPhp,
   startProcess,
   stopProcess,
+  updateManagedPhpIni,
   updateSettings,
   validateRuntime,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
+import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
   ApiError,
@@ -49,6 +53,7 @@ import type {
   DoctorSnapshot,
   LogTailResult,
   OfficialVendorGuide,
+  PhpOverview,
   PortConflictReport,
   PrerequisiteState,
   ProcessDiagnostics,
@@ -106,6 +111,7 @@ export default function App() {
   const [guides, setGuides] = useState<OfficialVendorGuide[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeMetadata[]>([]);
   const [detectedArchives, setDetectedArchives] = useState<DetectedArchive[]>([]);
+  const [phpOverview, setPhpOverview] = useState<PhpOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -117,7 +123,7 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [doc, cfg, logTail, procList, guideList, rtList, dlList] = await Promise.all([
+      const [doc, cfg, logTail, procList, guideList, rtList, dlList, phpData] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
         readAppLogTail(200),
@@ -125,6 +131,7 @@ export default function App() {
         getVendorGuides(),
         listRuntimes(),
         detectDownloads(),
+        listPhpInstallations(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -134,6 +141,7 @@ export default function App() {
       setGuides(guideList);
       setRuntimes(rtList);
       setDetectedArchives(dlList);
+      setPhpOverview(phpData);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -468,7 +476,40 @@ export default function App() {
           )}
 
           {section === "runtimes" && (
-            <RuntimeManagerPanel
+            <div className="space-y-4">
+              <PhpManagerSection
+                overview={phpOverview}
+                busy={loading}
+                onSetActive={(runtimeId) => {
+                  setLoading(true);
+                  setError(null);
+                  void setDefaultCliPhp(runtimeId)
+                    .then((sel) => {
+                      setNotice(
+                        sel
+                          ? `Active CLI PHP set to ${sel.version} (Windows PATH unchanged).`
+                          : "Cleared LocalDev default CLI PHP selection.",
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onToggleExtension={(runtimeId, toggle) => {
+                  setLoading(true);
+                  setError(null);
+                  void updateManagedPhpIni(runtimeId, {}, [toggle])
+                    .then(() => {
+                      setNotice(
+                        `Extension '${toggle.name}' ${toggle.enabled ? "enabled" : "disabled"} and validated.`,
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+              />
+              <RuntimeManagerPanel
               guides={guides}
               runtimes={runtimes}
               detected={detectedArchives}
@@ -527,7 +568,8 @@ export default function App() {
                   })
                   .catch((e) => setError(formatError(e)));
               }}
-            />
+              />
+            </div>
           )}
 
           {section === "processes" && (

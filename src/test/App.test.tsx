@@ -6,8 +6,14 @@ import {
   ProcessDiagnosticsPanel,
   ProcessStateBadge,
 } from "../features/processes/ProcessDiagnosticsPanel";
+import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
-import type { ProcessDiagnostics, ProcessState, RuntimeMetadata } from "../types/ipc";
+import type {
+  PhpOverview,
+  ProcessDiagnostics,
+  ProcessState,
+  RuntimeMetadata,
+} from "../types/ipc";
 
 describe("LocalDev Studio Shell & Diagnostics", () => {
   it("renders navigation and preview notice without Tauri bridge", () => {
@@ -213,5 +219,62 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     );
     expect(screen.getByText("php-8.4.5-nts")).toBeInTheDocument();
     expect(screen.getByText("Verified")).toBeInTheDocument();
+  });
+
+  it("renders PhpManagerSection with external read-only badge and PATH note", () => {
+    const overview: PhpOverview = {
+      managed: [],
+      external: [
+        {
+          info: {
+            executable_path: "C:\\xampp\\php\\php.exe",
+            cgi_executable_path: "C:\\xampp\\php\\php-cgi.exe",
+            version: "8.2.12",
+            major: 8,
+            minor: 2,
+            patch: 12,
+            thread_safe: true,
+            is_nts: false,
+            arch: "x64",
+            vc_tag: "vs16",
+            banner: "PHP 8.2.12",
+            loaded_ini: "C:\\xampp\\php\\php.ini",
+            managed_ini: null,
+            extension_dir: "C:\\xampp\\php\\ext",
+            enabled_extensions: ["openssl"],
+            available_extension_dlls: ["php_openssl.dll"],
+            is_managed: false,
+            runtime_id: null,
+            source_label: "xampp",
+          },
+          validation: {
+            is_valid: true,
+            meets_target_version: false,
+            is_nts: false,
+            is_x64: true,
+            vc_runtime_ok: true,
+            has_php_cgi: true,
+            extensions_dir_exists: true,
+            laravel_extensions: [],
+            warnings: ["This PHP build is Thread Safe (TS)."],
+            errors: [],
+          },
+        },
+      ],
+      active_selection: null,
+    };
+
+    render(
+      <PhpManagerSection
+        overview={overview}
+        busy={false}
+        onSetActive={vi.fn()}
+        onToggleExtension={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("PHP 8.2.12")).toBeInTheDocument();
+    expect(screen.getByText("TS")).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Windows PATH is never modified/i)).toBeInTheDocument();
   });
 });

@@ -3,9 +3,13 @@ import type {
   AppSettings,
   DetectedArchive,
   DoctorSnapshot,
+  ExtensionToggle,
   ImportRuntimeRequest,
+  IniUpdateResult,
   LogTailResult,
   OfficialVendorGuide,
+  PhpCliSelection,
+  PhpOverview,
   PortConflictReport,
   ProcessDiagnostics,
   ProcessSummary,
@@ -104,4 +108,32 @@ export async function recoverInterruptedImports(): Promise<RecoveryReport> {
 
 export async function discoverRuntimesFromDisk(): Promise<RuntimeMetadata[]> {
   return invoke<RuntimeMetadata[]>("runtime_discover_from_disk");
+}
+
+export async function listPhpInstallations(): Promise<PhpOverview> {
+  return invoke<PhpOverview>("php_list_installations");
+}
+
+export async function setDefaultCliPhp(
+  runtimeId: string | null,
+): Promise<PhpCliSelection | null> {
+  return invoke<PhpCliSelection | null>("php_set_default_cli", { runtimeId });
+}
+
+export async function readManagedPhpIni(
+  runtimeId: string,
+): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("php_read_managed_ini", { runtimeId });
+}
+
+export async function updateManagedPhpIni(
+  runtimeId: string,
+  directives: Record<string, string>,
+  extToggles: ExtensionToggle[],
+): Promise<IniUpdateResult> {
+  return invoke<IniUpdateResult>("php_update_managed_ini", {
+    runtimeId,
+    directives,
+    extToggles,
+  });
 }

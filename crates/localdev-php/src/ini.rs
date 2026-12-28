@@ -73,11 +73,7 @@ fn normalize_ext_name(raw: &str) -> Result<String, PhpError> {
         .trim_start_matches("php_")
         .trim_end_matches(".dll")
         .to_string();
-    if lower.is_empty()
-        || !lower
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if lower.is_empty() || !lower.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(PhpError::Config(format!(
             "Invalid PHP extension name: '{raw}'."
         )));
@@ -309,7 +305,11 @@ pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, 
     Ok(stdout.trim().to_string())
 }
 
-fn create_ini_backup(paths: &StoragePaths, runtime_id: &str, ini_path: &Path) -> Result<PathBuf, PhpError> {
+fn create_ini_backup(
+    paths: &StoragePaths,
+    runtime_id: &str,
+    ini_path: &Path,
+) -> Result<PathBuf, PhpError> {
     let backup_dir = paths.backups_config_dir().join("php");
     fs::create_dir_all(&backup_dir).map_err(|source| PhpError::Io {
         path: backup_dir.display().to_string(),
@@ -384,10 +384,11 @@ pub fn update_managed_php_ini(
             path: tmp_path.display().to_string(),
             source,
         })?;
-        f.write_all(updated.as_bytes()).map_err(|source| PhpError::Io {
-            path: tmp_path.display().to_string(),
-            source,
-        })?;
+        f.write_all(updated.as_bytes())
+            .map_err(|source| PhpError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
         f.sync_all().map_err(|source| PhpError::Io {
             path: tmp_path.display().to_string(),
             source,

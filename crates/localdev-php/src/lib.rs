@@ -17,6 +17,4 @@ pub use ini::{
 pub use model::{
     ExtensionStatus, LARAVEL_EXTENSIONS, PhpBuildInfo, PhpCliSelection, PhpValidationReport,
 };
-pub use selection::{
-    get_composer_php_context, resolve_and_verify_cli_php, set_default_cli_php,
-};
+pub use selection::{get_composer_php_context, resolve_and_verify_cli_php, set_default_cli_php};

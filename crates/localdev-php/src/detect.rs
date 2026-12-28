@@ -10,9 +10,7 @@ use localdev_runtime::{RuntimeKind, list_registered_runtimes};
 use localdev_win::{CREATE_NO_WINDOW, PrerequisiteState, check_vc_redist_x64};
 
 use crate::error::PhpError;
-use crate::model::{
-    ExtensionStatus, LARAVEL_EXTENSIONS, PhpBuildInfo, PhpValidationReport,
-};
+use crate::model::{ExtensionStatus, LARAVEL_EXTENSIONS, PhpBuildInfo, PhpValidationReport};
 
 const PROBE_SCRIPT: &str = r#"echo 'VER='.PHP_VERSION."\n";echo 'ZTS='.PHP_ZTS."\n";echo 'INT='.PHP_INT_SIZE."\n";echo 'INI='.(php_ini_loaded_file() ?: '')."\n";echo 'EXT='.ini_get('extension_dir')."\n";"#;
 
@@ -59,10 +57,14 @@ fn parse_version_triple(ver: &str) -> (u32, u32, u32) {
 fn detect_vc_tag(banner: &str) -> Option<String> {
     if banner.contains("Visual C++ 2026") || banner.contains("vs18") || banner.contains("VS18") {
         Some("vs18".into())
-    } else if banner.contains("Visual C++ 2022") || banner.contains("vs17") || banner.contains("VS17")
+    } else if banner.contains("Visual C++ 2022")
+        || banner.contains("vs17")
+        || banner.contains("VS17")
     {
         Some("vs17".into())
-    } else if banner.contains("Visual C++ 2019") || banner.contains("vs16") || banner.contains("VS16")
+    } else if banner.contains("Visual C++ 2019")
+        || banner.contains("vs16")
+        || banner.contains("VS16")
     {
         Some("vs16".into())
     } else {
@@ -367,9 +369,8 @@ pub fn detect_external_php_installations() -> Vec<PhpBuildInfo> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut results = Vec::new();
 
-    let mut candidates: Vec<(PathBuf, &'static str)> = vec![
-        (PathBuf::from(r"C:\xampp\php\php.exe"), "xampp"),
-    ];
+    let mut candidates: Vec<(PathBuf, &'static str)> =
+        vec![(PathBuf::from(r"C:\xampp\php\php.exe"), "xampp")];
 
     let laragon_php_root = Path::new(r"C:\laragon\bin\php");
     if laragon_php_root.is_dir()
@@ -417,8 +418,8 @@ pub fn discover_managed_php_installations(
     paths: &StoragePaths,
     db: &MetadataDb,
 ) -> Result<Vec<PhpBuildInfo>, PhpError> {
-    let runtimes = list_registered_runtimes(db)
-        .map_err(|e| PhpError::InvalidInstallation(e.to_string()))?;
+    let runtimes =
+        list_registered_runtimes(db).map_err(|e| PhpError::InvalidInstallation(e.to_string()))?;
     let mut out = Vec::new();
     for rt in runtimes {
         if rt.kind != RuntimeKind::Php {

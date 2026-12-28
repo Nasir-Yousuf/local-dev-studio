@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -5,6 +6,12 @@ use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_lat
 use localdev_core::{
     ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, PathWarnings, SecretRedactor,
     StoragePaths,
+};
+use localdev_php::{
+    EDITABLE_INI_KEYS, ExtensionToggle, IniUpdateResult, PhpBuildInfo, PhpCliSelection,
+    PhpValidationReport, detect_external_php_installations, discover_managed_php_installations,
+    ensure_managed_ini_from_template, get_composer_php_context, parse_ini_directives,
+    set_default_cli_php, update_managed_php_ini, validate_php_installation,
 };
 use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary};
 use localdev_runtime::{
@@ -48,6 +55,19 @@ pub struct DoctorSnapshot {
     pub prerequisites: Vec<PrerequisiteCheck>,
     pub port_conflicts: Vec<PortConflictReport>,
     pub is_loopback_bind: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PhpInspection {
+    pub info: PhpBuildInfo,
+    pub validation: PhpValidationReport,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PhpOverview {
+    pub managed: Vec<PhpInspection>,
+    pub external: Vec<PhpInspection>,
+    pub active_selection: Option<PhpCliSelection>,
 }
 
 fn current_paths(db: &MetadataDb) -> Result<(AppSettings, StoragePaths), ApiError> {
@@ -304,6 +324,170 @@ fn runtime_discover_from_disk(
 }
 
 #[tauri::command]
+async fn php_list_installations(state: State<'_, AppState>) -> Result<PhpOverview, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let managed_raw =
+            discover_managed_php_installations(&paths, &db).map_err(ApiError::from)?;
+        let managed = managed_raw
+            .into_iter()
+            .map(|info| {
+                let validation = validate_php_installation(&info);
+                PhpInspection { info, validation }
+            })
+            .collect();
+
+        let external = detect_external_php_installations()
+            .into_iter()
+            .map(|info| {
+                let validation = validate_php_installation(&info);
+                PhpInspection { info, validation }
+            })
+            .collect();
+
+        let active_selection = get_composer_php_context(&paths, &db).ok().flatten();
+        Ok(PhpOverview {
+            managed,
+            external,
+            active_selection,
+        })
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("PHP probe task failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
+async fn php_set_default_cli(
+    state: State<'_, AppState>,
+    runtime_id: Option<String>,
+) -> Result<Option<PhpCliSelection>, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        set_default_cli_php(&paths, &db, runtime_id.as_deref()).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("PHP selection failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
+fn php_read_managed_ini(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    let ini_path = StoragePaths::ensure_within(
+        &paths.config_php_dir(),
+        &PathBuf::from(&runtime_id).join("php.ini"),
+    )
+    .map_err(ApiError::from)?;
+    if !ini_path.is_file() {
+        let runtimes = list_registered_runtimes(&db).map_err(ApiError::from)?;
+        let rt = runtimes
+            .into_iter()
+            .find(|r| r.id == runtime_id && r.kind == localdev_runtime::RuntimeKind::Php)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("PHP runtime '{runtime_id}' not found."),
+                )
+            })?;
+        ensure_managed_ini_from_template(&paths, &runtime_id, &PathBuf::from(&rt.install_dir))
+            .map_err(ApiError::from)?;
+    }
+    let content = std::fs::read_to_string(&ini_path).map_err(|e| {
+        ApiError::new(ErrorCode::IoError, "Failed to read managed php.ini.")
+            .with_detail(e.to_string())
+    })?;
+    Ok(parse_ini_directives(&content, EDITABLE_INI_KEYS))
+}
+
+#[tauri::command]
+async fn php_update_managed_ini(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    directives: BTreeMap<String, String>,
+    ext_toggles: Vec<ExtensionToggle>,
+) -> Result<IniUpdateResult, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let runtimes = list_registered_runtimes(&db).map_err(ApiError::from)?;
+        let rt = runtimes
+            .into_iter()
+            .find(|r| r.id == runtime_id && r.kind == localdev_runtime::RuntimeKind::Php)
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("PHP runtime '{runtime_id}' not found."),
+                )
+            })?;
+        let install_dir = PathBuf::from(&rt.install_dir);
+        let php_exe = install_dir.join("php.exe");
+        let ini_path = ensure_managed_ini_from_template(&paths, &runtime_id, &install_dir)
+            .map_err(ApiError::from)?;
+        update_managed_php_ini(
+            &paths,
+            &runtime_id,
+            &php_exe,
+            &ini_path,
+            &directives,
+            &ext_toggles,
+        )
+        .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| {
+        ApiError::new(
+            ErrorCode::InternalError,
+            format!("php.ini update failed: {e}"),
+        )
+    })?
+}
+
+#[tauri::command]
 fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), ApiError> {
     if !ALLOWED_EXTERNAL_URLS.contains(&url.as_str()) {
         return Err(ApiError::new(
@@ -376,6 +560,10 @@ pub fn run() {
             runtime_remove,
             runtime_recover_interrupted,
             runtime_discover_from_disk,
+            php_list_installations,
+            php_set_default_cli,
+            php_read_managed_ini,
+            php_update_managed_ini,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");
