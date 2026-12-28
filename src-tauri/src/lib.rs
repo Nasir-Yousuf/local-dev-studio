@@ -1,5 +1,6 @@
 pub mod domains_ipc;
 pub mod orchestrator;
+pub mod projects_ipc;
 pub mod tasks;
 
 use std::collections::BTreeMap;
@@ -80,11 +81,27 @@ use crate::orchestrator::{
     StackOperationReport, StackStatus, active_managed_services, build_stack_status,
     execute_stack_start_all, execute_stack_stop_all, recover_persisted_services,
 };
+use crate::projects_ipc::{
+    ProjectDbProvisionRequest, ProjectDetailView, ProjectEnvApplyRequest, ProjectHealthCheckResult,
+    ProjectRegisterRequest, ProjectSummaryView, ProjectSyncVhostRequest, ProjectUnregisterRequest,
+    ProjectUnregisterResult, build_terminal_launch_plan, check_project_health_impl,
+    discover_project_impl, list_project_summaries_impl, project_detail_impl, register_project_impl,
+    resolve_validated_project_folder, set_project_vhost_enabled_impl, spawn_project_terminal,
+    sync_project_vhost_impl, unregister_project_impl,
+};
 use crate::tasks::{TaskRegistry, TaskSnapshot};
-use localdev_core::TaskStatus;
+use localdev_core::{ProjectDbRow, ProjectUpdate, TaskStatus};
 use localdev_domains::{
     DomainCheckResult, HelperOperation, HostsDiffPreview, HostsEntry, cleanup_stale_helper_ipc,
     system_hosts_path,
+};
+use localdev_laravel::{
+    ArtisanAction, ArtisanExecutionResult, CreateLaravelProjectRequest, CreateLaravelProjectResult,
+    DbProvisionPreview, DbProvisionResult, EnvApplyResult, EnvDiffPreview, EnvEdit, EnvView,
+    LaravelLogFile, LaravelLogTailResult, ProjectDiscoveryReport, ProvisionMysqlParams,
+    apply_env_updates, create_laravel_project, list_laravel_logs, preview_env_updates,
+    preview_key_generate_env_diff, preview_project_db_provisioning, provision_project_mysql_db,
+    read_env_view, read_laravel_log_tail, run_artisan_action,
 };
 
 const ALLOWED_EXTERNAL_URLS: &[&str] = &[
@@ -2694,6 +2711,667 @@ fn domain_set_ipv6(
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound, format!("Domain '{id}' not found.")))
 }
 
+#[tauri::command]
+async fn project_list(state: State<'_, AppState>) -> Result<Vec<ProjectSummaryView>, ApiError> {
+    let (db_path, apache_port) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (paths.metadata_db_path(), settings.apache_port)
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let raw_hosts = system_hosts_path()
+            .ok()
+            .and_then(|p| read_live_hosts_bytes(&p).ok());
+        list_project_summaries_impl(&db, apache_port, raw_hosts.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_discover(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ProjectDiscoveryReport, ApiError> {
+    let paths = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        paths
+    };
+    tokio::task::spawn_blocking(move || discover_project_impl(&paths, &path))
+        .await
+        .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_register(
+    state: State<'_, AppState>,
+    request: ProjectRegisterRequest,
+) -> Result<ProjectDbRow, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        register_project_impl(&paths, &mut db, request)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_get_detail(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectDetailView, ApiError> {
+    let (paths, db_path, apache_port) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            settings.apache_port,
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let apache_info = resolve_active_apache_info(&paths, &db)
+            .ok()
+            .map(|(_, info)| info);
+        let raw_hosts = system_hosts_path()
+            .ok()
+            .and_then(|p| read_live_hosts_bytes(&p).ok());
+        project_detail_impl(
+            &paths,
+            &db,
+            &project_id,
+            apache_info.as_ref(),
+            apache_port,
+            raw_hosts.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_create(
+    state: State<'_, AppState>,
+    request: CreateLaravelProjectRequest,
+    task_id: Option<String>,
+) -> Result<CreateLaravelProjectResult, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            state.redactor.clone(),
+        )
+    };
+    let (snap, cancel, mut guard) = state
+        .task_registry
+        .start_task(
+            task_id.as_deref(),
+            "project-create",
+            None,
+            &format!("Create Laravel project '{}'", request.name),
+            None,
+        )
+        .await?;
+    let timeout = std::time::Duration::from_secs(600);
+    let res = create_laravel_project(&paths, &db_path, &request, timeout, &redactor, &cancel).await;
+    match res {
+        Ok(ok) => {
+            state
+                .task_registry
+                .finish_task(&snap.id, TaskStatus::Succeeded, None, Some(&mut guard))
+                .await;
+            Ok(ok)
+        }
+        Err(err) => {
+            let status = if cancel.is_cancelled() {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Failed
+            };
+            let api_err = ApiError::from(err);
+            state
+                .task_registry
+                .finish_task(&snap.id, status, Some(&api_err.message), Some(&mut guard))
+                .await;
+            Err(api_err)
+        }
+    }
+}
+
+#[tauri::command]
+fn project_rename(
+    state: State<'_, AppState>,
+    project_id: String,
+    name: String,
+) -> Result<ProjectDbRow, ApiError> {
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    db.update_project(
+        &project_id,
+        &ProjectUpdate {
+            name: Some(name),
+            ..Default::default()
+        },
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_update_runtimes(
+    state: State<'_, AppState>,
+    project_id: String,
+    php_runtime_id: Option<String>,
+    composer_runtime_id: Option<String>,
+) -> Result<ProjectDbRow, ApiError> {
+    let mut db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    db.update_project(
+        &project_id,
+        &ProjectUpdate {
+            php_runtime_id: Some(php_runtime_id.filter(|s| !s.trim().is_empty())),
+            composer_runtime_id: Some(composer_runtime_id.filter(|s| !s.trim().is_empty())),
+            ..Default::default()
+        },
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn project_sync_vhost(
+    state: State<'_, AppState>,
+    request: ProjectSyncVhostRequest,
+) -> Result<VirtualHostApplyResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    let (paths, db_path, apache_port) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            settings.apache_port,
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, apache_info) = resolve_active_apache_info(&paths, &db)?;
+        sync_project_vhost_impl(&paths, &mut db, &apache_info, apache_port, request)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_set_enabled(
+    state: State<'_, AppState>,
+    project_id: String,
+    enabled: bool,
+) -> Result<VirtualHostApplyResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, apache_info) = resolve_active_apache_info(&paths, &db)?;
+        set_project_vhost_enabled_impl(&paths, &db, &apache_info, &project_id, enabled)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_check_health(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectHealthCheckResult, ApiError> {
+    let (paths, db_path, apache_port) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            settings.apache_port,
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let apache_info = resolve_active_apache_info(&paths, &db)
+            .ok()
+            .map(|(_, info)| info);
+        check_project_health_impl(&paths, &db, &project_id, apache_info.as_ref(), apache_port)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_unregister(
+    state: State<'_, AppState>,
+    request: ProjectUnregisterRequest,
+) -> Result<ProjectUnregisterResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let apache_info = resolve_active_apache_info(&paths, &db)
+            .ok()
+            .map(|(_, info)| info);
+        unregister_project_impl(&paths, &mut db, apache_info.as_ref(), request)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn project_artisan_preview_key_generate(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<EnvDiffPreview, ApiError> {
+    let root = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        resolve_validated_project_folder(&db, &project_id)?
+    };
+    preview_key_generate_env_diff(&root).map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn project_artisan_run(
+    state: State<'_, AppState>,
+    project_id: String,
+    action: ArtisanAction,
+    task_id: Option<String>,
+) -> Result<ArtisanExecutionResult, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&project_id).await;
+    let _held = proj_lock.lock().await;
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            state.redactor.clone(),
+        )
+    };
+    let (root_path, php_exe, php_ini) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let row = db
+            .get_project(&project_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{project_id}' not found."),
+                )
+            })?;
+        let php_id = row.php_runtime_id.as_deref().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::PrerequisiteMissing,
+                "Assign a managed PHP runtime to this project before running Artisan.",
+            )
+        })?;
+        let php = localdev_php::resolve_and_verify_cli_php(&paths, &db, php_id)
+            .map_err(ApiError::from)?;
+        Ok::<_, ApiError>((row.root_path, php.php_exe, php.php_ini))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    let (_, paths) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        current_paths(&db)?
+    };
+    let (snap, cancel, mut guard) = state
+        .task_registry
+        .start_task(
+            task_id.as_deref(),
+            "artisan",
+            None,
+            &format!("Artisan {}", action.label()),
+            None,
+        )
+        .await?;
+    let timeout = std::time::Duration::from_secs(120);
+    let res = run_artisan_action(
+        &PathBuf::from(php_exe),
+        php_ini.as_deref().map(std::path::Path::new),
+        std::path::Path::new(&root_path),
+        Some(paths.data_root()),
+        &action,
+        timeout,
+        &redactor,
+        &cancel,
+    )
+    .await;
+    match res {
+        Ok(ok) => {
+            let status = if ok.succeeded {
+                TaskStatus::Succeeded
+            } else {
+                TaskStatus::Failed
+            };
+            let err_msg = (!ok.succeeded).then(|| {
+                ok.stderr_lines
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| format!("Artisan exited with {:?}", ok.exit_code))
+            });
+            state
+                .task_registry
+                .finish_task(&snap.id, status, err_msg.as_deref(), Some(&mut guard))
+                .await;
+            Ok(ok)
+        }
+        Err(err) => {
+            let status = if cancel.is_cancelled() {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Failed
+            };
+            let api_err = ApiError::from(err);
+            state
+                .task_registry
+                .finish_task(&snap.id, status, Some(&api_err.message), Some(&mut guard))
+                .await;
+            Err(api_err)
+        }
+    }
+}
+
+#[tauri::command]
+fn project_list_logs(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<LaravelLogFile>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let root = resolve_validated_project_folder(&db, &project_id)?;
+    list_laravel_logs(&root).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_read_logs(
+    state: State<'_, AppState>,
+    project_id: String,
+    filename: String,
+    max_lines: Option<usize>,
+    offset_from_end: Option<usize>,
+) -> Result<LaravelLogTailResult, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let root = resolve_validated_project_folder(&db, &project_id)?;
+    read_laravel_log_tail(
+        &root,
+        &filename,
+        max_lines.unwrap_or(200),
+        offset_from_end.unwrap_or(0),
+        &state.redactor,
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_env_read(
+    state: State<'_, AppState>,
+    project_id: String,
+    reveal_keys: Option<Vec<String>>,
+) -> Result<EnvView, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let root = resolve_validated_project_folder(&db, &project_id)?;
+    read_env_view(&root, &reveal_keys.unwrap_or_default()).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_env_preview_update(
+    state: State<'_, AppState>,
+    project_id: String,
+    edits: Vec<EnvEdit>,
+) -> Result<EnvDiffPreview, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let root = resolve_validated_project_folder(&db, &project_id)?;
+    preview_env_updates(&root, &edits).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_env_apply_update(
+    state: State<'_, AppState>,
+    request: ProjectEnvApplyRequest,
+) -> Result<EnvApplyResult, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    let root = resolve_validated_project_folder(&db, &request.project_id)?;
+    apply_env_updates(
+        &paths,
+        &request.project_id,
+        &root,
+        &request.expected_sha256,
+        &request.edits,
+        request.confirmed,
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_provision_db_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    mysql_instance_id: String,
+    db_name: String,
+    db_user: String,
+    db_host: String,
+) -> Result<DbProvisionPreview, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let root = resolve_validated_project_folder(&db, &project_id)?;
+    let inst = db
+        .get_mysql_instance(&mysql_instance_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("MySQL instance '{mysql_instance_id}' not found."),
+            )
+        })?;
+    preview_project_db_provisioning(
+        &project_id,
+        &root,
+        &mysql_instance_id,
+        &db_name,
+        &db_user,
+        &db_host,
+        inst.port,
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn project_provision_db_apply(
+    state: State<'_, AppState>,
+    request: ProjectDbProvisionRequest,
+) -> Result<DbProvisionResult, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&request.project_id).await;
+    let _held = proj_lock.lock().await;
+    let (paths, db_path, root, inst, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let root = resolve_validated_project_folder(&db, &request.project_id)?;
+        let inst = db
+            .get_mysql_instance(&request.mysql_instance_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("MySQL instance '{}' not found.", request.mysql_instance_id),
+                )
+            })?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            root,
+            inst,
+            state.redactor.clone(),
+        )
+    };
+    provision_project_mysql_db(
+        ProvisionMysqlParams {
+            paths: &paths,
+            db_path: &db_path,
+            project_id: &request.project_id,
+            project_root: &root,
+            mysql_instance_id: &inst.id,
+            mysql_bind: &inst.bind_address,
+            mysql_port: inst.port,
+            mysql_data_dir: std::path::Path::new(&inst.data_dir),
+            mysql_root_password_override: None,
+            db_name: &request.db_name,
+            db_user: &request.db_user,
+            db_host: &request.db_host,
+            update_env: request.update_env,
+            expected_env_sha256: request.expected_env_sha256.as_deref(),
+            confirmed: request.confirmed,
+            store_in_credential_manager: true,
+        },
+        &redactor,
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn project_open_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<(), ApiError> {
+    let root = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        resolve_validated_project_folder(&db, &project_id)?
+    };
+    app.opener()
+        .open_path(root.display().to_string(), None::<&str>)
+        .map_err(|e| {
+            ApiError::new(ErrorCode::IoError, "Failed to open project folder.")
+                .with_detail(e.to_string())
+        })
+}
+
+#[tauri::command]
+fn project_open_terminal(state: State<'_, AppState>, project_id: String) -> Result<(), ApiError> {
+    let (paths, db_path, root) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let root = resolve_validated_project_folder(&db, &project_id)?;
+        (paths.clone(), paths.metadata_db_path(), root)
+    };
+    let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+    let row = db
+        .get_project(&project_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("Project '{project_id}' not found."),
+            )
+        })?;
+    let php = row
+        .php_runtime_id
+        .as_deref()
+        .and_then(|id| localdev_php::resolve_and_verify_cli_php(&paths, &db, id).ok());
+    let composer_dir = row
+        .composer_runtime_id
+        .as_deref()
+        .and_then(|cid| db.get_runtime(cid).ok().flatten())
+        .map(|r| PathBuf::from(r.install_path));
+    let plan = build_terminal_launch_plan(
+        &root,
+        php.as_ref().map(|p| std::path::Path::new(&p.php_exe)),
+        php.as_ref()
+            .and_then(|p| p.php_ini.as_deref())
+            .map(std::path::Path::new),
+        composer_dir.as_deref(),
+    )?;
+    spawn_project_terminal(&plan)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let bootstrap_paths = StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
@@ -2823,6 +3501,28 @@ pub fn run() {
             domain_list_hosts_backups,
             domain_check_resolution,
             domain_set_ipv6,
+            project_list,
+            project_discover,
+            project_register,
+            project_get_detail,
+            project_create,
+            project_rename,
+            project_update_runtimes,
+            project_sync_vhost,
+            project_set_enabled,
+            project_check_health,
+            project_unregister,
+            project_artisan_preview_key_generate,
+            project_artisan_run,
+            project_list_logs,
+            project_read_logs,
+            project_env_read,
+            project_env_preview_update,
+            project_env_apply_update,
+            project_provision_db_preview,
+            project_provision_db_apply,
+            project_open_folder,
+            project_open_terminal,
             mysql_list_installations,
             mysql_set_active_runtime,
             mysql_create_instance,
