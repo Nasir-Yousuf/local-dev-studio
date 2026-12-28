@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use localdev_apache::{
-    ApacheConfigSettings, VirtualHostSpec, apply_managed_apache_config, ensure_default_web_assets,
-    probe_apache_installation, upsert_virtual_host,
+    APACHE_PROCESS_ID, ApacheConfigSettings, ApacheError, VirtualHostSpec,
+    apply_managed_apache_config, ensure_default_web_assets, managed_httpd_conf_path,
+    probe_apache_installation, run_httpd_check, start_managed_apache, upsert_virtual_host,
+    validate_fastcgi_integration,
 };
 use localdev_composer::{ComposerAction, ComposerError, validate_create_project_target};
 use localdev_core::{MetadataDb, RuntimeDbRow, SecretRedactor, StoragePaths, init_logging};
@@ -17,10 +19,17 @@ use localdev_mysql::{
     stop_managed_mysql,
 };
 use localdev_php::{
-    detect_external_php_installations, import_ca_bundle, wire_ca_bundle_into_php_ini,
+    ExtensionToggle, detect_external_php_installations, discover_managed_php_installations,
+    ensure_managed_ini_from_template, import_ca_bundle, update_managed_php_ini,
+    wire_ca_bundle_into_php_ini,
 };
 use localdev_process::{
-    PersistedProcessRecord, ProcessManager, ProcessState, RecoveryStatus, verify_persisted_identity,
+    PersistedProcessRecord, ProcessError, ProcessManager, ProcessState, RecoveryStatus,
+    verify_persisted_identity,
+};
+use localdev_runtime::{
+    ChecksumAlgorithm, DistributionSource, ImportRuntimeRequest, RuntimeArch, RuntimeKind,
+    VerificationStatus, compute_file_hash, import_runtime_archive,
 };
 use localdev_studio_lib::orchestrator::{
     execute_stack_start_all, execute_stack_stop_all, recover_persisted_services,
@@ -411,8 +420,450 @@ async fn cross_service_stack_security_and_log_canary_verification() {
     assert_eq!(std::env::var("PATH").unwrap_or_default(), path_before);
 }
 
-#[test]
-#[ignore = "PENDING explicit user approval to import PHP 8.4 NTS x64 ZIP (no NTS PHP installed on host)"]
-fn pending_real_apache_mod_fcgid_php_nts_http_execution() {
-    panic!("Requires approved Windows x64 PHP 8.4 NTS distribution");
+const APPROVED_PHP84_NTS_ZIP: &str = r"C:\LocalDev\cache\php-8.4.29-nts-Win32-vs17-x64.zip";
+const APPROVED_PHP84_NTS_SHA256: &str =
+    "ed349675f2a8d34dd19867285465ee594e24157c4969c1fe7538366892f0eaa6";
+const LARAGON_MOD_FCGID_VS18: &str =
+    r"C:\laragon\etc\apache2\modules\mod_fcgid-2.3.10-win64-VS18.so";
+const EXPECTED_LARAGON_FCGID_SHA256: &str =
+    "ad5197f7d20e9d89ce0cbe3d1eea37a75453b0836cfe5527e17b4b06696ee398";
+const EXPECTED_LARAGON_HTTPD_SHA256: &str =
+    "4708bc74f2b394ccc16e8be65db9557197f2256acf96f2405839aae6dea992fe";
+
+fn normalize_cmp(path: &str) -> String {
+    path.trim()
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path.trim())
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn count_temp_owned_processes(exe_substring: &str) -> usize {
+    let needle = exe_substring.to_ascii_lowercase().replace('\'', "''");
+    let script = format!(
+        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -and $_.ExecutablePath.ToLower().Contains('{needle}') }}).Count"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0),
+        Err(_) => 0,
+    }
+}
+
+#[tokio::test]
+async fn real_apache_mod_fcgid_php_nts_http_execution() {
+    let zip_path = Path::new(APPROVED_PHP84_NTS_ZIP);
+    let fcgid_so = Path::new(LARAGON_MOD_FCGID_VS18);
+    let Some(apache_root) = find_host_apache_root() else {
+        panic!("Host Apache 2.4.71 VS18 not found; required for approved FastCGI test.");
+    };
+    assert!(
+        zip_path.is_file(),
+        "Approved PHP 8.4.29 NTS archive missing at {APPROVED_PHP84_NTS_ZIP}"
+    );
+    assert!(
+        fcgid_so.is_file(),
+        "Approved read-only mod_fcgid VS18 module missing at {LARAGON_MOD_FCGID_VS18}"
+    );
+
+    let cancel = CancellationToken::new();
+    let path_before = std::env::var("PATH").unwrap_or_default();
+    let httpd_exe_path = apache_root.join("bin").join("httpd.exe");
+
+    // Baseline read-only integrity check on host Laragon binaries.
+    let fcgid_hash_before =
+        compute_file_hash(fcgid_so, ChecksumAlgorithm::Sha256, &cancel).unwrap();
+    let httpd_hash_before =
+        compute_file_hash(&httpd_exe_path, ChecksumAlgorithm::Sha256, &cancel).unwrap();
+    assert_eq!(
+        fcgid_hash_before.to_ascii_lowercase(),
+        EXPECTED_LARAGON_FCGID_SHA256
+    );
+    assert_eq!(
+        httpd_hash_before.to_ascii_lowercase(),
+        EXPECTED_LARAGON_HTTPD_SHA256
+    );
+
+    // 1. Isolated temporary DataRoot + SQLite metadata DB.
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
+    paths.ensure_layout().unwrap();
+    let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
+
+    // 2. Import PHP 8.4.29 NTS x64 via real localdev-runtime pipeline with SHA-256 verification.
+    let req = ImportRuntimeRequest {
+        id: "php-8.4.29-nts".into(),
+        kind: RuntimeKind::Php,
+        version: "8.4.29".into(),
+        arch: RuntimeArch::X64,
+        archive_path: APPROVED_PHP84_NTS_ZIP.into(),
+        signature_path: None,
+        checksum_algorithm: ChecksumAlgorithm::Sha256,
+        expected_checksum: Some(APPROVED_PHP84_NTS_SHA256.into()),
+        allow_unverified: false,
+        required_relative_files: vec!["php.exe".into(), "php-cgi.exe".into()],
+        notes: Some("Approved PHP 8.4.29 NTS x64 FastCGI integration test".into()),
+        source: DistributionSource::OfficialGuide,
+    };
+    let imported = import_runtime_archive(&paths, &db, &req, &Default::default(), &cancel).unwrap();
+    assert_eq!(imported.verification_status, VerificationStatus::Verified);
+
+    // 3. Discover managed PHP & verify x64 NTS + php-cgi.exe + managed php.ini.
+    let managed_phps = discover_managed_php_installations(&paths, &db).unwrap();
+    let mut php_info = managed_phps
+        .into_iter()
+        .find(|p| p.runtime_id.as_deref() == Some("php-8.4.29-nts"))
+        .expect("Imported PHP 8.4.29 NTS not discovered");
+    assert_eq!(php_info.version, "8.4.29");
+    assert!(php_info.is_nts, "Expected PHP NTS build");
+    assert!(!php_info.thread_safe, "Expected thread_safe == false");
+    assert_eq!(php_info.arch, "x64");
+    assert!(
+        php_info
+            .cgi_executable_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file())
+    );
+
+    let php_install_dir = PathBuf::from(&php_info.executable_path)
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let managed_ini =
+        ensure_managed_ini_from_template(&paths, "php-8.4.29-nts", &php_install_dir).unwrap();
+    let ext_dir = php_install_dir.join("ext");
+    let mut directives = std::collections::BTreeMap::new();
+    directives.insert(
+        "extension_dir".into(),
+        format!("\"{}\"", ext_dir.display().to_string().replace('\\', "/")),
+    );
+    directives.insert("display_errors".into(), "Off".into());
+    directives.insert("memory_limit".into(), "256M".into());
+    update_managed_php_ini(
+        &paths,
+        "php-8.4.29-nts",
+        Path::new(&php_info.executable_path),
+        &managed_ini,
+        &directives,
+        &[ExtensionToggle {
+            name: "mbstring".into(),
+            enabled: true,
+        }],
+    )
+    .unwrap();
+    php_info.managed_ini = Some(managed_ini.display().to_string());
+
+    // 4. Probe read-only Apache 2.4.71 VS18 + validate FastCGI integration gate.
+    let apache_info = probe_apache_installation(
+        &apache_root,
+        false,
+        Some("fcgi-apache".into()),
+        "host-readonly",
+    )
+    .unwrap();
+    let report = validate_fastcgi_integration(&apache_info, Some(fcgid_so), &php_info);
+    assert!(
+        report.compatible,
+        "Expected compatible FastCGI report, errors={:?} warnings={:?}",
+        report.errors, report.warnings
+    );
+    assert!(report.php_is_nts);
+
+    // 5. Write isolated PHP test scripts (no phpinfo() exposed).
+    let default_doc = ensure_default_web_assets(&paths).unwrap();
+    fs::write(
+        default_doc.join("fcgi_check.php"),
+        concat!(
+            "<?php\n",
+            "$n = $_GET['n'] ?? '0';\n",
+            "echo 'SAPI=' . php_sapi_name() . \"\\n\";\n",
+            "echo 'VER=' . PHP_VERSION . \"\\n\";\n",
+            "echo 'ZTS=' . (PHP_ZTS ? '1' : '0') . \"\\n\";\n",
+            "echo 'INI=' . (php_ini_loaded_file() ?: '') . \"\\n\";\n",
+            "echo 'CGI_PID=' . getmypid() . \"\\n\";\n",
+            "echo 'MBSTRING=' . (extension_loaded('mbstring') ? '1' : '0') . \"\\n\";\n",
+            "echo 'N=' . $n . \"\\n\";\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        default_doc.join("syntax_err.php"),
+        "<?php this is invalid php syntax !!!\n",
+    )
+    .unwrap();
+
+    // 6. Apply isolated Apache httpd.conf + fcgid.conf on a free ephemeral loopback port.
+    let port = pick_free_port();
+    let mut cfg = ApacheConfigSettings::default_for_root(default_doc.display().to_string());
+    cfg.port = port;
+    cfg.server_name = "localhost".into();
+    cfg.directory_index = "index.php index.html".into();
+    cfg.fastcgi_enabled = true;
+    cfg.fcgid_module_path = Some(LARAGON_MOD_FCGID_VS18.into());
+    let applied = apply_managed_apache_config(&paths, &apache_info, &cfg, Some(&php_info)).unwrap();
+    assert!(applied.validation_output.contains("Syntax OK"));
+    assert!(applied.fcgid_config_path.is_some());
+
+    // Add a managed VirtualHost wired to PHP 8.4.29 NTS.
+    let vh_dir = tmp.path().join("projects").join("vh-php");
+    fs::create_dir_all(&vh_dir).unwrap();
+    fs::write(
+        vh_dir.join("vhost_check.php"),
+        "<?php echo 'VHOST_PHP=' . PHP_VERSION . '|SAPI=' . php_sapi_name() . '|INI=' . (php_ini_loaded_file() ?: '');\n",
+    )
+    .unwrap();
+    let vh_res = upsert_virtual_host(
+        &paths,
+        &db,
+        &apache_info,
+        &VirtualHostSpec {
+            id: "fcgi-vhost".into(),
+            project_id: None,
+            server_name: "fcgi-vhost.test".into(),
+            document_root: vh_dir.display().to_string(),
+            port,
+            php_runtime_id: Some("php-8.4.29-nts".into()),
+            allow_override: "All".into(),
+            enable_directory_listing: false,
+            enabled: true,
+        },
+        Some(&php_info),
+        Some(fcgid_so),
+    )
+    .unwrap();
+    assert!(vh_res.validation_syntax.contains("Syntax OK"));
+    assert!(vh_res.validation_vhosts.contains("fcgi-vhost.test"));
+
+    // Confirm `httpd.exe -M` actually loads fcgid_module!
+    let main_conf = managed_httpd_conf_path(&paths);
+    let (ok_m, out_m) = run_httpd_check(&httpd_exe_path, &main_conf, "-M").unwrap();
+    assert!(ok_m);
+    assert!(
+        out_m.contains("fcgid_module"),
+        "Expected fcgid_module in httpd -M output: {out_m}"
+    );
+
+    // 7. Start real Apache on loopback and wait for HTTP Healthy.
+    let redactor = SecretRedactor::new();
+    let mgr = ProcessManager::new(redactor.clone());
+    start_managed_apache(&mgr, &apache_info, &main_conf, "127.0.0.1", port)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut healthy = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(d) = mgr.diagnostics(APACHE_PROCESS_ID).await
+            && d.summary.state == ProcessState::Healthy
+        {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    if !healthy {
+        let err_log =
+            fs::read_to_string(paths.apache_logs_dir().join("error.log")).unwrap_or_default();
+        let _ = mgr.stop(APACHE_PROCESS_ID).await;
+        panic!("Apache FastCGI did not become Healthy! error.log:\n{err_log}");
+    }
+
+    // 8. Execute real HTTP -> Apache -> mod_fcgid -> php-cgi.exe (NTS 8.4.29) requests!
+    let resp1 = http_get_host(port, "localhost", "/fcgi_check.php?n=1");
+    let resp2 = http_get_host(port, "localhost", "/fcgi_check.php?n=2");
+    let resp_vh = http_get_host(port, "fcgi-vhost.test", "/vhost_check.php");
+    let resp_err = http_get_host(port, "localhost", "/syntax_err.php");
+    let resp3 = http_get_host(port, "localhost", "/fcgi_check.php?n=3");
+
+    // Capture live php-cgi.exe worker count belonging to our temp DataRoot BEFORE shutdown.
+    let temp_cgi_marker = paths
+        .runtime_php_dir()
+        .join("php-8.4.29-nts")
+        .join("php-cgi.exe")
+        .display()
+        .to_string();
+    let cgi_alive_during_run = count_temp_owned_processes(&temp_cgi_marker);
+
+    // 9. Graceful shutdown via Win32 ap<pid>_shutdown event.
+    let stop_summary = mgr.stop(APACHE_PROCESS_ID).await.unwrap();
+    assert_eq!(stop_summary.state, ProcessState::Stopped);
+
+    // Give Win32 Job Object / process teardown a short beat and assert ZERO surviving workers.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let cgi_after_stop = count_temp_owned_processes(&temp_cgi_marker);
+    assert_eq!(
+        cgi_after_stop, 0,
+        "Orphaned php-cgi.exe process remained after Apache graceful shutdown!"
+    );
+
+    let err_log_after =
+        fs::read_to_string(paths.apache_logs_dir().join("error.log")).unwrap_or_default();
+
+    // Assert Request #1
+    assert!(
+        resp1.contains("200 OK"),
+        "resp1 failed:\n{resp1}\nerror.log:\n{err_log_after}"
+    );
+    assert!(resp1.contains("SAPI=cgi-fcgi"), "resp1:\n{resp1}");
+    assert!(resp1.contains("VER=8.4.29"), "resp1:\n{resp1}");
+    assert!(resp1.contains("ZTS=0"), "resp1:\n{resp1}");
+    assert!(resp1.contains("MBSTRING=1"), "resp1:\n{resp1}");
+    assert!(resp1.contains("N=1"), "resp1:\n{resp1}");
+    let expected_ini_norm = normalize_cmp(&managed_ini.display().to_string());
+    let resp1_ini_line = resp1
+        .lines()
+        .find_map(|l| l.strip_prefix("INI="))
+        .unwrap_or("");
+    assert_eq!(
+        normalize_cmp(resp1_ini_line),
+        expected_ini_norm,
+        "PHP CGI did not load isolated managed php.ini! got='{resp1_ini_line}' expected='{}'",
+        managed_ini.display()
+    );
+
+    // Assert Request #2 succeeded without restarting Apache (and confirm php-cgi worker ran!).
+    assert!(resp2.contains("200 OK"), "resp2:\n{resp2}");
+    assert!(resp2.contains("VER=8.4.29"), "resp2:\n{resp2}");
+    assert!(resp2.contains("N=2"), "resp2:\n{resp2}");
+    assert!(
+        cgi_alive_during_run >= 1,
+        "Expected at least 1 active temp php-cgi.exe worker during FastCGI requests"
+    );
+
+    // Assert VirtualHost routed to PHP 8.4.29 NTS via mod_fcgid!
+    assert!(resp_vh.contains("200 OK"), "resp_vh:\n{resp_vh}");
+    assert!(resp_vh.contains("VHOST_PHP=8.4.29"), "resp_vh:\n{resp_vh}");
+    assert!(resp_vh.contains("SAPI=cgi-fcgi"), "resp_vh:\n{resp_vh}");
+
+    // Assert invalid PHP script returned controlled HTTP 500 without crashing Apache!
+    assert!(
+        resp_err.contains("500 "),
+        "Expected HTTP 500 for syntax error script, got:\n{resp_err}"
+    );
+    assert!(
+        resp3.contains("200 OK"),
+        "Apache failed to recover after syntax error:\n{resp3}"
+    );
+    assert!(resp3.contains("N=3"), "resp3:\n{resp3}");
+
+    // 10. Verify Windows PATH and host Laragon binaries remained untouched byte-for-byte!
+    assert_eq!(std::env::var("PATH").unwrap_or_default(), path_before);
+    let fcgid_hash_after = compute_file_hash(fcgid_so, ChecksumAlgorithm::Sha256, &cancel).unwrap();
+    let httpd_hash_after =
+        compute_file_hash(&httpd_exe_path, ChecksumAlgorithm::Sha256, &cancel).unwrap();
+    assert_eq!(fcgid_hash_after, fcgid_hash_before);
+    assert_eq!(httpd_hash_after, httpd_hash_before);
+}
+
+#[tokio::test]
+async fn fastcgi_failure_and_safety_checks() {
+    let Some(apache_root) = find_host_apache_root() else {
+        eprintln!("No host Apache found; skipping FastCGI failure & safety test.");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
+    paths.ensure_layout().unwrap();
+    let apache_info = probe_apache_installation(
+        &apache_root,
+        false,
+        Some("fcgi-neg-apache".into()),
+        "host-readonly",
+    )
+    .unwrap();
+    let fcgid_so = Path::new(LARAGON_MOD_FCGID_VS18);
+
+    // 1. Thread-Safe (TS) host PHP must be rejected by NTS validation.
+    if let Some(ts_php) = detect_external_php_installations()
+        .into_iter()
+        .find(|p| !p.is_nts)
+    {
+        let r = validate_fastcgi_integration(&apache_info, Some(fcgid_so), &ts_php);
+        assert!(!r.compatible);
+        assert!(r.errors.iter().any(|e| e.contains("Thread Safe")));
+    }
+
+    // 2. Missing php-cgi.exe rejected.
+    let fake_php_dir = tmp.path().join("fake-php");
+    fs::create_dir_all(fake_php_dir.join("ext")).unwrap();
+    fs::write(fake_php_dir.join("php.exe"), b"MZnotreal").unwrap();
+    let missing_cgi = localdev_php::PhpBuildInfo {
+        executable_path: fake_php_dir.join("php.exe").display().to_string(),
+        cgi_executable_path: None,
+        version: "8.4.29".into(),
+        major: 8,
+        minor: 4,
+        patch: 29,
+        thread_safe: false,
+        is_nts: true,
+        arch: "x64".into(),
+        vc_tag: Some("vs17".into()),
+        banner: String::new(),
+        loaded_ini: None,
+        managed_ini: None,
+        extension_dir: Some(fake_php_dir.join("ext").display().to_string()),
+        enabled_extensions: vec![],
+        available_extension_dlls: vec![],
+        is_managed: true,
+        runtime_id: Some("fake-php".into()),
+        source_label: "test".into(),
+    };
+    let r_no_cgi = validate_fastcgi_integration(&apache_info, Some(fcgid_so), &missing_cgi);
+    assert!(!r_no_cgi.compatible);
+    assert!(r_no_cgi.errors.iter().any(|e| e.contains("php-cgi.exe")));
+
+    // 3. Invalid PHP executable (missing file) + invalid php-cgi.exe rejected.
+    let mut bad_exe = missing_cgi.clone();
+    bad_exe.executable_path = tmp.path().join("does-not-exist.exe").display().to_string();
+    bad_exe.cgi_executable_path = Some(tmp.path().join("missing-cgi.exe").display().to_string());
+    let r_bad_exe = validate_fastcgi_integration(&apache_info, Some(fcgid_so), &bad_exe);
+    assert!(!r_bad_exe.compatible);
+
+    // 4. Missing and invalid (non-PE) mod_fcgid.so rejected.
+    let r_missing_mod = validate_fastcgi_integration(
+        &apache_info,
+        Some(&tmp.path().join("no_such_mod_fcgid.so")),
+        &missing_cgi,
+    );
+    assert!(!r_missing_mod.compatible);
+    let bad_so = tmp.path().join("bad_fcgid.so");
+    fs::write(&bad_so, b"not a valid PE module").unwrap();
+    let r_bad_mod = validate_fastcgi_integration(&apache_info, Some(&bad_so), &missing_cgi);
+    assert!(!r_bad_mod.compatible);
+    assert!(r_bad_mod.errors.iter().any(|e| e.contains("PE")));
+
+    // 5. Invalid Apache FastCGI directive rejected by real `httpd.exe -t`.
+    let bad_conf = paths.config_apache_dir().join("bad-fcgid.conf");
+    fs::write(&bad_conf, "FcgidBogusDirective 999\r\n").unwrap();
+    let (ok_bad, _) =
+        run_httpd_check(&apache_root.join("bin").join("httpd.exe"), &bad_conf, "-t").unwrap();
+    assert!(!ok_bad);
+
+    // 6. Port conflict fails cleanly WITHOUT killing external listener.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let occ_port = occupied.local_addr().unwrap().port();
+    let default_doc = ensure_default_web_assets(&paths).unwrap();
+    let mut cfg = ApacheConfigSettings::default_for_root(default_doc.display().to_string());
+    cfg.port = occ_port;
+    cfg.server_name = "localhost".into();
+    apply_managed_apache_config(&paths, &apache_info, &cfg, None).unwrap();
+    let mgr = ProcessManager::new(SecretRedactor::new());
+    let conflict_err = start_managed_apache(
+        &mgr,
+        &apache_info,
+        &managed_httpd_conf_path(&paths),
+        "127.0.0.1",
+        occ_port,
+    )
+    .await;
+    assert!(matches!(
+        conflict_err,
+        Err(ApacheError::Process(ProcessError::PortConflict { .. }))
+    ));
+    assert!(occupied.local_addr().is_ok());
 }
