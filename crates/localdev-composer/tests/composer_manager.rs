@@ -5,8 +5,8 @@ use std::time::Duration;
 use chrono::Utc;
 use localdev_composer::{
     ComposerAction, ComposerConfigSettings, ComposerError, ComposerExecutionContext, ComposerState,
-    InstallComposerRequest, build_composer_args, build_composer_env, build_execution_context,
-    detect_external_composers, install_composer_from_phar, is_newer_version,
+    InstallComposerRequest, build_composer_args, build_composer_env,
+    build_composer_env_with_ambient, build_execution_context, detect_external_composers, install_composer_from_phar, is_newer_version,
     parse_composer_version, probe_composer_with_php, read_managed_composer_config,
     run_composer_action, run_composer_action_with_root, set_default_composer,
     validate_create_project_target, validate_package_spec, validate_phar_file,
@@ -318,6 +318,120 @@ fn build_composer_args_and_env_are_isolated_and_shell_free() {
     assert_eq!(
         env.get("HTTP_PROXY").map(String::as_str),
         Some("http://127.0.0.1:8080")
+    );
+
+    // Allow-list strips ambient secrets, conflicting PHPRC, and unrelated PATH entries.
+    let mut ambient = std::collections::BTreeMap::new();
+    ambient.insert("SystemRoot".into(), r"C:\Windows".into());
+    ambient.insert(
+        "PATH".into(),
+        r"C:\xampp\php;C:\laragon\bin\php;C:\Windows\System32".into(),
+    );
+    ambient.insert("PHPRC".into(), r"C:\evil\php".into());
+    ambient.insert("COMPOSER_HOME".into(), r"C:\evil\composer".into());
+    ambient.insert("AWS_SECRET_ACCESS_KEY".into(), "CANARY_AWS_SECRET".into());
+    ambient.insert("DB_PASSWORD".into(), "CANARY_DB_PW".into());
+    ambient.insert("UNRELATED_TOKEN".into(), "CANARY_TOKEN".into());
+    let mut ctx_with_ini = ctx;
+    ctx_with_ini.php_ini = Some(r"C:\LocalDev\config\php\php-8.4\php.ini".into());
+    let isolated = build_composer_env_with_ambient(&ctx_with_ini, &cfg, &ambient);
+    assert!(!isolated.contains_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!isolated.contains_key("DB_PASSWORD"));
+    assert!(!isolated.contains_key("UNRELATED_TOKEN"));
+    assert_eq!(
+        isolated.get("PHPRC").map(String::as_str),
+        Some(r"C:\LocalDev\config\php\php-8.4")
+    );
+    assert_eq!(
+        isolated.get("COMPOSER_HOME").map(String::as_str),
+        Some(r"C:\LocalDev\config\composer")
+    );
+    let path_val = isolated.get("PATH").unwrap();
+    assert!(path_val.starts_with(r"C:\LocalDev\runtimes\php\php-8.4;"));
+    assert!(!path_val.to_ascii_lowercase().contains("xampp"));
+    assert!(!path_val.to_ascii_lowercase().contains("laragon"));
+}
+
+#[tokio::test]
+async fn cancellation_terminates_composer_process_and_grandchild_via_job_object() {
+    let php_exes = find_host_php_exes();
+    if php_exes.is_empty() {
+        eprintln!("No host PHP found; skipping Job Object grandchild cancellation test.");
+        return;
+    }
+
+    let (tmp, paths, _) = setup_env();
+    let pid_file = tmp.path().join("grandchild.pid");
+    // Tiny PHP script (acting as our fake `composer.phar`) spawns a long-running grandchild
+    // `ping.exe -n 60 127.0.0.1`, records the grandchild PID, and sleeps.
+    let script = tmp.path().join("spawn_grandchild.php");
+    let pid_file_escaped = pid_file.display().to_string().replace('\\', "\\\\");
+    fs::write(
+        &script,
+        format!(
+            "<?php\n\
+             $desc = [0 => ['pipe','r'], 1 => ['pipe','w'], 2 => ['pipe','w']];\n\
+             $p = proc_open(['ping.exe', '-n', '60', '127.0.0.1'], $desc, $pipes);\n\
+             $st = proc_get_status($p);\n\
+             file_put_contents('{pid_file_escaped}', (string)$st['pid']);\n\
+             sleep(60);\n"
+        ),
+    )
+    .unwrap();
+
+    let ctx = ComposerExecutionContext {
+        php_runtime_id: "host-php-cancel".into(),
+        php_exe: php_exes[0].display().to_string(),
+        php_ini: None,
+        php_version: "8.x".into(),
+        composer_id: "fake-composer".into(),
+        composer_phar: script.display().to_string(),
+        composer_version: "0.0.0-test".into(),
+        composer_home: paths.config_composer_dir().display().to_string(),
+        composer_cache_dir: paths.cache_composer_dir().display().to_string(),
+    };
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let pid_file_wait = pid_file.clone();
+
+    let task = tokio::spawn(async move {
+        run_composer_action_with_root(
+            &ctx,
+            &ComposerConfigSettings::default(),
+            &ComposerAction::Version,
+            None,
+            Some(paths.data_root()),
+            Duration::from_secs(30),
+            &SecretRedactor::new(),
+            &cancel,
+        )
+        .await
+    });
+
+    // Wait up to 5 s for the grandchild PID file to appear.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !pid_file_wait.is_file() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let grandchild_pid: u32 = fs::read_to_string(&pid_file_wait)
+        .expect("grandchild pid written")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    assert!(localdev_win::is_pid_alive(grandchild_pid));
+
+    cancel_trigger.cancel();
+    let res = task.await.unwrap();
+    assert!(matches!(res, Err(ComposerError::Cancelled)));
+
+    // Wait briefly for Windows Job Object teardown and confirm grandchild is gone.
+    let exit_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while localdev_win::is_pid_alive(grandchild_pid) && std::time::Instant::now() < exit_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !localdev_win::is_pid_alive(grandchild_pid),
+        "Grandchild PID {grandchild_pid} survived Composer cancellation!"
     );
 }
 

@@ -204,13 +204,19 @@ export async function runComposerAction(
   workingDir: string | null = null,
   explicitComposerId: string | null = null,
   explicitPhpRuntimeId: string | null = null,
+  taskId: string | null = null,
 ): Promise<ComposerExecutionResult> {
   return invoke<ComposerExecutionResult>("composer_run_action", {
     action,
     workingDir,
     explicitComposerId,
     explicitPhpRuntimeId,
+    taskId,
   });
+}
+
+export async function cancelComposerAction(taskId: string): Promise<boolean> {
+  return invoke<boolean>("composer_cancel_action", { taskId });
 }
 
 export async function listApacheInstallations(): Promise<ApacheOverview> {

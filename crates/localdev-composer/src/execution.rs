@@ -9,7 +9,7 @@ use localdev_core::paths::{
     validate_new_project_dir_in_data_root,
 };
 use localdev_process::is_sensitive_env_key;
-use localdev_win::CREATE_NO_WINDOW;
+use localdev_win::{CREATE_NO_WINDOW, JobObject, capture_process_identity};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -217,6 +217,15 @@ pub fn build_composer_args(
     ctx: &ComposerExecutionContext,
     action: &ComposerAction,
 ) -> Result<(String, Vec<String>), ComposerError> {
+    build_composer_args_with_root(ctx, action, None)
+}
+
+/// Same as `build_composer_args`, enforcing `<data_root>\projects\` boundary when `data_root` is given.
+pub fn build_composer_args_with_root(
+    ctx: &ComposerExecutionContext,
+    action: &ComposerAction,
+    data_root: Option<&Path>,
+) -> Result<(String, Vec<String>), ComposerError> {
     let mut args = Vec::new();
     if let Some(ref ini) = ctx.php_ini
         && Path::new(ini).is_file()
@@ -295,7 +304,8 @@ pub fn build_composer_args(
                         .into(),
                 ));
             }
-            let validated_target = validate_create_project_target(Path::new(target_dir), None)?;
+            let validated_target =
+                validate_create_project_target(Path::new(target_dir), data_root)?;
             args.push("create-project".into());
             if *prefer_dist {
                 args.push("--prefer-dist".into());
@@ -333,13 +343,81 @@ pub fn build_composer_args(
     Ok((label.to_string(), args))
 }
 
-/// Builds a controlled environment map for Composer, isolating `COMPOSER_HOME`/`COMPOSER_CACHE_DIR`
-/// and stripping sensitive ambient variables.
+/// Minimal Windows environment variables allowed into isolated Composer child processes.
+/// Ambient secrets, credentials, conflicting `PHPRC`, and unrelated `PATH` entries are excluded.
+pub const ALLOWED_AMBIENT_WINDOWS_ENV: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "TEMP",
+    "TMP",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PATHEXT",
+    "COMSPEC",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Builds a strictly allow-listed environment map for Composer, paired with `Command::env_clear()`.
 pub fn build_composer_env(
     ctx: &ComposerExecutionContext,
     cfg: &ComposerConfigSettings,
 ) -> BTreeMap<String, String> {
+    let ambient: BTreeMap<String, String> = ALLOWED_AMBIENT_WINDOWS_ENV
+        .iter()
+        .filter_map(|&key| std::env::var(key).ok().map(|val| (key.to_string(), val)))
+        .collect();
+    build_composer_env_with_ambient(ctx, cfg, &ambient)
+}
+
+/// Pure testable allow-list environment builder (strips everything outside `ALLOWED_AMBIENT_WINDOWS_ENV`).
+pub fn build_composer_env_with_ambient(
+    ctx: &ComposerExecutionContext,
+    cfg: &ComposerConfigSettings,
+    ambient: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
+
+    for &allowed in ALLOWED_AMBIENT_WINDOWS_ENV {
+        if let Some((_, val)) = ambient
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(allowed))
+            && !val.is_empty()
+        {
+            env.insert(allowed.to_string(), val.clone());
+        }
+    }
+
+    // Build minimal controlled PATH containing only the selected PHP directory and Windows core dirs.
+    // Global Windows PATH is never read or modified.
+    let sys_root = env
+        .get("SystemRoot")
+        .cloned()
+        .unwrap_or_else(|| r"C:\Windows".into());
+    let php_dir = strip_verbatim_path(Path::new(&ctx.php_exe))
+        .parent()
+        .map(|p| p.display().to_string());
+    let mut path_parts = Vec::new();
+    if let Some(dir) = php_dir
+        && !dir.is_empty()
+    {
+        path_parts.push(dir);
+    }
+    path_parts.push(format!(r"{sys_root}\System32"));
+    path_parts.push(sys_root.clone());
+    path_parts.push(format!(r"{sys_root}\System32\Wbem"));
+    env.insert("PATH".into(), path_parts.join(";"));
+
+    if let Some(ref ini) = ctx.php_ini
+        && let Some(ini_dir) = strip_verbatim_path(Path::new(ini)).parent()
+    {
+        env.insert("PHPRC".into(), ini_dir.display().to_string());
+    }
+
     env.insert("COMPOSER_HOME".into(), ctx.composer_home.clone());
     env.insert("COMPOSER_CACHE_DIR".into(), ctx.composer_cache_dir.clone());
     env.insert("COMPOSER_NO_INTERACTION".into(), "1".into());
@@ -429,7 +507,7 @@ pub async fn run_composer_action_with_root(
         None
     };
 
-    let (action_label, args) = build_composer_args(ctx, action)?;
+    let (action_label, args) = build_composer_args_with_root(ctx, action, data_root)?;
     let env = build_composer_env(ctx, cfg);
     for (k, v) in &env {
         if is_sensitive_env_key(k) {
@@ -440,6 +518,7 @@ pub async fn run_composer_action_with_root(
     let start = Instant::now();
     let mut cmd = Command::new(strip_verbatim_path(Path::new(&ctx.php_exe)));
     cmd.args(&args)
+        .env_clear()
         .envs(&env)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
@@ -449,10 +528,24 @@ pub async fn run_composer_action_with_root(
         cmd.current_dir(strip_verbatim_path(wd));
     }
 
+    // Wrap the spawned process tree in a KILL_ON_JOB_CLOSE Job Object so timeouts,
+    // cancellation, or unexpected host termination clean up PHP AND any Composer script
+    // grandchildren without ever affecting unrelated processes.
+    let job = JobObject::new(true).ok();
+
     let mut child = cmd.spawn().map_err(|source| ComposerError::Io {
         path: ctx.php_exe.clone(),
         source,
     })?;
+
+    if let (Some(job_ref), Some(pid)) = (job.as_ref(), child.id())
+        && matches!(child.try_wait(), Ok(None))
+        && let Ok(identity) = capture_process_identity(pid)
+    {
+        if let Err(e) = job_ref.assign_process(&identity) {
+            tracing::warn!(pid, error = %e, "Failed to assign Composer child to Job Object");
+        }
+    }
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -488,18 +581,27 @@ pub async fn run_composer_action_with_root(
                     return Err(ComposerError::ExecutionFailed(format!("Wait error: {e}")));
                 }
                 Err(_) => {
+                    if let Some(ref job_ref) = job {
+                        let _ = job_ref.terminate(1);
+                    }
                     let _ = child.start_kill();
                     let _ = child.wait().await;
+                    drop(job);
                     return Err(ComposerError::Timeout(timeout.as_millis() as u64));
                 }
             }
         }
         _ = cancel.cancelled() => {
+            if let Some(ref job_ref) = job {
+                let _ = job_ref.terminate(1);
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
+            drop(job);
             return Err(ComposerError::Cancelled);
         }
     };
+    drop(job);
 
     let stdout_lines = out_task.await.unwrap_or_default();
     let stderr_lines = err_task.await.unwrap_or_default();

@@ -1,10 +1,10 @@
 pub mod domains_ipc;
 pub mod orchestrator;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use localdev_apache::{
     APACHE_LOUNGE_DOWNLOAD_URL, APACHE_PROCESS_ID, ApacheBuildInfo, ApacheConfigSettings,
@@ -108,8 +108,45 @@ pub struct AppState {
     redactor: SecretRedactor,
     process_manager: ProcessManager,
     stack_op_lock: tokio::sync::Mutex<()>,
+    active_composer_tasks: Arc<tokio::sync::Mutex<HashMap<String, CancellationToken>>>,
+    composer_task_seq: AtomicU64,
     allow_exit: AtomicBool,
     _logging_guard: LoggingGuard,
+}
+
+fn validate_composer_task_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Invalid Composer task_id. Use 1–64 ASCII letters, digits, '-' or '_'.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+struct ComposerTaskGuard {
+    map: Arc<tokio::sync::Mutex<HashMap<String, CancellationToken>>>,
+    task_id: String,
+}
+
+impl Drop for ComposerTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.try_lock() {
+            guard.remove(&self.task_id);
+        } else {
+            let map = self.map.clone();
+            let id = self.task_id.clone();
+            tauri::async_runtime::spawn(async move {
+                map.lock().await.remove(&id);
+            });
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -884,6 +921,7 @@ async fn composer_run_action(
     working_dir: Option<String>,
     explicit_composer_id: Option<String>,
     explicit_php_runtime_id: Option<String>,
+    task_id: Option<String>,
 ) -> Result<ComposerExecutionResult, ApiError> {
     let (paths, db_path, redactor) = {
         let db = state
@@ -895,14 +933,7 @@ async fn composer_run_action(
         (paths, db_path, state.redactor.clone())
     };
 
-    let paths_for_root = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
-        let (_, paths) = current_paths(&db)?;
-        paths
-    };
+    let data_root_for_action = paths.data_root().to_path_buf();
     let (ctx, cfg) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         let ctx = build_execution_context(
@@ -928,20 +959,57 @@ async fn composer_run_action(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let timeout = std::time::Duration::from_secs(cfg.process_timeout_secs.clamp(10, 1800));
+
+    let active_id = match task_id {
+        Some(raw) => validate_composer_task_id(&raw)?,
+        None => format!(
+            "composer-{}",
+            state.composer_task_seq.fetch_add(1, Ordering::Relaxed) + 1
+        ),
+    };
     let cancel = CancellationToken::new();
+    {
+        let mut tasks = state.active_composer_tasks.lock().await;
+        if tasks.contains_key(&active_id) {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                format!("Composer task '{active_id}' is already running."),
+            ));
+        }
+        tasks.insert(active_id.clone(), cancel.clone());
+    }
+    let _guard = ComposerTaskGuard {
+        map: state.active_composer_tasks.clone(),
+        task_id: active_id,
+    };
 
     run_composer_action_with_root(
         &ctx,
         &cfg,
         &action,
         wd.as_deref(),
-        Some(paths_for_root.data_root()),
+        Some(&data_root_for_action),
         timeout,
         &redactor,
         &cancel,
     )
     .await
     .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn composer_cancel_action(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<bool, ApiError> {
+    let clean_id = validate_composer_task_id(&task_id)?;
+    let token = state.active_composer_tasks.lock().await.get(&clean_id).cloned();
+    if let Some(cancel) = token {
+        cancel.cancel();
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -2676,6 +2744,8 @@ pub fn run() {
             redactor,
             process_manager,
             stack_op_lock: tokio::sync::Mutex::new(()),
+            active_composer_tasks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            composer_task_seq: AtomicU64::new(0),
             allow_exit: AtomicBool::new(false),
             _logging_guard: logging_guard,
         })
@@ -2732,6 +2802,7 @@ pub fn run() {
             composer_read_config,
             composer_update_config,
             composer_run_action,
+            composer_cancel_action,
             apache_list_installations,
             apache_get_diagnostics,
             apache_set_active_version,

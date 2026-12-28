@@ -17,9 +17,11 @@ pub use detect::{
 };
 pub use error::ComposerError;
 pub use execution::{
-    ALLOWED_STABILITIES, build_composer_args, build_composer_env, is_newer_version,
-    run_composer_action, run_composer_action_with_root, validate_create_project_target,
-    validate_package_spec, validate_project_dir, validate_stability, validate_version_constraint,
+    ALLOWED_AMBIENT_WINDOWS_ENV, ALLOWED_STABILITIES, build_composer_args,
+    build_composer_args_with_root, build_composer_env, build_composer_env_with_ambient,
+    is_newer_version, run_composer_action, run_composer_action_with_root,
+    validate_create_project_target, validate_package_spec, validate_project_dir,
+    validate_stability, validate_version_constraint,
 };
 pub use install::{InstallComposerRequest, install_composer_from_phar};
 pub use model::{
