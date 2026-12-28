@@ -56,6 +56,9 @@ pub enum MysqlError {
     #[error("Invalid MySQL setting or request: {0}")]
     Validation(String),
 
+    #[error("MySQL operation failed: {0}")]
+    OperationFailed(String),
+
     #[error("MySQL operation cancelled.")]
     Cancelled,
 
@@ -126,6 +129,7 @@ impl From<MysqlError> for ApiError {
                 )
             }
             MysqlError::Validation(msg) => ApiError::new(ErrorCode::ValidationFailed, msg),
+            MysqlError::OperationFailed(msg) => ApiError::new(ErrorCode::InternalError, msg),
             MysqlError::Cancelled => {
                 ApiError::new(ErrorCode::Cancelled, "MySQL operation was cancelled.")
             }
