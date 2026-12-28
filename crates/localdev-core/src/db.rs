@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppSettings;
 use crate::error::CoreError;
 
-const LATEST_SCHEMA_VERSION: i64 = 1;
+const LATEST_SCHEMA_VERSION: i64 = 2;
 const SETTINGS_KEY: &str = "app_settings";
 
 const MIGRATION_V1: &str = r#"
@@ -105,6 +105,30 @@ CREATE TABLE IF NOT EXISTS tasks (
     finished_at TEXT
 );
 "#;
+
+const MIGRATION_V2: &str = r#"
+ALTER TABLE runtimes ADD COLUMN metadata_json TEXT;
+ALTER TABLE runtimes ADD COLUMN install_status TEXT NOT NULL DEFAULT 'installed';
+ALTER TABLE runtimes ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE runtimes ADD COLUMN arch TEXT NOT NULL DEFAULT 'x64';
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDbRow {
+    pub id: String,
+    pub kind: String,
+    pub version: String,
+    pub source: String,
+    pub install_path: String,
+    pub sha256: Option<String>,
+    pub verified_at: Option<String>,
+    pub is_default: bool,
+    pub created_at: String,
+    pub metadata_json: Option<String>,
+    pub install_status: String,
+    pub verification_status: String,
+    pub arch: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -251,6 +275,16 @@ impl MetadataDb {
             tx.commit()?;
         }
 
+        if current < 2 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V2)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![2_i64, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
 
@@ -348,6 +382,120 @@ impl MetadataDb {
         }
         Ok(items)
     }
+
+    pub fn upsert_runtime(&self, row: &RuntimeDbRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO runtimes (
+                id, kind, version, source, install_path, sha256, verified_at,
+                is_default, created_at, metadata_json, install_status, verification_status, arch
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            ON CONFLICT(id) DO UPDATE SET
+                install_path = excluded.install_path,
+                sha256 = excluded.sha256,
+                verified_at = excluded.verified_at,
+                is_default = excluded.is_default,
+                metadata_json = excluded.metadata_json,
+                install_status = excluded.install_status,
+                verification_status = excluded.verification_status,
+                arch = excluded.arch",
+            params![
+                row.id,
+                row.kind,
+                row.version,
+                row.source,
+                row.install_path,
+                row.sha256,
+                row.verified_at,
+                row.is_default as i64,
+                row.created_at,
+                row.metadata_json,
+                row.install_status,
+                row.verification_status,
+                row.arch,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_runtimes(&self) -> Result<Vec<RuntimeDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, version, source, install_path, sha256, verified_at,
+                    is_default, created_at, metadata_json, install_status, verification_status, arch
+             FROM runtimes
+             ORDER BY kind ASC, version DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let is_default_int: i64 = row.get(7)?;
+            Ok(RuntimeDbRow {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                version: row.get(2)?,
+                source: row.get(3)?,
+                install_path: row.get(4)?,
+                sha256: row.get(5)?,
+                verified_at: row.get(6)?,
+                is_default: is_default_int != 0,
+                created_at: row.get(8)?,
+                metadata_json: row.get(9)?,
+                install_status: row.get(10)?,
+                verification_status: row.get(11)?,
+                arch: row.get(12)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_runtime(&self, id: &str) -> Result<Option<RuntimeDbRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, kind, version, source, install_path, sha256, verified_at,
+                        is_default, created_at, metadata_json, install_status, verification_status, arch
+                 FROM runtimes WHERE id = ?1",
+                params![id],
+                |row| {
+                    let is_default_int: i64 = row.get(7)?;
+                    Ok(RuntimeDbRow {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        version: row.get(2)?,
+                        source: row.get(3)?,
+                        install_path: row.get(4)?,
+                        sha256: row.get(5)?,
+                        verified_at: row.get(6)?,
+                        is_default: is_default_int != 0,
+                        created_at: row.get(8)?,
+                        metadata_json: row.get(9)?,
+                        install_status: row.get(10)?,
+                        verification_status: row.get(11)?,
+                        arch: row.get(12)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn is_runtime_referenced(&self, id: &str) -> Result<bool, CoreError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM mysql_instances WHERE runtime_id = ?1) +
+                (SELECT COUNT(*) FROM projects WHERE php_runtime_id = ?1) +
+                (SELECT COUNT(*) FROM virtual_hosts WHERE php_runtime_id = ?1)",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn delete_runtime(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM runtimes WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -400,5 +548,63 @@ mod tests {
         db.backup_to(&bak_path).unwrap();
         assert!(bak_path.exists());
         assert!(std::fs::metadata(&bak_path).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn upgrades_v1_database_to_v2_with_backup_and_preserves_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+
+        // Create a real V1 schema database directly.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            let custom = serde_json::to_string(&AppSettings {
+                apache_port: 8080,
+                mysql_port: 3307,
+                ..Default::default()
+            })
+            .unwrap();
+            conn.execute(
+                "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, '2026-12-28T00:00:00Z')",
+                params![SETTINGS_KEY, custom],
+            )
+            .unwrap();
+        }
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.get_settings().unwrap().apache_port, 8080);
+        assert!(db_path.with_extension("sqlite.v1.bak").exists());
+
+        let row = RuntimeDbRow {
+            id: "php-8.4.1-nts".into(),
+            kind: "php".into(),
+            version: "8.4.1".into(),
+            source: "managed".into(),
+            install_path: r"C:\LocalDev\runtimes\php\php-8.4.1-nts".into(),
+            sha256: Some("abc".into()),
+            verified_at: None,
+            is_default: false,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            metadata_json: Some("{}".into()),
+            install_status: "installed".into(),
+            verification_status: "verified".into(),
+            arch: "x64".into(),
+        };
+        db.upsert_runtime(&row).unwrap();
+        assert_eq!(db.list_runtimes().unwrap().len(), 1);
+        assert!(!db.is_runtime_referenced(&row.id).unwrap());
+        db.delete_runtime(&row.id).unwrap();
+        assert!(db.list_runtimes().unwrap().is_empty());
     }
 }
