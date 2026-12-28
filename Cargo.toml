@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/localdev-core",
     "crates/localdev-win",
+    "src-tauri",
 ]
 
 [workspace.package]
