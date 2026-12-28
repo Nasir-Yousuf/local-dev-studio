@@ -1,0 +1,27 @@
+[package]
+name = "localdev-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+localdev-core = { path = "../localdev-core" }
+localdev-win = { path = "../localdev-win" }
+localdev-process = { path = "../localdev-process" }
+localdev-runtime = { path = "../localdev-runtime" }
+mysql_async.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
