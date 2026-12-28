@@ -32,12 +32,13 @@ use localdev_mysql::{
     MysqlStartParams, MysqlState, MysqlStopParams, MysqlUserInfo, OFFICIAL_MYSQL_DOCS_URL,
     OFFICIAL_MYSQL_DOWNLOAD_URL, OFFICIAL_MYSQL_LICENSE_URL, OFFICIAL_MYSQL_WINDOWS_DOCS_URL,
     apply_managed_my_ini, connect_instance, create_database, create_mysql_backup,
-    create_mysql_instance, detect_external_mysql_installations,
-    discover_managed_mysql_installations, drop_database, initialize_mysql_instance,
-    is_init_interrupted, is_instance_initialized, list_databases, list_mysql_backups, list_users,
-    managed_error_log_path, managed_my_ini_path, map_process_state as map_mysql_process_state,
-    mysql_process_id, read_mysql_error_log_tail, restore_mysql_backup, set_default_mysql_runtime,
-    start_managed_mysql, stop_managed_mysql, verify_instance_identity,
+    create_mysql_instance, create_user, delete_user, detect_external_mysql_installations,
+    discover_managed_mysql_installations, drop_database, grant_database_privileges,
+    initialize_mysql_instance, is_init_interrupted, is_instance_initialized, list_databases,
+    list_mysql_backups, list_users, managed_error_log_path, managed_my_ini_path,
+    map_process_state as map_mysql_process_state, mysql_process_id, read_mysql_error_log_tail,
+    restore_mysql_backup, set_default_mysql_runtime, start_managed_mysql, stop_managed_mysql,
+    update_user_password, verify_instance_identity,
 };
 use localdev_php::{
     EDITABLE_INI_KEYS, ExtensionToggle, IniUpdateResult, PhpBuildInfo, PhpCliSelection,
@@ -1794,6 +1795,168 @@ async fn mysql_list_users(
 }
 
 #[tauri::command]
+async fn mysql_create_user(
+    state: State<'_, AppState>,
+    instance_id: String,
+    username: String,
+    host: String,
+    password: String,
+) -> Result<(), ApiError> {
+    // Register secret immediately so passwords can never appear in logs or error diagnostics.
+    state.redactor.register_secret(&password);
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let res = create_user(&mut conn, &username, &host, &password)
+        .await
+        .map_err(ApiError::from);
+    let _ = conn.disconnect().await;
+    res.map_err(|e| ApiError::new(e.code, redactor.redact(&e.message)))
+}
+
+#[tauri::command]
+async fn mysql_grant_database(
+    state: State<'_, AppState>,
+    instance_id: String,
+    username: String,
+    host: String,
+    db_name: String,
+) -> Result<(), ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let res = grant_database_privileges(&mut conn, &username, &host, &db_name)
+        .await
+        .map_err(ApiError::from);
+    let _ = conn.disconnect().await;
+    res
+}
+
+#[tauri::command]
+async fn mysql_update_user_password(
+    state: State<'_, AppState>,
+    instance_id: String,
+    username: String,
+    host: String,
+    new_password: String,
+) -> Result<(), ApiError> {
+    state.redactor.register_secret(&new_password);
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let res = update_user_password(&mut conn, &username, &host, &new_password)
+        .await
+        .map_err(ApiError::from);
+    let _ = conn.disconnect().await;
+    res.map_err(|e| ApiError::new(e.code, redactor.redact(&e.message)))
+}
+
+#[tauri::command]
+async fn mysql_delete_user(
+    state: State<'_, AppState>,
+    instance_id: String,
+    username: String,
+    host: String,
+) -> Result<(), ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let res = delete_user(&mut conn, &username, &host)
+        .await
+        .map_err(ApiError::from);
+    let _ = conn.disconnect().await;
+    res
+}
+
+#[tauri::command]
 fn mysql_list_backups(
     state: State<'_, AppState>,
     instance_id: String,
@@ -2021,6 +2184,10 @@ pub fn run() {
             mysql_create_database,
             mysql_drop_database,
             mysql_list_users,
+            mysql_create_user,
+            mysql_grant_database,
+            mysql_update_user_password,
+            mysql_delete_user,
             mysql_list_backups,
             mysql_create_backup,
             mysql_restore_backup,

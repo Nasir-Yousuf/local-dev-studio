@@ -334,6 +334,41 @@ export async function listMysqlUsers(
   return invoke<MysqlUserInfo[]>("mysql_list_users", { instanceId });
 }
 
+export async function createMysqlUser(
+  instanceId: string,
+  username: string,
+  host: string,
+  password: string,
+): Promise<void> {
+  return invoke<void>("mysql_create_user", { instanceId, username, host, password });
+}
+
+export async function grantMysqlDatabase(
+  instanceId: string,
+  username: string,
+  host: string,
+  dbName: string,
+): Promise<void> {
+  return invoke<void>("mysql_grant_database", { instanceId, username, host, dbName });
+}
+
+export async function updateMysqlUserPassword(
+  instanceId: string,
+  username: string,
+  host: string,
+  newPassword: string,
+): Promise<void> {
+  return invoke<void>("mysql_update_user_password", { instanceId, username, host, newPassword });
+}
+
+export async function deleteMysqlUser(
+  instanceId: string,
+  username: string,
+  host: string,
+): Promise<void> {
+  return invoke<void>("mysql_delete_user", { instanceId, username, host });
+}
+
 export async function listMysqlBackups(
   instanceId: string,
 ): Promise<BackupRecord[]> {

@@ -501,6 +501,63 @@ async fn real_mysql_843_full_lifecycle_connection_admin_backup_and_restore() {
             .any(|u| u.user == "app_user" && u.host == "127.0.0.1")
     );
 
+    // 10b. Verify restricted user boundary with a REAL separate connection as `app_user`:
+    // CAN query its granted DB, CANNOT access `mysql.user` or create global databases.
+    let app_opts = localdev_mysql::build_opts("127.0.0.1", port, "app_user", &app_pw, None);
+    let mut app_conn = mysql_async::Conn::new(app_opts).await.unwrap();
+    let allowed_body: Option<String> = app_conn
+        .query_first("SELECT body FROM `localdev_test_app`.`notes` LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(allowed_body.as_deref(), Some("hello utf8mb4 🚀"));
+    assert!(
+        app_conn
+            .query_drop("SELECT user FROM mysql.user LIMIT 1")
+            .await
+            .is_err(),
+        "Restricted user must NOT be able to read mysql.user"
+    );
+    assert!(
+        app_conn
+            .query_drop("CREATE DATABASE `evil_localdev_unauth`")
+            .await
+            .is_err(),
+        "Restricted user must NOT have global CREATE privilege"
+    );
+    assert!(
+        app_conn.query_drop("DROP TABLE mysql.user").await.is_err(),
+        "Restricted user must NOT be able to drop mysql.user"
+    );
+    let _ = app_conn.disconnect().await;
+
+    // Rotate password and prove old password is rejected while new password succeeds.
+    let app_pw_2 = generate_strong_password();
+    localdev_mysql::update_user_password(&mut conn, "app_user", "127.0.0.1", &app_pw_2)
+        .await
+        .unwrap();
+    assert!(
+        mysql_async::Conn::new(localdev_mysql::build_opts(
+            "127.0.0.1",
+            port,
+            "app_user",
+            &app_pw,
+            None,
+        ))
+        .await
+        .is_err(),
+        "Old password must fail after rotation"
+    );
+    let app_conn_2 = mysql_async::Conn::new(localdev_mysql::build_opts(
+        "127.0.0.1",
+        port,
+        "app_user",
+        &app_pw_2,
+        None,
+    ))
+    .await
+    .unwrap();
+    let _ = app_conn_2.disconnect().await;
+
     // 11. Real `mysqldump.exe` logical backup + SHA-256 + completion marker.
     let cancel = CancellationToken::new();
     let backup = create_mysql_backup(

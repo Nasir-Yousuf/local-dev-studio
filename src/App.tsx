@@ -22,6 +22,8 @@ import {
   createMysqlBackup,
   createMysqlDatabase,
   createMysqlInstance,
+  createMysqlUser,
+  deleteMysqlUser,
   detectDownloads,
   discoverRuntimesFromDisk,
   dropMysqlDatabase,
@@ -32,6 +34,7 @@ import {
   getProcessDiagnostics,
   getSettings,
   getVendorGuides,
+  grantMysqlDatabase,
   hasTauriBridge,
   importRuntimeArchive,
   initializeMysqlInstance,
@@ -68,6 +71,7 @@ import {
   testMysqlConnection,
   updateApacheConfig,
   updateComposerConfig,
+  updateMysqlUserPassword,
   updateManagedPhpIni,
   updateSettings,
   validateApacheConfig,
@@ -897,6 +901,57 @@ export default function App() {
                         await dropMysqlDatabase(instanceId, dbName, dbName);
                         setMysqlDbs(await listMysqlDatabases(instanceId));
                         setNotice(`Dropped database '${dbName}'.`);
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onCreateUser={(instanceId, username, host, password) => {
+                  setLoading(true);
+                  setError(null);
+                  void createMysqlUser(instanceId, username, host, password)
+                    .then(() => listMysqlUsers(instanceId))
+                    .then((usrs) => {
+                      setMysqlUsers(usrs);
+                      setNotice(`Created MySQL user '${username}'@'${host}'.`);
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onGrantDatabase={(instanceId, username, host, dbName) => {
+                  setLoading(true);
+                  setError(null);
+                  void grantMysqlDatabase(instanceId, username, host, dbName)
+                    .then(() => {
+                      setNotice(
+                        `Granted scoped privileges on '${dbName}' to '${username}'@'${host}'.`,
+                      );
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onUpdateUserPassword={(instanceId, username, host, newPassword) => {
+                  setLoading(true);
+                  setError(null);
+                  void updateMysqlUserPassword(instanceId, username, host, newPassword)
+                    .then(() => {
+                      setNotice(`Updated password for '${username}'@'${host}'.`);
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestDeleteUser={(instanceId, username, host) => {
+                  setPending({
+                    title: `Delete MySQL user '${username}'@'${host}'?`,
+                    description: `Removes account '${username}'@'${host}' from instance '${instanceId}'. Protected root/system accounts cannot be deleted.`,
+                    confirmLabel: `Delete ${username}`,
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        await deleteMysqlUser(instanceId, username, host);
+                        setMysqlUsers(await listMysqlUsers(instanceId));
+                        setNotice(`Deleted MySQL user '${username}'@'${host}'.`);
                       } finally {
                         setLoading(false);
                       }

@@ -43,6 +43,15 @@ interface MysqlManagerSectionProps {
   onLoadMetadata: (instanceId: string) => void;
   onCreateDatabase: (instanceId: string, dbName: string) => void;
   onRequestDropDatabase: (instanceId: string, dbName: string) => void;
+  onCreateUser: (instanceId: string, username: string, host: string, password: string) => void;
+  onGrantDatabase: (instanceId: string, username: string, host: string, dbName: string) => void;
+  onUpdateUserPassword: (
+    instanceId: string,
+    username: string,
+    host: string,
+    newPassword: string,
+  ) => void;
+  onRequestDeleteUser: (instanceId: string, username: string, host: string) => void;
   onCreateBackup: (instanceId: string, dbName: string | null) => void;
   onRequestRestoreBackup: (instanceId: string, backup: BackupRecord) => void;
   onLoadLogs: (instanceId: string) => void;
@@ -153,6 +162,10 @@ export function MysqlManagerSection({
   onLoadMetadata,
   onCreateDatabase,
   onRequestDropDatabase,
+  onCreateUser,
+  onGrantDatabase,
+  onUpdateUserPassword,
+  onRequestDeleteUser,
   onCreateBackup,
   onRequestRestoreBackup,
   onLoadLogs,
@@ -162,6 +175,12 @@ export function MysqlManagerSection({
   const [newPort, setNewPort] = useState(3306);
   const [newDbName, setNewDbName] = useState("");
   const [selectedInstId, setSelectedInstId] = useState<string>("");
+  const [newUserName, setNewUserName] = useState("");
+  const [newUserHost, setNewUserHost] = useState("127.0.0.1");
+  const [newUserPw, setNewUserPw] = useState("");
+  const [grantDbByUser, setGrantDbByUser] = useState<Record<string, string>>({});
+  const [pwUserKey, setPwUserKey] = useState<string | null>(null);
+  const [rotatedPw, setRotatedPw] = useState("");
 
   const activeRuntime = overview?.active_runtime_id ?? null;
   const instances = overview?.instances ?? [];
@@ -438,9 +457,163 @@ export function MysqlManagerSection({
             </div>
           )}
           {users.length > 0 && (
-            <div className="text-[10px] text-slate-500">
-              Accounts:{" "}
-              {users.map((u) => `${u.user}@${u.host}`).join(", ")}
+            <div className="space-y-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                Database Users (Loopback-only, DB-scoped privileges)
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  placeholder="app_user"
+                  value={newUserName}
+                  onChange={(e) => setNewUserName(e.target.value)}
+                  className="w-32 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                />
+                <select
+                  value={newUserHost}
+                  onChange={(e) => setNewUserHost(e.target.value)}
+                  className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                >
+                  <option value="127.0.0.1">127.0.0.1</option>
+                  <option value="localhost">localhost</option>
+                </select>
+                <input
+                  type="password"
+                  placeholder="Password (min 8)"
+                  value={newUserPw}
+                  onChange={(e) => setNewUserPw(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-36 rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !newUserName.trim() || newUserPw.length < 8}
+                  onClick={() => {
+                    onCreateUser(activeInst.id, newUserName.trim(), newUserHost, newUserPw);
+                    setNewUserName("");
+                    setNewUserPw("");
+                  }}
+                  className="rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+                >
+                  Create User
+                </button>
+              </div>
+              <div className="space-y-1">
+                {users.map((u) => {
+                  const key = `${u.user}@${u.host}`;
+                  const isProtected =
+                    u.user.toLowerCase() === "root" || u.user.toLowerCase().startsWith("mysql.");
+                  const isLoopback =
+                    u.host === "127.0.0.1" || u.host === "localhost" || u.host === "::1";
+                  const nonSysDbs = databases.filter((d) => !d.is_system);
+                  const selectedDb = grantDbByUser[key] ?? nonSysDbs[0]?.name ?? "";
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 px-2 py-1 text-[10px] dark:border-slate-800"
+                    >
+                      <span className="font-mono">
+                        {key}
+                        {u.account_locked && (
+                          <span className="ml-1 text-slate-400">(locked)</span>
+                        )}
+                      </span>
+                      {isProtected || !isLoopback ? (
+                        <span className="text-slate-400">
+                          {isProtected ? "protected" : "non-loopback"}
+                        </span>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1">
+                          {nonSysDbs.length > 0 && (
+                            <>
+                              <select
+                                value={selectedDb}
+                                onChange={(e) =>
+                                  setGrantDbByUser((prev) => ({
+                                    ...prev,
+                                    [key]: e.target.value,
+                                  }))
+                                }
+                                className="rounded border border-slate-300 bg-white px-1 py-0.5 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-900"
+                              >
+                                {nonSysDbs.map((d) => (
+                                  <option key={d.name} value={d.name}>
+                                    {d.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={busy || !selectedDb}
+                                onClick={() =>
+                                  onGrantDatabase(activeInst.id, u.user, u.host, selectedDb)
+                                }
+                                className="rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700"
+                              >
+                                Grant DB
+                              </button>
+                            </>
+                          )}
+                          {pwUserKey === key ? (
+                            <>
+                              <input
+                                type="password"
+                                placeholder="New password"
+                                value={rotatedPw}
+                                onChange={(e) => setRotatedPw(e.target.value)}
+                                autoComplete="new-password"
+                                className="w-28 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[10px] dark:border-slate-700 dark:bg-slate-900"
+                              />
+                              <button
+                                type="button"
+                                disabled={busy || rotatedPw.length < 8}
+                                onClick={() => {
+                                  onUpdateUserPassword(activeInst.id, u.user, u.host, rotatedPw);
+                                  setRotatedPw("");
+                                  setPwUserKey(null);
+                                }}
+                                className="rounded border border-emerald-300 px-1.5 py-0.5 text-emerald-700 dark:border-emerald-800 dark:text-emerald-300"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRotatedPw("");
+                                  setPwUserKey(null);
+                                }}
+                                className="rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700"
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => {
+                                setRotatedPw("");
+                                setPwUserKey(key);
+                              }}
+                              className="rounded border border-slate-300 px-1.5 py-0.5 dark:border-slate-700"
+                            >
+                              Password
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => onRequestDeleteUser(activeInst.id, u.user, u.host)}
+                            className="inline-flex items-center gap-0.5 rounded border border-red-300 px-1.5 py-0.5 text-red-700 dark:border-red-800 dark:text-red-300"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" /> Delete…
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
           {backups.length > 0 && (
