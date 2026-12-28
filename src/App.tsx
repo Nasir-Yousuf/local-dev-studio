@@ -1,0 +1,544 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Database,
+  ExternalLink,
+  FileText,
+  FolderGit2,
+  Globe,
+  RefreshCw,
+  Server,
+  Settings as SettingsIcon,
+  ShieldAlert,
+  Terminal,
+  XCircle,
+} from "lucide-react";
+import {
+  getDoctorSnapshot,
+  getSettings,
+  hasTauriBridge,
+  openApprovedExternalUrl,
+  readAppLogTail,
+  updateSettings,
+} from "./api/client";
+import { ConfirmDialog } from "./components/ConfirmDialog";
+import type {
+  ApiError,
+  AppSettings,
+  DoctorSnapshot,
+  LogTailResult,
+  PortConflictReport,
+  PrerequisiteState,
+} from "./types/ipc";
+
+type NavSection = "overview" | "logs" | "settings";
+
+interface PendingAction {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  run: () => Promise<void>;
+}
+
+function StatusBadge({ state }: { state: PrerequisiteState }) {
+  if (state === "ready") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+        <CheckCircle2 className="h-3 w-3" /> Ready
+      </span>
+    );
+  }
+  if (state === "warning") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+        <AlertTriangle className="h-3 w-3" /> Warning
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
+      <XCircle className="h-3 w-3" /> Missing
+    </span>
+  );
+}
+
+function formatError(err: unknown): string {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const apiErr = err as ApiError;
+    return apiErr.remediation ? `${apiErr.message} ${apiErr.remediation}` : apiErr.message;
+  }
+  return String(err);
+}
+
+export default function App() {
+  const [section, setSection] = useState<NavSection>("overview");
+  const [doctor, setDoctor] = useState<DoctorSnapshot | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [draftSettings, setDraftSettings] = useState<AppSettings | null>(null);
+  const [logs, setLogs] = useState<LogTailResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingAction | null>(null);
+  const bridgeAvailable = hasTauriBridge();
+
+  async function refreshAll() {
+    if (!bridgeAvailable) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const [doc, cfg, logTail] = await Promise.all([
+        getDoctorSnapshot(),
+        getSettings(),
+        readAppLogTail(200),
+      ]);
+      setDoctor(doc);
+      setSettings(cfg);
+      setDraftSettings(cfg);
+      setLogs(logTail);
+    } catch (e) {
+      setError(formatError(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refreshAll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function requestPortChange(conflict: PortConflictReport) {
+    if (!settings || !conflict.suggested_port) return;
+    const nextPort = conflict.suggested_port;
+    const serviceLabel = conflict.service === "apache" ? "Apache" : "MySQL";
+    setPending({
+      title: `Switch ${serviceLabel} port to ${nextPort}?`,
+      description: `Port ${conflict.configured_port} is currently in use by an external process. LocalDev Studio will NOT stop or modify that process. Confirm to save port ${nextPort} for ${serviceLabel}.`,
+      confirmLabel: `Use port ${nextPort}`,
+      run: async () => {
+        const next: AppSettings =
+          conflict.service === "apache"
+            ? { ...settings, apache_port: nextPort }
+            : { ...settings, mysql_port: nextPort };
+        const saved = await updateSettings(next);
+        setSettings(saved);
+        setDraftSettings(saved);
+        setNotice(`${serviceLabel} port updated to ${nextPort}.`);
+        setDoctor(await getDoctorSnapshot());
+      },
+    });
+  }
+
+  function requestOpenUrl(label: string, url: string) {
+    setPending({
+      title: `Open official download page?`,
+      description: `This will open the official Microsoft page for "${label}" in your default browser:\n${url}`,
+      confirmLabel: "Open in Browser",
+      run: async () => {
+        await openApprovedExternalUrl(url);
+      },
+    });
+  }
+
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!draftSettings) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const saved = await updateSettings(draftSettings);
+      setSettings(saved);
+      setDraftSettings(saved);
+      setNotice("Settings saved.");
+      setDoctor(await getDoctorSnapshot());
+    } catch (err) {
+      setError(formatError(err));
+    }
+  }
+
+  const plannedModules = [
+    { label: "PHP Manager", icon: Terminal, phase: "Phase 3" },
+    { label: "Apache", icon: Server, phase: "Phase 3" },
+    { label: "MySQL", icon: Database, phase: "Phase 3" },
+    { label: "Projects", icon: FolderGit2, phase: "Phase 5" },
+    { label: "Domains", icon: Globe, phase: "Phase 4" },
+  ];
+
+  return (
+    <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Compact Sidebar */}
+      <aside className="flex w-48 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-800">
+          <div className="text-xs font-semibold tracking-tight text-slate-900 dark:text-white">
+            LocalDev Studio
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+            v0.1.0 · Phase 1 Foundation
+          </div>
+        </div>
+
+        <nav className="flex-1 space-y-0.5 p-2" aria-label="Primary navigation">
+          <button
+            type="button"
+            onClick={() => setSection("overview")}
+            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
+              section === "overview"
+                ? "bg-slate-900 text-white dark:bg-sky-600"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" /> System Doctor
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection("logs")}
+            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
+              section === "logs"
+                ? "bg-slate-900 text-white dark:bg-sky-600"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" /> App Logs
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection("settings")}
+            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
+              section === "settings"
+                ? "bg-slate-900 text-white dark:bg-sky-600"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <SettingsIcon className="h-3.5 w-3.5" /> Settings
+          </button>
+
+          <div className="px-2.5 pb-1 pt-4 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            Upcoming Modules
+          </div>
+          {plannedModules.map(({ label, icon: Icon, phase }) => (
+            <div
+              key={label}
+              className="flex items-center justify-between rounded px-2.5 py-1 text-xs text-slate-400 dark:text-slate-500"
+              title={`Scheduled for ${phase}`}
+            >
+              <span className="flex items-center gap-2">
+                <Icon className="h-3.5 w-3.5" /> {label}
+              </span>
+              <span className="text-[10px]">{phase}</span>
+            </div>
+          ))}
+        </nav>
+
+        <div className="border-t border-slate-200 p-2 text-[10px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          Unelevated user mode · MIT
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex flex-1 flex-col overflow-hidden">
+        <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <h1 className="text-sm font-semibold">
+            {section === "overview" && "System Readiness & Port Conflicts"}
+            {section === "logs" && "Structured Application Logs"}
+            {section === "settings" && "Application Settings"}
+          </h1>
+          <button
+            type="button"
+            onClick={() => void refreshAll()}
+            disabled={!bridgeAvailable || loading}
+            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+        </header>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {!bridgeAvailable && (
+            <div className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              Running in browser preview mode without the Tauri native bridge. Launch via the desktop shell to run live Windows checks.
+            </div>
+          )}
+
+          {error && (
+            <div className="rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
+              {error}
+            </div>
+          )}
+
+          {notice && (
+            <div className="rounded border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+              {notice}
+            </div>
+          )}
+
+          {section === "overview" && doctor && (
+            <>
+              {/* Non-loopback warning */}
+              {!doctor.is_loopback_bind && (
+                <div className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    Services are not bound strictly to loopback (127.0.0.1). Exposing dev services on a LAN or public Wi-Fi increases security risk.
+                  </span>
+                </div>
+              )}
+
+              {/* Port Conflicts */}
+              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div className="border-b border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-800">
+                  Service Port Checks (Non-Destructive)
+                </div>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {doctor.port_conflicts.map((conflict) => (
+                    <div key={conflict.service} className="px-3 py-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium capitalize">{conflict.service}</span>
+                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] dark:bg-slate-800">
+                            port {conflict.configured_port}
+                          </code>
+                          {conflict.in_use ? (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                              <AlertTriangle className="h-3 w-3" /> In use externally
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" /> Available
+                            </span>
+                          )}
+                        </div>
+                        {conflict.in_use && conflict.suggested_port && (
+                          <button
+                            type="button"
+                            onClick={() => requestPortChange(conflict)}
+                            className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                          >
+                            Use {conflict.suggested_port}…
+                          </button>
+                        )}
+                      </div>
+                      {conflict.in_use && (
+                        <div className="mt-1.5 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                          <p>{conflict.explanation}</p>
+                          {conflict.owners.map((owner) => (
+                            <div key={owner.pid} className="font-mono text-[10px] text-slate-500">
+                              PID {owner.pid}
+                              {owner.process_name ? ` · ${owner.process_name}` : ""}
+                              {owner.executable_path ? ` · ${owner.executable_path}` : ""}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Prerequisites */}
+              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                <div className="border-b border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-800">
+                  Windows & Toolchain Prerequisites
+                </div>
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {doctor.prerequisites.map((check) => (
+                    <div key={check.id} className="px-3 py-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium">{check.label}</span>
+                          {check.detected_version && (
+                            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              {check.detected_version}
+                            </code>
+                          )}
+                        </div>
+                        <StatusBadge state={check.state} />
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                        {check.detail}
+                      </p>
+                      {check.instructions && (
+                        <p className="mt-1 text-[11px] text-slate-700 dark:text-slate-300">
+                          {check.instructions}
+                        </p>
+                      )}
+                      {check.official_url && (
+                        <button
+                          type="button"
+                          onClick={() => requestOpenUrl(check.label, check.official_url!)}
+                          className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-400"
+                        >
+                          <ExternalLink className="h-3 w-3" /> Open official Microsoft page
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Storage Separation Summary */}
+              <section className="rounded border border-slate-200 bg-white px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900">
+                <div className="mb-1.5 font-semibold">Storage Separation</div>
+                <dl className="grid grid-cols-[120px_1fr] gap-y-1 text-[11px]">
+                  <dt className="text-slate-500">Data Root</dt>
+                  <dd className="font-mono">{doctor.data_root}</dd>
+                  <dt className="text-slate-500">App Metadata</dt>
+                  <dd className="font-mono">{doctor.metadata_dir}</dd>
+                  <dt className="text-slate-500">App Logs</dt>
+                  <dd className="font-mono">{doctor.app_logs_dir}</dd>
+                </dl>
+                {(doctor.path_warnings.has_spaces ||
+                  doctor.path_warnings.in_program_files ||
+                  doctor.path_warnings.exceeds_recommended_length) && (
+                  <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
+                    Warning: Data root contains spaces, exceeds 64 chars, or is under Program Files. Prefer a short path like C:\LocalDev.
+                  </p>
+                )}
+              </section>
+            </>
+          )}
+
+          {section === "logs" && (
+            <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
+                <span className="font-semibold">Latest Application Log</span>
+                {logs?.file_path && (
+                  <span className="font-mono text-[10px] text-slate-500">{logs.file_path}</span>
+                )}
+              </div>
+              <pre className="max-h-[70vh] overflow-auto bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
+                {logs && logs.lines.length > 0
+                  ? logs.lines.join("\n")
+                  : "No log lines recorded yet."}
+              </pre>
+            </section>
+          )}
+
+          {section === "settings" && draftSettings && (
+            <form
+              onSubmit={(e) => void handleSaveSettings(e)}
+              className="max-w-lg space-y-3 rounded border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
+            >
+              <div>
+                <label className="mb-1 block font-medium" htmlFor="data_root">
+                  User Data Root (never deleted on uninstall)
+                </label>
+                <input
+                  id="data_root"
+                  type="text"
+                  value={draftSettings.data_root}
+                  onChange={(e) =>
+                    setDraftSettings({ ...draftSettings, data_root: e.target.value })
+                  }
+                  className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="mb-1 block font-medium" htmlFor="bind_address">
+                    Bind Address
+                  </label>
+                  <input
+                    id="bind_address"
+                    type="text"
+                    value={draftSettings.bind_address}
+                    onChange={(e) =>
+                      setDraftSettings({ ...draftSettings, bind_address: e.target.value })
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium" htmlFor="apache_port">
+                    Apache Port
+                  </label>
+                  <input
+                    id="apache_port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={draftSettings.apache_port}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        apache_port: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium" htmlFor="mysql_port">
+                    MySQL Port
+                  </label>
+                  <input
+                    id="mysql_port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={draftSettings.mysql_port}
+                    onChange={(e) =>
+                      setDraftSettings({
+                        ...draftSettings,
+                        mysql_port: Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block font-medium" htmlFor="mysql_timeout">
+                  MySQL Graceful Shutdown Timeout (seconds)
+                </label>
+                <input
+                  id="mysql_timeout"
+                  type="number"
+                  min={10}
+                  max={300}
+                  value={draftSettings.graceful_mysql_timeout_secs}
+                  onChange={(e) =>
+                    setDraftSettings({
+                      ...draftSettings,
+                      graceful_mysql_timeout_secs: Number(e.target.value),
+                    })
+                  }
+                  className="w-32 rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
+              </div>
+
+              <div className="pt-1">
+                <button
+                  type="submit"
+                  className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+                >
+                  Save Settings
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </main>
+
+      <ConfirmDialog
+        open={pending !== null}
+        title={pending?.title ?? ""}
+        description={pending?.description ?? ""}
+        confirmLabel={pending?.confirmLabel ?? "Confirm"}
+        onCancel={() => setPending(null)}
+        onConfirm={() => {
+          const action = pending;
+          setPending(null);
+          if (!action) return;
+          setError(null);
+          void action.run().catch((e) => setError(formatError(e)));
+        }}
+      />
+    </div>
+  );
+}
