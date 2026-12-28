@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppSettings;
 use crate::error::CoreError;
+use crate::paths::normalize_path_key;
 
-const LATEST_SCHEMA_VERSION: i64 = 4;
+const LATEST_SCHEMA_VERSION: i64 = 5;
 const SETTINGS_KEY: &str = "app_settings";
 
 const MIGRATION_V1: &str = r#"
@@ -129,6 +130,233 @@ ALTER TABLE virtual_hosts ADD COLUMN last_hosts_hash TEXT;
 ALTER TABLE virtual_hosts ADD COLUMN last_synced_at TEXT;
 ALTER TABLE virtual_hosts ADD COLUMN last_error TEXT;
 "#;
+
+const MIGRATION_V5_COLUMNS: &str = r#"
+ALTER TABLE projects ADD COLUMN canonical_root_key TEXT;
+ALTER TABLE projects ADD COLUMN project_type TEXT NOT NULL DEFAULT 'laravel';
+ALTER TABLE projects ADD COLUMN laravel_version TEXT;
+ALTER TABLE projects ADD COLUMN php_requirement TEXT;
+ALTER TABLE projects ADD COLUMN composer_runtime_id TEXT REFERENCES runtimes(id);
+ALTER TABLE projects ADD COLUMN vhost_id TEXT REFERENCES virtual_hosts(id) ON DELETE SET NULL;
+ALTER TABLE projects ADD COLUMN db_credential_ref TEXT;
+ALTER TABLE projects ADD COLUMN health_status TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE projects ADD COLUMN last_health_check_at TEXT;
+ALTER TABLE projects ADD COLUMN last_error TEXT;
+ALTER TABLE projects ADD COLUMN updated_at TEXT;
+"#;
+
+const MIGRATION_V5_INDEXES: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_canonical_root_key
+    ON projects(canonical_root_key)
+    WHERE canonical_root_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_projects_php_runtime_id
+    ON projects(php_runtime_id);
+CREATE INDEX IF NOT EXISTS idx_projects_composer_runtime_id
+    ON projects(composer_runtime_id);
+CREATE INDEX IF NOT EXISTS idx_projects_mysql_instance_id
+    ON projects(mysql_instance_id);
+CREATE INDEX IF NOT EXISTS idx_projects_vhost_id
+    ON projects(vhost_id);
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectServeMode {
+    #[default]
+    Apache,
+    Artisan,
+}
+
+impl ProjectServeMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProjectServeMode::Apache => "apache",
+            ProjectServeMode::Artisan => "artisan",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "artisan" => ProjectServeMode::Artisan,
+            _ => ProjectServeMode::Apache,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectHealthStatus {
+    #[default]
+    Unknown,
+    Healthy,
+    IncompleteInstall,
+    MissingEnv,
+    MissingAppKey,
+    PhpIncompatible,
+    MissingExtensions,
+    RuntimeMissing,
+    DirectoryMissing,
+    DbMissing,
+    InvalidProject,
+    UntrustedPath,
+    Error,
+}
+
+impl ProjectHealthStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProjectHealthStatus::Unknown => "unknown",
+            ProjectHealthStatus::Healthy => "healthy",
+            ProjectHealthStatus::IncompleteInstall => "incomplete_install",
+            ProjectHealthStatus::MissingEnv => "missing_env",
+            ProjectHealthStatus::MissingAppKey => "missing_app_key",
+            ProjectHealthStatus::PhpIncompatible => "php_incompatible",
+            ProjectHealthStatus::MissingExtensions => "missing_extensions",
+            ProjectHealthStatus::RuntimeMissing => "runtime_missing",
+            ProjectHealthStatus::DirectoryMissing => "directory_missing",
+            ProjectHealthStatus::DbMissing => "db_missing",
+            ProjectHealthStatus::InvalidProject => "invalid_project",
+            ProjectHealthStatus::UntrustedPath => "untrusted_path",
+            ProjectHealthStatus::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "healthy" => ProjectHealthStatus::Healthy,
+            "incomplete_install" => ProjectHealthStatus::IncompleteInstall,
+            "missing_env" => ProjectHealthStatus::MissingEnv,
+            "missing_app_key" => ProjectHealthStatus::MissingAppKey,
+            "php_incompatible" => ProjectHealthStatus::PhpIncompatible,
+            "missing_extensions" => ProjectHealthStatus::MissingExtensions,
+            "runtime_missing" => ProjectHealthStatus::RuntimeMissing,
+            "directory_missing" => ProjectHealthStatus::DirectoryMissing,
+            "db_missing" => ProjectHealthStatus::DbMissing,
+            "invalid_project" => ProjectHealthStatus::InvalidProject,
+            "untrusted_path" => ProjectHealthStatus::UntrustedPath,
+            "error" => ProjectHealthStatus::Error,
+            _ => ProjectHealthStatus::Unknown,
+        }
+    }
+}
+
+/// Typed SQLite row for a registered Laravel project (Migration V5).
+/// Never contains plaintext passwords, API keys, or database credentials — `db_credential_ref`
+/// stores only a Windows Credential Manager target reference (`LocalDevStudio/...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectDbRow {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub canonical_root_key: String,
+    pub project_type: String,
+    pub laravel_version: Option<String>,
+    pub php_requirement: Option<String>,
+    pub php_runtime_id: Option<String>,
+    pub composer_runtime_id: Option<String>,
+    pub domain: Option<String>,
+    pub serve_mode: ProjectServeMode,
+    pub vhost_id: Option<String>,
+    pub mysql_instance_id: Option<String>,
+    pub db_name: Option<String>,
+    pub db_user: Option<String>,
+    pub db_credential_ref: Option<String>,
+    pub health_status: ProjectHealthStatus,
+    pub last_health_check_at: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Explicit metadata update payload for `MetadataDb::update_project`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdate {
+    pub name: Option<String>,
+    pub root_path: Option<String>,
+    pub laravel_version: Option<Option<String>>,
+    pub php_requirement: Option<Option<String>>,
+    pub php_runtime_id: Option<Option<String>>,
+    pub composer_runtime_id: Option<Option<String>>,
+    pub domain: Option<Option<String>>,
+    pub serve_mode: Option<ProjectServeMode>,
+    pub vhost_id: Option<Option<String>>,
+    pub mysql_instance_id: Option<Option<String>>,
+    pub db_name: Option<Option<String>>,
+    pub db_user: Option<Option<String>>,
+    pub db_credential_ref: Option<Option<String>>,
+}
+
+fn validate_project_id_str(id: &str) -> Result<String, CoreError> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(CoreError::Validation(format!(
+            "Invalid project id '{id}'. Use 1–64 ASCII letters, digits, '-' or '_'."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_credential_ref(cred_ref: Option<&str>) -> Result<(), CoreError> {
+    let Some(r) = cred_ref else {
+        return Ok(());
+    };
+    let trimmed = r.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with("LocalDevStudio/")
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains(' ')
+        || trimmed.contains('=')
+        || trimmed.len() > 200
+    {
+        return Err(CoreError::Validation(
+            "Invalid db_credential_ref: must be a namespaced Windows Credential Manager key starting with 'LocalDevStudio/' (never a plaintext password)."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectDbRow> {
+    let serve_str: String = row.get(10)?;
+    let health_str: String = row.get(16)?;
+    let created_at: String = row.get(19)?;
+    let updated_opt: Option<String> = row.get(20)?;
+    Ok(ProjectDbRow {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        root_path: row.get(2)?,
+        canonical_root_key: row.get(3)?,
+        project_type: row.get(4)?,
+        laravel_version: row.get(5)?,
+        php_requirement: row.get(6)?,
+        php_runtime_id: row.get(7)?,
+        composer_runtime_id: row.get(8)?,
+        domain: row.get(9)?,
+        serve_mode: ProjectServeMode::parse(&serve_str),
+        vhost_id: row.get(11)?,
+        mysql_instance_id: row.get(12)?,
+        db_name: row.get(13)?,
+        db_user: row.get(14)?,
+        db_credential_ref: row.get(15)?,
+        health_status: ProjectHealthStatus::parse(&health_str),
+        last_health_check_at: row.get(17)?,
+        last_error: row.get(18)?,
+        updated_at: updated_opt.unwrap_or_else(|| created_at.clone()),
+        created_at,
+    })
+}
+
+const PROJECT_SELECT_COLUMNS: &str = "id, name, root_path, canonical_root_key, project_type, \
+    laravel_version, php_requirement, php_runtime_id, composer_runtime_id, domain, serve_mode, \
+    vhost_id, mysql_instance_id, db_name, db_user, db_credential_ref, health_status, \
+    last_health_check_at, last_error, created_at, updated_at";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeDbRow {
@@ -386,6 +614,44 @@ impl MetadataDb {
             tx.commit()?;
         }
 
+        if current < 5 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V5_COLUMNS)?;
+
+            // Backfill canonical_root_key and updated_at for any pre-existing V1–V4 project rows.
+            // Detect Windows case-insensitive duplicates BEFORE creating the unique index so
+            // a legacy DB conflict rolls back cleanly without corrupting existing data.
+            let existing_rows: Vec<(String, String, String)> = {
+                let mut stmt = tx.prepare("SELECT id, root_path, created_at FROM projects")?;
+                let iter = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                let mut rows = Vec::new();
+                for r in iter {
+                    rows.push(r?);
+                }
+                rows
+            };
+            let mut seen_keys = std::collections::HashMap::<String, String>::new();
+            for (proj_id, root_path, created_at) in existing_rows {
+                let canon_key = normalize_path_key(Path::new(&root_path));
+                if let Some(prev_id) = seen_keys.insert(canon_key.clone(), proj_id.clone()) {
+                    return Err(CoreError::Conflict(format!(
+                        "Cannot complete Migration V5: projects '{prev_id}' and '{proj_id}' map to the same canonical path '{canon_key}'. Database left unchanged at V4."
+                    )));
+                }
+                tx.execute(
+                    "UPDATE projects SET canonical_root_key = ?2, updated_at = COALESCE(updated_at, ?3) WHERE id = ?1",
+                    params![proj_id, canon_key, created_at],
+                )?;
+            }
+
+            tx.execute_batch(MIGRATION_V5_INDEXES)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![5_i64, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+        }
+
         Ok(())
     }
 
@@ -585,6 +851,7 @@ impl MetadataDb {
             "SELECT
                 (SELECT COUNT(*) FROM mysql_instances WHERE runtime_id = ?1) +
                 (SELECT COUNT(*) FROM projects WHERE php_runtime_id = ?1) +
+                (SELECT COUNT(*) FROM projects WHERE composer_runtime_id = ?1) +
                 (SELECT COUNT(*) FROM virtual_hosts WHERE php_runtime_id = ?1)",
             params![id],
             |row| row.get(0),
@@ -1066,6 +1333,310 @@ impl MetadataDb {
         )?;
         Ok(())
     }
+
+    /// Registers a new project in SQLite metadata without ever silently overwriting an existing
+    /// record or allowing duplicate physical directories (case-insensitive on Windows).
+    pub fn register_project(&mut self, row: &ProjectDbRow) -> Result<ProjectDbRow, CoreError> {
+        let clean_id = validate_project_id_str(&row.id)?;
+        let clean_name = row.name.trim();
+        if clean_name.is_empty() || clean_name.len() > 120 {
+            return Err(CoreError::Validation(
+                "Project display name must be between 1 and 120 characters.".into(),
+            ));
+        }
+        let clean_root = row.root_path.trim();
+        if clean_root.is_empty() || !Path::new(clean_root).is_absolute() {
+            return Err(CoreError::Validation(
+                "Project root_path must be an absolute path.".into(),
+            ));
+        }
+        let clean_type = row.project_type.trim();
+        if clean_type.is_empty() || clean_type.len() > 32 {
+            return Err(CoreError::Validation(
+                "Project type must be 1–32 characters.".into(),
+            ));
+        }
+        validate_credential_ref(row.db_credential_ref.as_deref())?;
+
+        let canon_key = normalize_path_key(Path::new(clean_root));
+        let now = Utc::now().to_rfc3339();
+        let created_at = if row.created_at.trim().is_empty() {
+            now.clone()
+        } else {
+            row.created_at.clone()
+        };
+        let updated_at = now;
+
+        let tx = self.conn.transaction()?;
+        let id_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM projects WHERE id = ?1",
+                params![&clean_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if id_exists.is_some() {
+            return Err(CoreError::Conflict(format!(
+                "Project ID '{clean_id}' is already registered."
+            )));
+        }
+
+        let path_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM projects WHERE canonical_root_key = ?1",
+                params![&canon_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = path_exists {
+            return Err(CoreError::Conflict(format!(
+                "Project directory '{clean_root}' is already registered under project '{existing_id}'."
+            )));
+        }
+
+        tx.execute(
+            "INSERT INTO projects (
+                id, name, root_path, canonical_root_key, project_type, laravel_version,
+                php_requirement, php_runtime_id, composer_runtime_id, domain, serve_mode,
+                vhost_id, mysql_instance_id, db_name, db_user, db_credential_ref,
+                health_status, last_health_check_at, last_error, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6,
+                ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20, ?21
+            )",
+            params![
+                clean_id,
+                clean_name,
+                clean_root,
+                canon_key,
+                clean_type,
+                row.laravel_version,
+                row.php_requirement,
+                row.php_runtime_id,
+                row.composer_runtime_id,
+                row.domain,
+                row.serve_mode.as_str(),
+                row.vhost_id,
+                row.mysql_instance_id,
+                row.db_name,
+                row.db_user,
+                row.db_credential_ref,
+                row.health_status.as_str(),
+                row.last_health_check_at,
+                row.last_error,
+                created_at,
+                updated_at,
+            ],
+        )?;
+        tx.commit()?;
+
+        self.get_project(&clean_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("project '{clean_id}'")))
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<ProjectDbRow>, CoreError> {
+        let sql = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
+        self.conn
+            .query_row(&sql, params![id], map_project_row)
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn get_project_by_canonical_key(
+        &self,
+        root_path: &Path,
+    ) -> Result<Option<ProjectDbRow>, CoreError> {
+        let key = normalize_path_key(root_path);
+        let sql =
+            format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE canonical_root_key = ?1");
+        self.conn
+            .query_row(&sql, params![key], map_project_row)
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<ProjectDbRow>, CoreError> {
+        let sql = format!(
+            "SELECT {PROJECT_SELECT_COLUMNS} FROM projects ORDER BY LOWER(name) ASC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_project_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Transactionally updates explicit metadata fields on a registered project.
+    /// Never silently overwrites unrelated fields or allows colliding canonical root paths.
+    pub fn update_project(
+        &mut self,
+        id: &str,
+        update: &ProjectUpdate,
+    ) -> Result<ProjectDbRow, CoreError> {
+        let clean_id = validate_project_id_str(id)?;
+        let tx = self.conn.transaction()?;
+        let sql_get = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
+        let existing = tx
+            .query_row(&sql_get, params![&clean_id], map_project_row)
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("Project '{clean_id}' not found.")))?;
+
+        let next_name = match update.name {
+            Some(ref n) => {
+                let t = n.trim();
+                if t.is_empty() || t.len() > 120 {
+                    return Err(CoreError::Validation(
+                        "Project display name must be between 1 and 120 characters.".into(),
+                    ));
+                }
+                t.to_string()
+            }
+            None => existing.name,
+        };
+
+        let (next_root, next_key) = match update.root_path {
+            Some(ref rp) => {
+                let t = rp.trim();
+                if t.is_empty() || !Path::new(t).is_absolute() {
+                    return Err(CoreError::Validation(
+                        "Project root_path must be an absolute path.".into(),
+                    ));
+                }
+                let key = normalize_path_key(Path::new(t));
+                let conflict: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM projects WHERE canonical_root_key = ?1 AND id <> ?2",
+                        params![&key, &clean_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(other) = conflict {
+                    return Err(CoreError::Conflict(format!(
+                        "Project directory '{t}' is already registered under project '{other}'."
+                    )));
+                }
+                (t.to_string(), key)
+            }
+            None => (existing.root_path, existing.canonical_root_key),
+        };
+
+        let next_cred_ref = update
+            .db_credential_ref
+            .clone()
+            .unwrap_or(existing.db_credential_ref);
+        validate_credential_ref(next_cred_ref.as_deref())?;
+
+        let next_laravel = update
+            .laravel_version
+            .clone()
+            .unwrap_or(existing.laravel_version);
+        let next_php_req = update
+            .php_requirement
+            .clone()
+            .unwrap_or(existing.php_requirement);
+        let next_php_rt = update
+            .php_runtime_id
+            .clone()
+            .unwrap_or(existing.php_runtime_id);
+        let next_comp_rt = update
+            .composer_runtime_id
+            .clone()
+            .unwrap_or(existing.composer_runtime_id);
+        let next_domain = update.domain.clone().unwrap_or(existing.domain);
+        let next_serve = update.serve_mode.unwrap_or(existing.serve_mode);
+        let next_vhost = update.vhost_id.clone().unwrap_or(existing.vhost_id);
+        let next_mysql = update
+            .mysql_instance_id
+            .clone()
+            .unwrap_or(existing.mysql_instance_id);
+        let next_db_name = update.db_name.clone().unwrap_or(existing.db_name);
+        let next_db_user = update.db_user.clone().unwrap_or(existing.db_user);
+        let now = Utc::now().to_rfc3339();
+
+        tx.execute(
+            "UPDATE projects SET
+                name = ?2,
+                root_path = ?3,
+                canonical_root_key = ?4,
+                laravel_version = ?5,
+                php_requirement = ?6,
+                php_runtime_id = ?7,
+                composer_runtime_id = ?8,
+                domain = ?9,
+                serve_mode = ?10,
+                vhost_id = ?11,
+                mysql_instance_id = ?12,
+                db_name = ?13,
+                db_user = ?14,
+                db_credential_ref = ?15,
+                updated_at = ?16
+             WHERE id = ?1",
+            params![
+                clean_id,
+                next_name,
+                next_root,
+                next_key,
+                next_laravel,
+                next_php_req,
+                next_php_rt,
+                next_comp_rt,
+                next_domain,
+                next_serve.as_str(),
+                next_vhost,
+                next_mysql,
+                next_db_name,
+                next_db_user,
+                next_cred_ref,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+
+        self.get_project(&clean_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Project '{clean_id}' not found.")))
+    }
+
+    pub fn update_project_health(
+        &self,
+        id: &str,
+        status: ProjectHealthStatus,
+        last_error: Option<&str>,
+    ) -> Result<ProjectDbRow, CoreError> {
+        let now = Utc::now().to_rfc3339();
+        let changed = self.conn.execute(
+            "UPDATE projects
+             SET health_status = ?2,
+                 last_health_check_at = ?3,
+                 last_error = ?4,
+                 updated_at = ?3
+             WHERE id = ?1",
+            params![id, status.as_str(), now, last_error],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound(format!("Project '{id}' not found.")));
+        }
+        self.get_project(id)?
+            .ok_or_else(|| CoreError::NotFound(format!("Project '{id}' not found.")))
+    }
+
+    /// Removes ONLY the project metadata row from SQLite (never deletes project files or MySQL DBs).
+    /// Linked `virtual_hosts.project_id` references are safely set to `NULL` by FK `ON DELETE SET NULL`.
+    pub fn unregister_project(&mut self, id: &str) -> Result<Option<ProjectDbRow>, CoreError> {
+        let tx = self.conn.transaction()?;
+        let sql_get = format!("SELECT {PROJECT_SELECT_COLUMNS} FROM projects WHERE id = ?1");
+        let existing = tx
+            .query_row(&sql_get, params![id], map_project_row)
+            .optional()?;
+        if existing.is_some() {
+            tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(existing)
+    }
 }
 
 #[cfg(test)]
@@ -1217,5 +1788,246 @@ mod tests {
         assert!(!db.is_runtime_referenced(&row.id).unwrap());
         db.delete_runtime(&row.id).unwrap();
         assert!(db.list_runtimes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgrades_v4_database_with_existing_project_to_v5_and_backs_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch(MIGRATION_V4).unwrap();
+            for v in 1..=4_i64 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2026-12-28T00:00:00Z')",
+                    params![v],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, serve_mode, created_at)
+                 VALUES ('legacy-1', 'Legacy Blog', 'C:\\LocalDev\\projects\\LegacyBlog\\', 'apache', '2026-12-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+        assert!(db_path.with_extension("sqlite.v4.bak").exists());
+
+        let legacy = db.get_project("legacy-1").unwrap().unwrap();
+        assert_eq!(legacy.name, "Legacy Blog");
+        assert_eq!(legacy.canonical_root_key, r"c:\localdev\projects\legacyblog");
+        assert_eq!(legacy.project_type, "laravel");
+        assert_eq!(legacy.health_status, ProjectHealthStatus::Unknown);
+        assert_eq!(legacy.updated_at, "2026-12-28T00:00:00Z");
+    }
+
+    #[test]
+    fn v5_migration_rolls_back_cleanly_on_duplicate_windows_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY NOT NULL, applied_at TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1).unwrap();
+            conn.execute_batch(MIGRATION_V2).unwrap();
+            conn.execute_batch(MIGRATION_V3).unwrap();
+            conn.execute_batch(MIGRATION_V4).unwrap();
+            for v in 1..=4_i64 {
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, '2026-12-28T00:00:00Z')",
+                    params![v],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, serve_mode, created_at)
+                 VALUES ('p1', 'Shop A', 'C:\\LocalDev\\projects\\Shop', 'apache', '2026-12-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, root_path, serve_mode, created_at)
+                 VALUES ('p2', 'Shop B', 'c:\\localdev\\projects\\shop\\', 'apache', '2026-12-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let err = MetadataDb::open(&db_path).err().expect("migration must fail");
+        assert!(matches!(err, CoreError::Conflict(_)));
+
+        // Verify database remained completely intact at V4 with both legacy rows preserved.
+        let conn = Connection::open(&db_path).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 4);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn project_crud_enforces_case_insensitive_uniqueness_references_and_safe_unregister() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj_dir = tmp.path().join("BlogApp");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::write(proj_dir.join("artisan"), "keep-me").unwrap();
+
+        let mut db = MetadataDb::open_in_memory().unwrap();
+        let php_rt = RuntimeDbRow {
+            id: "php-8.4-nts".into(),
+            kind: "php".into(),
+            version: "8.4.1".into(),
+            source: "managed".into(),
+            install_path: r"C:\LocalDev\runtimes\php\php-8.4-nts".into(),
+            sha256: None,
+            verified_at: None,
+            is_default: false,
+            created_at: "2026-12-28T00:00:00Z".into(),
+            metadata_json: None,
+            install_status: "installed".into(),
+            verification_status: "verified".into(),
+            arch: "x64".into(),
+        };
+        let comp_rt = RuntimeDbRow {
+            id: "composer-2.10".into(),
+            kind: "composer".into(),
+            version: "2.10.3".into(),
+            install_path: r"C:\LocalDev\runtimes\composer\composer-2.10".into(),
+            ..php_rt.clone()
+        };
+        db.upsert_runtime(&php_rt).unwrap();
+        db.upsert_runtime(&comp_rt).unwrap();
+
+        let row = ProjectDbRow {
+            id: "proj-blog".into(),
+            name: "Blog App".into(),
+            root_path: proj_dir.display().to_string(),
+            canonical_root_key: String::new(),
+            project_type: "laravel".into(),
+            laravel_version: Some("12.x".into()),
+            php_requirement: Some("^8.2".into()),
+            php_runtime_id: Some("php-8.4-nts".into()),
+            composer_runtime_id: Some("composer-2.10".into()),
+            domain: Some("blog.test".into()),
+            serve_mode: ProjectServeMode::Apache,
+            vhost_id: None,
+            mysql_instance_id: None,
+            db_name: Some("laravel_blog".into()),
+            db_user: Some("blog_usr".into()),
+            db_credential_ref: Some("LocalDevStudio/project/proj-blog/db".into()),
+            health_status: ProjectHealthStatus::Unknown,
+            last_health_check_at: None,
+            last_error: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let created = db.register_project(&row).unwrap();
+        assert_eq!(
+            db.get_project_by_canonical_key(Path::new(
+                &proj_dir.display().to_string().to_ascii_uppercase()
+            ))
+            .unwrap()
+            .unwrap()
+            .id,
+            created.id
+        );
+        assert!(db.is_runtime_referenced("php-8.4-nts").unwrap());
+        assert!(db.is_runtime_referenced("composer-2.10").unwrap());
+
+        // Reject duplicate ID without overwriting.
+        assert!(matches!(
+            db.register_project(&row),
+            Err(CoreError::Conflict(_))
+        ));
+
+        // Reject duplicate Windows path differing only by casing + trailing slash.
+        let dup_case = ProjectDbRow {
+            id: "proj-blog-dup".into(),
+            root_path: format!("{}\\", proj_dir.display().to_string().to_ascii_lowercase()),
+            ..row.clone()
+        };
+        assert!(matches!(
+            db.register_project(&dup_case),
+            Err(CoreError::Conflict(_))
+        ));
+
+        // Reject plaintext password in db_credential_ref.
+        let bad_cred = ProjectDbRow {
+            id: "proj-bad-cred".into(),
+            root_path: tmp.path().join("OtherApp").display().to_string(),
+            db_credential_ref: Some("password=supersecret".into()),
+            ..row
+        };
+        assert!(matches!(
+            db.register_project(&bad_cred),
+            Err(CoreError::Validation(_))
+        ));
+
+        // Attach a VirtualHost row to verify ON DELETE SET NULL on unregister.
+        db.upsert_virtual_host(&VirtualHostDbRow {
+            id: "vh-blog".into(),
+            project_id: Some("proj-blog".into()),
+            domain: "blog.test".into(),
+            document_root: proj_dir.join("public").display().to_string(),
+            php_runtime_id: Some("php-8.4-nts".into()),
+            enabled: true,
+            config_path: r"C:\LocalDev\config\apache\vhosts\vh-blog.conf".into(),
+            hosts_synced: false,
+        })
+        .unwrap();
+
+        let renamed = db
+            .update_project(
+                "proj-blog",
+                &ProjectUpdate {
+                    name: Some("Company Blog".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "Company Blog");
+        assert_eq!(renamed.laravel_version.as_deref(), Some("12.x"));
+
+        let healthy = db
+            .update_project_health("proj-blog", ProjectHealthStatus::Healthy, None)
+            .unwrap();
+        assert_eq!(healthy.health_status, ProjectHealthStatus::Healthy);
+        assert!(healthy.last_health_check_at.is_some());
+
+        // Unregister removes SQLite row only; project files untouched; vhost.project_id set NULL.
+        let removed = db.unregister_project("proj-blog").unwrap().unwrap();
+        assert_eq!(removed.id, "proj-blog");
+        assert!(db.list_projects().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(proj_dir.join("artisan")).unwrap(),
+            "keep-me"
+        );
+        assert!(
+            db.get_virtual_host("vh-blog")
+                .unwrap()
+                .unwrap()
+                .project_id
+                .is_none()
+        );
+        assert!(!db.is_runtime_referenced("composer-2.10").unwrap());
     }
 }

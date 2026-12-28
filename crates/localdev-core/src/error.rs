@@ -83,6 +83,9 @@ pub enum CoreError {
 
     #[error("Not found: {0}")]
     NotFound(String),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }
 
 impl From<CoreError> for ApiError {
@@ -108,6 +111,7 @@ impl From<CoreError> for ApiError {
                     .with_detail(e.to_string())
             }
             CoreError::NotFound(msg) => ApiError::new(ErrorCode::NotFound, msg),
+            CoreError::Conflict(msg) => ApiError::new(ErrorCode::Conflict, msg),
         }
     }
 }
