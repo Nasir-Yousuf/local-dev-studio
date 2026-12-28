@@ -276,3 +276,85 @@ fn validate_helper_request_enforces_schema_expiry_unknown_fields_and_caps() {
     assert!(validate_sha256_hex("short", "test").is_err());
     assert!(validate_sha256_hex(&"z".repeat(64), "test").is_err());
 }
+
+fn round_trip_add_then_remove(original: &[u8]) -> Vec<u8> {
+    let parsed_orig = parse_hosts_bytes(original).unwrap();
+    let entry = vec![HostsEntry {
+        ip: "127.0.0.1".into(),
+        domain: "localdev-phase4-smoke.test".into(),
+    }];
+    let with_entry = render_hosts_bytes(&parsed_orig, &entry).unwrap();
+    let parsed_with = parse_hosts_bytes(&with_entry).unwrap();
+    assert!(parsed_with.has_managed_block);
+    assert_eq!(parsed_with.managed_entries, entry);
+    render_hosts_bytes(&parsed_with, &[]).unwrap()
+}
+
+#[test]
+fn add_then_remove_trailing_managed_block_restores_exact_bytes_across_formats() {
+    // 1. Exact 880-byte CRLF baseline matching Windows hosts layout (ends with "ic!   \r\n").
+    let mut baseline_880 = b"# Synthetic Windows hosts baseline\r\n".to_vec();
+    let tail = b"ic!   \r\n";
+    let pad_len = 880 - baseline_880.len() - tail.len();
+    baseline_880.extend(std::iter::repeat_n(b' ', pad_len));
+    baseline_880.extend_from_slice(tail);
+    assert_eq!(baseline_880.len(), 880);
+    let restored_880 = round_trip_add_then_remove(&baseline_880);
+    assert_eq!(restored_880, baseline_880);
+    assert_eq!(
+        compute_bytes_sha256(&restored_880),
+        compute_bytes_sha256(&baseline_880)
+    );
+
+    // 2. CRLF with single trailing newline.
+    let crlf = b"# Windows hosts\r\n127.0.0.1 existing.test\r\n";
+    assert_eq!(round_trip_add_then_remove(crlf), crlf);
+
+    // 3. CRLF with double trailing newline (extra user blank line preserved).
+    let crlf_double = b"# Windows hosts\r\n127.0.0.1 existing.test\r\n\r\n";
+    assert_eq!(round_trip_add_then_remove(crlf_double), crlf_double);
+
+    // 4. CRLF with UTF-8 BOM and legacy non-UTF-8 byte.
+    let bom_crlf = b"\xEF\xBB\xBF# Caf\xE9 hosts\r\n127.0.0.1 existing.test\r\n";
+    assert_eq!(round_trip_add_then_remove(bom_crlf), bom_crlf);
+
+    // 5. LF with single trailing newline.
+    let lf = b"# unix hosts\n127.0.0.1 existing.test\n";
+    assert_eq!(round_trip_add_then_remove(lf), lf);
+
+    // 6. LF with double trailing newline (extra user blank line preserved).
+    let lf_double = b"# unix hosts\n127.0.0.1 existing.test\n\n";
+    assert_eq!(round_trip_add_then_remove(lf_double), lf_double);
+
+    // 7. Empty file.
+    assert_eq!(round_trip_add_then_remove(b""), b"");
+
+    // 8. File without trailing newline: content bytes preserved verbatim; because adding a valid
+    //    managed block line requires a line terminator, removing leaves a single eol terminator
+    //    (cannot distinguish 0 vs 1 original trailing eol without out-of-band backup bytes).
+    let no_eol_crlf = b"# header\r\n127.0.0.1 existing.test";
+    assert_eq!(
+        round_trip_add_then_remove(no_eol_crlf),
+        b"# header\r\n127.0.0.1 existing.test\r\n"
+    );
+    let no_eol_lf = b"# header\n127.0.0.1 existing.test";
+    assert_eq!(
+        round_trip_add_then_remove(no_eol_lf),
+        b"# header\n127.0.0.1 existing.test\n"
+    );
+
+    // 9. Existing non-trailing managed block: prefix (including double newline) & suffix untouched.
+    let non_trailing = format!(
+        "# top\r\n\r\n{MANAGED_BLOCK_START}\r\n127.0.0.1 old.test\r\n{MANAGED_BLOCK_END}\r\n# bottom\r\n"
+    );
+    let parsed_nt = parse_hosts_bytes(non_trailing.as_bytes()).unwrap();
+    let removed_nt = render_hosts_bytes(&parsed_nt, &[]).unwrap();
+    assert_eq!(removed_nt, b"# top\r\n\r\n# bottom\r\n");
+
+    // 10. Existing trailing managed block with NO blank separator before it: prefix untouched.
+    let trailing_no_sep =
+        format!("# top\r\n{MANAGED_BLOCK_START}\r\n127.0.0.1 old.test\r\n{MANAGED_BLOCK_END}\r\n");
+    let parsed_tns = parse_hosts_bytes(trailing_no_sep.as_bytes()).unwrap();
+    let removed_tns = render_hosts_bytes(&parsed_tns, &[]).unwrap();
+    assert_eq!(removed_tns, b"# top\r\n");
+}

@@ -74,7 +74,10 @@ fn helper_core_applies_backs_up_verifies_and_removes_cleanly_on_temp_hosts() {
     assert!(rm_resp.ok);
     assert_eq!(rm_resp.exit_code, EXIT_DNS_FLUSH_WARN);
     assert!(!rm_resp.dns_flushed);
-    assert!(!String::from_utf8_lossy(&fs::read(&hosts).unwrap()).contains(MANAGED_BLOCK_START));
+    let after_rm = fs::read(&hosts).unwrap();
+    assert!(!String::from_utf8_lossy(&after_rm).contains(MANAGED_BLOCK_START));
+    assert_eq!(after_rm, orig);
+    assert_eq!(compute_bytes_sha256(&after_rm), orig_sha);
 }
 
 #[test]

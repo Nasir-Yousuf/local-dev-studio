@@ -200,11 +200,26 @@ pub fn render_hosts_bytes(
     );
 
     if clean.is_empty() {
-        out.extend_from_slice(&parsed.prefix_bytes);
         if parsed.has_managed_block {
-            // If we previously inserted a blank separator line right before the marker,
-            // leave the rest of prefix untouched so unrelated content never shifts unexpectedly.
+            // When removing a trailing managed block, strip the single blank separator line
+            // that LocalDev inserts ahead of a new block so add -> remove restores exact bytes.
+            let prefix = if parsed.suffix_bytes.is_empty() {
+                let eol = parsed.eol.as_bytes();
+                let mut double_eol = Vec::with_capacity(eol.len() * 2);
+                double_eol.extend_from_slice(eol);
+                double_eol.extend_from_slice(eol);
+                if parsed.prefix_bytes.ends_with(&double_eol) {
+                    &parsed.prefix_bytes[..parsed.prefix_bytes.len() - eol.len()]
+                } else {
+                    &parsed.prefix_bytes
+                }
+            } else {
+                &parsed.prefix_bytes
+            };
+            out.extend_from_slice(prefix);
             out.extend_from_slice(&parsed.suffix_bytes);
+        } else {
+            out.extend_from_slice(&parsed.prefix_bytes);
         }
         return Ok(out);
     }
