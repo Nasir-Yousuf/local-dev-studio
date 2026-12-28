@@ -541,10 +541,9 @@ pub async fn run_composer_action_with_root(
     if let (Some(job_ref), Some(pid)) = (job.as_ref(), child.id())
         && matches!(child.try_wait(), Ok(None))
         && let Ok(identity) = capture_process_identity(pid)
+        && let Err(e) = job_ref.assign_process(&identity)
     {
-        if let Err(e) = job_ref.assign_process(&identity) {
-            tracing::warn!(pid, error = %e, "Failed to assign Composer child to Job Object");
-        }
+        tracing::warn!(pid, error = %e, "Failed to assign Composer child to Job Object");
     }
 
     let stdout_pipe = child.stdout.take();
