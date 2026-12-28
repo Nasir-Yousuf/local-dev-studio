@@ -31,3 +31,7 @@ test = false
 [[test]]
 name = "real_process"
 path = "tests/real_process.rs"
+
+[[test]]
+name = "recovery"
+path = "tests/recovery.rs"

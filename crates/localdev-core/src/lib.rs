@@ -7,8 +7,8 @@ pub mod redaction;
 
 pub use config::{AppSettings, ThemePreference};
 pub use db::{
-    BackupDbRow, MetadataDb, MysqlInstanceDbRow, RuntimeDbRow, TaskRecord, TaskStatus,
-    VirtualHostDbRow,
+    BackupDbRow, MetadataDb, MysqlInstanceDbRow, RuntimeDbRow, ServiceDbRow, TaskRecord,
+    TaskStatus, VirtualHostDbRow,
 };
 pub use error::{ApiError, CoreError, ErrorCode};
 pub use logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};

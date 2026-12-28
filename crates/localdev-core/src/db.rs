@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppSettings;
 use crate::error::CoreError;
 
-const LATEST_SCHEMA_VERSION: i64 = 2;
+const LATEST_SCHEMA_VERSION: i64 = 3;
 const SETTINGS_KEY: &str = "app_settings";
 
 const MIGRATION_V1: &str = r#"
@@ -113,6 +113,15 @@ ALTER TABLE runtimes ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'unver
 ALTER TABLE runtimes ADD COLUMN arch TEXT NOT NULL DEFAULT 'x64';
 "#;
 
+const MIGRATION_V3: &str = r#"
+ALTER TABLE services ADD COLUMN exe_path TEXT;
+ALTER TABLE services ADD COLUMN runtime_id TEXT;
+ALTER TABLE services ADD COLUMN config_path TEXT;
+ALTER TABLE services ADD COLUMN data_dir TEXT;
+ALTER TABLE mysql_instances ADD COLUMN exe_path TEXT;
+ALTER TABLE mysql_instances ADD COLUMN config_path TEXT;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeDbRow {
     pub id: String,
@@ -167,6 +176,21 @@ pub struct VirtualHostDbRow {
     pub enabled: bool,
     pub config_path: String,
     pub hosts_synced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDbRow {
+    pub name: String,
+    pub desired_port: u16,
+    pub bind_address: String,
+    pub auto_start: bool,
+    pub last_clean_stop_at: Option<String>,
+    pub last_pid: Option<u32>,
+    pub last_pid_start_time: Option<String>,
+    pub exe_path: Option<String>,
+    pub runtime_id: Option<String>,
+    pub config_path: Option<String>,
+    pub data_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +344,16 @@ impl MetadataDb {
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![2_i64, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+        }
+
+        if current < 3 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V3)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![3_i64, Utc::now().to_rfc3339()],
             )?;
             tx.commit()?;
         }
@@ -781,6 +815,166 @@ impl MetadataDb {
             .execute("DELETE FROM virtual_hosts WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn upsert_service(&self, row: &ServiceDbRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO services (
+                name, desired_port, bind_address, auto_start, last_clean_stop_at,
+                last_pid, last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(name) DO UPDATE SET
+                desired_port = excluded.desired_port,
+                bind_address = excluded.bind_address,
+                auto_start = excluded.auto_start,
+                last_clean_stop_at = excluded.last_clean_stop_at,
+                last_pid = excluded.last_pid,
+                last_pid_start_time = excluded.last_pid_start_time,
+                exe_path = excluded.exe_path,
+                runtime_id = excluded.runtime_id,
+                config_path = excluded.config_path,
+                data_dir = excluded.data_dir",
+            params![
+                row.name,
+                row.desired_port as i64,
+                row.bind_address,
+                row.auto_start as i64,
+                row.last_clean_stop_at,
+                row.last_pid.map(i64::from),
+                row.last_pid_start_time,
+                row.exe_path,
+                row.runtime_id,
+                row.config_path,
+                row.data_dir,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_service(&self, name: &str) -> Result<Option<ServiceDbRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT name, desired_port, bind_address, auto_start, last_clean_stop_at,
+                        last_pid, last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+                 FROM services WHERE name = ?1",
+                params![name],
+                |row| {
+                    let port: i64 = row.get(1)?;
+                    let auto_start: i64 = row.get(3)?;
+                    let last_pid: Option<i64> = row.get(5)?;
+                    Ok(ServiceDbRow {
+                        name: row.get(0)?,
+                        desired_port: port.clamp(0, u16::MAX as i64) as u16,
+                        bind_address: row.get(2)?,
+                        auto_start: auto_start != 0,
+                        last_clean_stop_at: row.get(4)?,
+                        last_pid: last_pid.map(|p| p as u32),
+                        last_pid_start_time: row.get(6)?,
+                        exe_path: row.get(7)?,
+                        runtime_id: row.get(8)?,
+                        config_path: row.get(9)?,
+                        data_dir: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_services(&self) -> Result<Vec<ServiceDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, desired_port, bind_address, auto_start, last_clean_stop_at,
+                    last_pid, last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+             FROM services ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let port: i64 = row.get(1)?;
+            let auto_start: i64 = row.get(3)?;
+            let last_pid: Option<i64> = row.get(5)?;
+            Ok(ServiceDbRow {
+                name: row.get(0)?,
+                desired_port: port.clamp(0, u16::MAX as i64) as u16,
+                bind_address: row.get(2)?,
+                auto_start: auto_start != 0,
+                last_clean_stop_at: row.get(4)?,
+                last_pid: last_pid.map(|p| p as u32),
+                last_pid_start_time: row.get(6)?,
+                exe_path: row.get(7)?,
+                runtime_id: row.get(8)?,
+                config_path: row.get(9)?,
+                data_dir: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn clear_service_process_identity(
+        &self,
+        name: &str,
+        clean_stop: bool,
+    ) -> Result<(), CoreError> {
+        let stop_ts = clean_stop.then(|| Utc::now().to_rfc3339());
+        self.conn.execute(
+            "UPDATE services
+             SET last_pid = NULL,
+                 last_pid_start_time = NULL,
+                 exe_path = NULL,
+                 config_path = NULL,
+                 data_dir = NULL,
+                 last_clean_stop_at = COALESCE(?2, last_clean_stop_at)
+             WHERE name = ?1",
+            params![name, stop_ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_mysql_process_identity(
+        &self,
+        instance_id: &str,
+        pid: u32,
+        creation_time_100ns: &str,
+        exe_path: &str,
+        config_path: &str,
+    ) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE mysql_instances
+             SET last_pid = ?2,
+                 last_pid_start_time = ?3,
+                 exe_path = ?4,
+                 config_path = ?5
+             WHERE id = ?1",
+            params![
+                instance_id,
+                i64::from(pid),
+                creation_time_100ns,
+                exe_path,
+                config_path
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_mysql_process_identity(
+        &self,
+        instance_id: &str,
+        clean_stop: bool,
+    ) -> Result<(), CoreError> {
+        let stop_ts = clean_stop.then(|| Utc::now().to_rfc3339());
+        self.conn.execute(
+            "UPDATE mysql_instances
+             SET last_pid = NULL,
+                 last_pid_start_time = NULL,
+                 exe_path = NULL,
+                 config_path = NULL,
+                 last_clean_stop_at = COALESCE(?2, last_clean_stop_at)
+             WHERE id = ?1",
+            params![instance_id, stop_ts],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -867,9 +1061,29 @@ mod tests {
         }
 
         let db = MetadataDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 2);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert_eq!(db.get_settings().unwrap().apache_port, 8080);
         assert!(db_path.with_extension("sqlite.v1.bak").exists());
+
+        let svc = ServiceDbRow {
+            name: "apache".into(),
+            desired_port: 8080,
+            bind_address: "127.0.0.1".into(),
+            auto_start: false,
+            last_clean_stop_at: None,
+            last_pid: Some(4242),
+            last_pid_start_time: Some("133000000000000000".into()),
+            exe_path: Some(r"C:\LocalDev\runtimes\apache\bin\httpd.exe".into()),
+            runtime_id: Some("apache-2.4".into()),
+            config_path: Some(r"C:\LocalDev\config\apache\httpd.conf".into()),
+            data_dir: None,
+        };
+        db.upsert_service(&svc).unwrap();
+        assert_eq!(db.get_service("apache").unwrap(), Some(svc));
+        db.clear_service_process_identity("apache", true).unwrap();
+        let cleared = db.get_service("apache").unwrap().unwrap();
+        assert_eq!(cleared.last_pid, None);
+        assert!(cleared.last_clean_stop_at.is_some());
 
         let row = RuntimeDbRow {
             id: "php-8.4.1-nts".into(),
