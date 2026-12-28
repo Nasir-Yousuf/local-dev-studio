@@ -1,6 +1,8 @@
 pub mod detect;
 pub mod error;
+pub mod install;
 pub mod model;
+pub mod selection;
 pub mod verify;
 
 pub use detect::{
@@ -8,10 +10,12 @@ pub use detect::{
     probe_composer_with_php, validate_phar_file,
 };
 pub use error::ComposerError;
+pub use install::{InstallComposerRequest, install_composer_from_phar};
 pub use model::{
     COMPOSER_LICENSE, ComposerAction, ComposerConfigSettings, ComposerExecutionContext,
     ComposerExecutionResult, ComposerInstallation, ComposerState, ComposerUpdateCheck,
     MAX_COMPOSER_PHAR_BYTES, OFFICIAL_COMPOSER_DOWNLOAD_URL, OFFICIAL_COMPOSER_HOME_URL,
     OFFICIAL_COMPOSER_INSTALLER_SIG_URL, OFFICIAL_COMPOSER_PUBKEYS_URL,
 };
+pub use selection::{build_execution_context, set_default_composer};
 pub use verify::{verify_composer_sha384, verify_composer_signature};
