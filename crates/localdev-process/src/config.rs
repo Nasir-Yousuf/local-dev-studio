@@ -66,9 +66,17 @@ pub enum ShutdownStrategy {
 /// Sensitive values are automatically registered into `SecretRedactor` and never logged.
 pub fn is_sensitive_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    ["PASS", "SECRET", "TOKEN", "CRED", "API_KEY", "APP_KEY", "PRIVATE_KEY"]
-        .iter()
-        .any(|needle| upper.contains(needle))
+    [
+        "PASS",
+        "SECRET",
+        "TOKEN",
+        "CRED",
+        "API_KEY",
+        "APP_KEY",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
 }
 
 /// Complete validated specification for a supervised child process.
@@ -96,7 +104,11 @@ pub struct ProcessSpec {
 }
 
 impl ProcessSpec {
-    pub fn new(id: impl Into<String>, display_name: impl Into<String>, executable: PathBuf) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        executable: PathBuf,
+    ) -> Self {
         Self {
             id: id.into(),
             display_name: display_name.into(),

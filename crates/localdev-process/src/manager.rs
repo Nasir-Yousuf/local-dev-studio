@@ -71,7 +71,11 @@ impl ManagedEntry {
         }
     }
 
-    fn set_state(&mut self, next: ProcessState, reason: impl Into<String>) -> Result<(), ProcessError> {
+    fn set_state(
+        &mut self,
+        next: ProcessState,
+        reason: impl Into<String>,
+    ) -> Result<(), ProcessError> {
         let from = self.state;
         if from == next {
             return Ok(());
@@ -195,7 +199,10 @@ impl ProcessManager {
         if map.contains_key(&id) {
             return Err(ProcessError::AlreadyRegistered(id));
         }
-        map.insert(id, Arc::new(RwLock::new(ManagedEntry::new(spec, health_config))));
+        map.insert(
+            id,
+            Arc::new(RwLock::new(ManagedEntry::new(spec, health_config))),
+        );
         Ok(())
     }
 
@@ -457,114 +464,115 @@ impl ProcessManager {
         cancel: CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
-        let mut evaluator = health_cfg
-            .clone()
-            .map(|cfg| HealthEvaluator::new(cfg, started_at));
-        let poll_interval = health_cfg
-            .as_ref()
-            .map(|c| Duration::from_millis(c.interval_ms.max(50)))
-            .unwrap_or_else(|| Duration::from_millis(150));
+            let mut evaluator = health_cfg
+                .clone()
+                .map(|cfg| HealthEvaluator::new(cfg, started_at));
+            let poll_interval = health_cfg
+                .as_ref()
+                .map(|c| Duration::from_millis(c.interval_ms.max(50)))
+                .unwrap_or_else(|| Duration::from_millis(150));
 
-        let exit_code = loop {
-            // Check child exit non-blockingly without holding the lock across awaits.
-            let exited = {
-                let mut guard = arc.write().await;
-                if let Some(ref mut child) = guard.child {
-                    match child.try_wait() {
-                        Ok(Some(status)) => Some(status.code()),
-                        _ => None,
+            let exit_code = loop {
+                // Check child exit non-blockingly without holding the lock across awaits.
+                let exited = {
+                    let mut guard = arc.write().await;
+                    if let Some(ref mut child) = guard.child {
+                        match child.try_wait() {
+                            Ok(Some(status)) => Some(status.code()),
+                            _ => None,
+                        }
+                    } else {
+                        // Child handle already consumed (e.g., by `stop()`).
+                        return;
                     }
-                } else {
-                    // Child handle already consumed (e.g., by `stop()`).
-                    return;
+                };
+
+                if let Some(code) = exited {
+                    break code;
+                }
+
+                if let (Some(cfg), Some(ev)) = (&health_cfg, evaluator.as_mut()) {
+                    let result = run_health_probe(cfg, Some(&identity)).await;
+                    let (outcome, snapshot) = ev.record(&result);
+                    let mut guard = arc.write().await;
+                    // Do not overwrite terminal or Stopping states.
+                    if guard.state.is_active() && guard.state != ProcessState::Stopping {
+                        guard.last_health = Some(snapshot);
+                        match outcome {
+                            HealthOutcome::Healthy if guard.state != ProcessState::Healthy => {
+                                let _ = guard.set_state(ProcessState::Healthy, result.message);
+                            }
+                            HealthOutcome::Degraded if guard.state != ProcessState::Degraded => {
+                                let _ = guard.set_state(ProcessState::Degraded, result.message);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(poll_interval) => {}
                 }
             };
 
-            if let Some(code) = exited {
-                break code;
-            }
-
-            if let (Some(cfg), Some(ev)) = (&health_cfg, evaluator.as_mut()) {
-                let result = run_health_probe(cfg, Some(&identity)).await;
-                let (outcome, snapshot) = ev.record(&result);
+            // Process exited outside `stop()`. Determine terminal state and optional restart.
+            let restart_decision = {
                 let mut guard = arc.write().await;
-                // Do not overwrite terminal or Stopping states.
-                if guard.state.is_active() && guard.state != ProcessState::Stopping {
-                    guard.last_health = Some(snapshot);
-                    match outcome {
-                        HealthOutcome::Healthy if guard.state != ProcessState::Healthy => {
-                            let _ = guard.set_state(ProcessState::Healthy, result.message);
-                        }
-                        HealthOutcome::Degraded if guard.state != ProcessState::Degraded => {
-                            let _ = guard.set_state(ProcessState::Degraded, result.message);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+                guard.child = None;
+                guard.stdin = None;
+                guard.job = None;
+                guard.exit_code = exit_code;
 
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(poll_interval) => {}
-            }
-        };
-
-        // Process exited outside `stop()`. Determine terminal state and optional restart.
-        let restart_decision = {
-            let mut guard = arc.write().await;
-            guard.child = None;
-            guard.stdin = None;
-            guard.job = None;
-            guard.exit_code = exit_code;
-
-            if guard.stop_requested {
-                let _ = guard.set_state(ProcessState::Stopped, "Stopped as requested");
-                None
-            } else {
-                let crashed = exit_code != Some(0);
-                if crashed {
-                    let msg = format!("Unexpected exit with code {exit_code:?}");
-                    guard.last_failure_reason = Some(msg.clone());
-                    let _ = guard.set_state(ProcessState::Crashed, msg);
+                if guard.stop_requested {
+                    let _ = guard.set_state(ProcessState::Stopped, "Stopped as requested");
+                    None
                 } else {
-                    let _ = guard.set_state(ProcessState::Stopped, "Process exited cleanly (0)");
-                }
-
-                match guard.spec.restart_policy.clone() {
-                    RestartPolicy::Never => None,
-                    RestartPolicy::OnFailure {
-                        max_retries,
-                        backoff_ms,
-                    } if crashed && guard.restart_count < max_retries => {
-                        guard.restart_count += 1;
-                        Some(Duration::from_millis(backoff_ms))
+                    let crashed = exit_code != Some(0);
+                    if crashed {
+                        let msg = format!("Unexpected exit with code {exit_code:?}");
+                        guard.last_failure_reason = Some(msg.clone());
+                        let _ = guard.set_state(ProcessState::Crashed, msg);
+                    } else {
+                        let _ =
+                            guard.set_state(ProcessState::Stopped, "Process exited cleanly (0)");
                     }
-                    RestartPolicy::Always {
-                        max_retries,
-                        backoff_ms,
-                    } if guard.restart_count < max_retries => {
-                        guard.restart_count += 1;
-                        Some(Duration::from_millis(backoff_ms))
-                    }
-                    _ => None,
-                }
-            }
-        };
 
-        if let Some(backoff) = restart_decision {
-            tokio::select! {
-                _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(backoff) => {}
-            }
-            let mgr = self.clone();
-            let op_lock = arc.read().await.op_lock.clone();
-            tokio::spawn(async move {
-                let _op_guard = op_lock.lock().await;
-                if !arc.read().await.stop_requested {
-                    let _ = mgr.start_locked(arc, true).await;
+                    match guard.spec.restart_policy.clone() {
+                        RestartPolicy::Never => None,
+                        RestartPolicy::OnFailure {
+                            max_retries,
+                            backoff_ms,
+                        } if crashed && guard.restart_count < max_retries => {
+                            guard.restart_count += 1;
+                            Some(Duration::from_millis(backoff_ms))
+                        }
+                        RestartPolicy::Always {
+                            max_retries,
+                            backoff_ms,
+                        } if guard.restart_count < max_retries => {
+                            guard.restart_count += 1;
+                            Some(Duration::from_millis(backoff_ms))
+                        }
+                        _ => None,
+                    }
                 }
-            });
-        }
+            };
+
+            if let Some(backoff) = restart_decision {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                let mgr = self.clone();
+                let op_lock = arc.read().await.op_lock.clone();
+                tokio::spawn(async move {
+                    let _op_guard = op_lock.lock().await;
+                    if !arc.read().await.stop_requested {
+                        let _ = mgr.start_locked(arc, true).await;
+                    }
+                });
+            }
         })
     }
 
@@ -578,7 +586,10 @@ impl ProcessManager {
         self.stop_locked(arc).await
     }
 
-    async fn stop_locked(&self, arc: Arc<RwLock<ManagedEntry>>) -> Result<ProcessSummary, ProcessError> {
+    async fn stop_locked(
+        &self,
+        arc: Arc<RwLock<ManagedEntry>>,
+    ) -> Result<ProcessSummary, ProcessError> {
         let stop_start = Instant::now();
         let (spec, identity, job, mut stdin, cancel_token, mut child) = {
             let mut guard = arc.write().await;

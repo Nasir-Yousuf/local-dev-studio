@@ -81,3 +81,60 @@ export interface LogTailResult {
   lines: string[];
   truncated: boolean;
 }
+
+export type ProcessState =
+  | "NotStarted"
+  | "Starting"
+  | "Running"
+  | "Healthy"
+  | "Degraded"
+  | "Stopping"
+  | "Stopped"
+  | "Crashed"
+  | "Failed";
+
+export interface ProcessIdentity {
+  pid: number;
+  creation_time_100ns: number;
+  executable_path: string;
+}
+
+export interface HealthSnapshot {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  checked_at: string;
+  consecutive_successes: number;
+  consecutive_failures: number;
+}
+
+export interface StateTransition {
+  from: ProcessState;
+  to: ProcessState;
+  reason: string;
+  timestamp: string;
+}
+
+export interface ProcessSummary {
+  id: string;
+  display_name: string;
+  state: ProcessState;
+  identity: ProcessIdentity | null;
+  exit_code: number | null;
+  restart_count: number;
+  startup_duration_ms: number | null;
+  shutdown_duration_ms: number | null;
+  last_failure_reason: string | null;
+  last_health: HealthSnapshot | null;
+  job_active_processes: number | null;
+  kill_on_job_close: boolean;
+  allow_force_kill_on_timeout: boolean;
+  expected_port: number | null;
+}
+
+export interface ProcessDiagnostics {
+  summary: ProcessSummary;
+  stdout_lines: string[];
+  stderr_lines: string[];
+  transitions: StateTransition[];
+}

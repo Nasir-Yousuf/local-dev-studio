@@ -3,9 +3,10 @@ use std::sync::Mutex;
 
 use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};
 use localdev_core::{
-    ApiError, AppSettings, ErrorCode, MetadataDb, PathWarnings, SecretRedactor, StoragePaths,
-    DEFAULT_DATA_ROOT,
+    ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, PathWarnings, SecretRedactor,
+    StoragePaths,
 };
+use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary};
 use localdev_win::{
     OFFICIAL_MSVC_BUILD_TOOLS_URL, OFFICIAL_VC_REDIST_URL, PortConflictReport, PrerequisiteCheck,
     inspect_service_ports, run_prerequisite_checks,
@@ -27,6 +28,7 @@ const ALLOWED_EXTERNAL_URLS: &[&str] = &[
 pub struct AppState {
     db: Mutex<MetadataDb>,
     redactor: SecretRedactor,
+    process_manager: ProcessManager,
     _logging_guard: LoggingGuard,
 }
 
@@ -134,7 +136,71 @@ fn logs_read_app_tail(
         current_paths(&db)?
     };
     let capped = max_lines.unwrap_or(200).clamp(1, 2000);
-    read_latest_app_log_tail(&paths.app_logs_dir(), capped, &state.redactor)
+    read_latest_app_log_tail(&paths.app_logs_dir(), capped, &state.redactor).map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn process_list(state: State<'_, AppState>) -> Result<Vec<ProcessSummary>, ApiError> {
+    Ok(state.process_manager.list_summaries().await)
+}
+
+#[tauri::command]
+async fn process_get_diagnostics(
+    state: State<'_, AppState>,
+    process_id: String,
+) -> Result<ProcessDiagnostics, ApiError> {
+    state
+        .process_manager
+        .diagnostics(&process_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn process_start(
+    state: State<'_, AppState>,
+    process_id: String,
+) -> Result<ProcessSummary, ApiError> {
+    state
+        .process_manager
+        .start(&process_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn process_stop(
+    state: State<'_, AppState>,
+    process_id: String,
+) -> Result<ProcessSummary, ApiError> {
+    state
+        .process_manager
+        .stop(&process_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn process_restart(
+    state: State<'_, AppState>,
+    process_id: String,
+) -> Result<ProcessSummary, ApiError> {
+    state
+        .process_manager
+        .restart(&process_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn process_clear_output(
+    state: State<'_, AppState>,
+    process_id: String,
+) -> Result<(), ApiError> {
+    state
+        .process_manager
+        .clear_output(&process_id)
+        .await
         .map_err(ApiError::from)
 }
 
@@ -154,9 +220,8 @@ fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), Ap
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let bootstrap_paths =
-        StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
-            .expect("Failed to resolve LOCALAPPDATA path");
+    let bootstrap_paths = StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
+        .expect("Failed to resolve LOCALAPPDATA path");
     bootstrap_paths
         .ensure_layout()
         .expect("Failed to initialize LocalDev Studio directories");
@@ -169,6 +234,7 @@ pub fn run() {
     let _ = active_paths.ensure_layout();
 
     let redactor = SecretRedactor::new();
+    let process_manager = ProcessManager::new(redactor.clone());
     let logging_guard = init_logging(&active_paths.app_logs_dir(), redactor.clone())
         .expect("Failed to initialize tracing logs");
 
@@ -186,6 +252,7 @@ pub fn run() {
         .manage(AppState {
             db: Mutex::new(db),
             redactor,
+            process_manager,
             _logging_guard: logging_guard,
         })
         .invoke_handler(tauri::generate_handler![
@@ -195,6 +262,12 @@ pub fn run() {
             system_get_port_conflicts,
             logs_read_app_tail,
             system_open_official_url,
+            process_list,
+            process_get_diagnostics,
+            process_start,
+            process_stop,
+            process_restart,
+            process_clear_output,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");

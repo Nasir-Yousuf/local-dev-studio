@@ -21,3 +21,4 @@ serde_json = "1"
 tracing = "0.1"
 localdev-core = { path = "../crates/localdev-core" }
 localdev-win = { path = "../crates/localdev-win" }
+localdev-process = { path = "../crates/localdev-process" }

@@ -134,14 +134,17 @@ impl HealthEvaluator {
         let in_grace =
             self.started_at.elapsed() < Duration::from_millis(self.config.startup_grace_ms);
 
-        let outcome = if result.ok && self.consecutive_successes >= self.config.success_threshold.max(1)
-        {
-            HealthOutcome::Healthy
-        } else if !result.ok && !in_grace && self.consecutive_failures >= self.config.failure_threshold.max(1) {
-            HealthOutcome::Degraded
-        } else {
-            HealthOutcome::Pending
-        };
+        let outcome =
+            if result.ok && self.consecutive_successes >= self.config.success_threshold.max(1) {
+                HealthOutcome::Healthy
+            } else if !result.ok
+                && !in_grace
+                && self.consecutive_failures >= self.config.failure_threshold.max(1)
+            {
+                HealthOutcome::Degraded
+            } else {
+                HealthOutcome::Pending
+            };
 
         let snapshot = HealthSnapshot {
             ok: result.ok,
@@ -171,7 +174,10 @@ pub async fn run_health_probe(
             }
             Some(id) => (
                 false,
-                format!("Owned PID {} is no longer alive or identity changed.", id.pid),
+                format!(
+                    "Owned PID {} is no longer alive or identity changed.",
+                    id.pid
+                ),
             ),
             None => (false, "No active process identity recorded.".into()),
         },
@@ -211,8 +217,15 @@ async fn probe_http_get(
     } else {
         format!("/{path}")
     };
-    if normalized_path.contains('\r') || normalized_path.contains('\n') || host.contains('\r') || host.contains('\n') {
-        return (false, "Invalid CRLF characters in HTTP health check target.".into());
+    if normalized_path.contains('\r')
+        || normalized_path.contains('\n')
+        || host.contains('\r')
+        || host.contains('\n')
+    {
+        return (
+            false,
+            "Invalid CRLF characters in HTTP health check target.".into(),
+        );
     }
 
     let addr = format!("{host}:{port}");
@@ -265,7 +278,10 @@ mod tests {
     #[test]
     fn parses_http_status_lines() {
         assert_eq!(parse_http_status("HTTP/1.1 200 OK\r\n"), Some(200));
-        assert_eq!(parse_http_status("HTTP/1.0 503 Service Unavailable\r\n"), Some(503));
+        assert_eq!(
+            parse_http_status("HTTP/1.0 503 Service Unavailable\r\n"),
+            Some(503)
+        );
         assert_eq!(parse_http_status("GARBAGE"), None);
     }
 
