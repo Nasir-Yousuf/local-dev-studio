@@ -28,13 +28,13 @@
 | :--- | :--- |
 | `cargo fmt --all -- --check` | **Passed** |
 | `cargo clippy --workspace --all-targets -- -D warnings` | **Passed (0 warnings)** |
-| `cargo test --workspace` | **115 passed, 0 failed, 1 ignored** |
+| `cargo test --workspace` | **117 passed, 0 failed, 0 ignored** |
 | `npm run typecheck` (`tsc --noEmit`) | **Passed (0 errors)** |
 | `npm test -- --run` (Vitest) | **9/9 passed** |
 | `npm run build` (Vite production) | **Passed** (`dist/assets/index-g4RF_B5p.js` 356.15 kB, `index-icaYwH5g.css` 26.38 kB) |
-| `cargo build --release -p localdev-studio` | **Passed** (2m 23s, `target\release\localdev-studio.exe` — 21.06 MB / 22,086,144 bytes) |
+| `cargo build --release -p localdev-studio` | **Passed** (2m 11s, `target\release\localdev-studio.exe` — 21.06 MB / 22,086,144 bytes) |
 
-### Per-Suite Rust Test Breakdown (115 Passed, 1 Ignored)
+### Per-Suite Rust Test Breakdown (117 Passed, 0 Failed, 0 Ignored)
 
 - `localdev-core`: **18 passed** (incl. V1→V3 migration with `VACUUM INTO` backup, `VirtualHostDbRow` & `ServiceDbRow` CRUD)
 - `localdev-win`: **13 passed**
@@ -44,7 +44,7 @@
 - `localdev-composer`: **14 passed** (incl. `create-project` guardrails & real host Composer `2.8.12`/`2.10.3`)
 - `localdev-apache`: **9 `apache_manager` + 3 `vhost` = 12 passed** (incl. real Apache `2.4.71` multi-vhost `httpd.exe -t/-S`, `Host:` HTTP routing, disable/rollback, safe removal)
 - `localdev-mysql`: **9 passed** (incl. real MySQL `8.4.3` restricted-user connection proving access to granted DB & denial on `mysql.user` / global `CREATE DATABASE`, plus password rotation & UTF-8 backup/restore)
-- `localdev-studio`: **4 `orchestrator` unit + 1 `cross_service` passed + 1 ignored**
+- `localdev-studio`: **4 `orchestrator` unit + 3 `cross_service` = 7 passed, 0 ignored** (incl. live `Apache 2.4.71 VS18 → mod_fcgid 2.3.10 VS18 → PHP 8.4.29 NTS → HTTP` + 6 FastCGI failure/safety checks)
 
 ---
 
@@ -54,19 +54,38 @@
 2. **MySQL 8.4 loopback TLS socket reset on `COM_QUIT`:** `app_conn.disconnect().await.unwrap()` panicked with WinError `10054` (`ConnectionReset`) after all privilege-boundary assertions passed; updated test disconnects to `let _ = ...disconnect().await;` matching `src-tauri/src/lib.rs`.
 3. **Orchestrator `ProcessSummary` / `ProcessManager` / `list_listening_tcp_ports` API mismatches:** Fixed `summary.identity.as_ref().map(|i| i.pid)`, `list_summaries()`, and closure borrow splitting before committing Milestone 6.
 
+4. **Default `<VirtualHost>` hijack under Apache 2.4 (`crates/localdev-apache/src/config.rs`, commit `fbbe6b8`):** Caught during the first live FastCGI run — adding a user `<VirtualHost>` caused Apache to route `Host: localhost` to the first user vhost (`404 Not Found` on `/fcgi_check.php`). Fixed by emitting an explicit default `<VirtualHost *:{port}>` ahead of `IncludeOptional "{vhosts_dir}/*.conf"`.
+
 ---
 
-## 4. Pending Approval: Live PHP 8.4 NTS x64 + `mod_fcgid` FastCGI HTTP Test
+## 4. Verified Live PHP 8.4.29 NTS x64 + `mod_fcgid` FastCGI HTTP Test (PASSED)
 
-`pending_real_apache_mod_fcgid_php_nts_http_execution` in `src-tauri/tests/cross_service.rs` is **explicitly marked `#[ignore]` (`PENDING`)** because no PHP NTS binary is installed on this workstation (both host XAMPP `8.2.12` and Laragon `8.3.37` are Thread-Safe TS builds, which LocalDev Studio intentionally refuses for `mod_fcgid`).
+Commit **`c26681a`** replaced the pending `#[ignore]` stub in `src-tauri/tests/cross_service.rs` with two real tests: **`real_apache_mod_fcgid_php_nts_http_execution`** and **`fastcgi_failure_and_safety_checks`**.
 
-**Proposed files for your explicit approval (NOT downloaded or imported):**
+### Approved Binaries Used
 
-| Component | Official / Reputable Source | Target Archive | License & Runtime Notes |
+| Component | Source / Path | Version / Integrity | License & Notes |
 | :--- | :--- | :--- | :--- |
-| **PHP 8.4 NTS x64** | `https://windows.php.net/download/` | `php-8.4.x-nts-Win32-vs17-x64.zip` (latest patched 8.4 NTS release) | **PHP License v3.01**. Built with VS17 (MSVC 2022). Contains `php.exe`, `php-cgi.exe`, and `ext\`. Verify SHA-256 against the official Windows PHP download page before importing. |
-| **Apache `mod_fcgid` x64 (VS18)** | `https://www.apachelounge.com/download/` | `mod_fcgid-2.3.10-win64-VS18.zip` (third-party Apache Lounge build matching Apache `2.4.71` VS18) | **Apache License 2.0**. Matches VS18 Apache `httpd.exe`. *(Note: host already has `C:\laragon\etc\apache2\modules\mod_fcgid-2.3.10-win64-VS18.so`, 72,704 bytes, which may be used read-only if explicitly approved.)* |
-| **Runtime compatibility** | Microsoft VC++ Redistributable x64 (2015–2026) | Already installed on host (`v14.51.36247.00`) | VS18 Apache + VS17 `php-cgi.exe` communicate out-of-process over FastCGI and are ABI-independent. |
+| **PHP 8.4.29 NTS x64** | `https://windows.php.net/downloads/releases/php-8.4.29-nts-Win32-vs17-x64.zip` (retained in `C:\LocalDev\cache\`) | `35,367,230` bytes, SHA-256 `ed349675f2a8d34dd19867285465ee594e24157c4969c1fe7538366892f0eaa6` (verified match) | **PHP License v3.01**, VS17 NTS x64 |
+| **Apache 2.4.71 VS18 x64** | `C:\laragon\bin\apache\httpd-2.4.71-261112-Win64-VS18\bin\httpd.exe` (strictly read-only) | SHA-256 `4708BC74F2B394CCC16E8BE65DB9557197F2256ACF96F2405839AAE6DEA992FE` (identical before & after) | **Apache License 2.0** (Apache Lounge VS18) |
+| **`mod_fcgid` 2.3.10 VS18 x64** | `C:\laragon\etc\apache2\modules\mod_fcgid-2.3.10-win64-VS18.so` (strictly read-only) | `72,704` bytes, PE `0x8664`, SHA-256 `AD5197F7D20E9D89CE0CBE3D1EEA37A75453B0836CFE5527E17B4B06696EE398` (identical before & after) | **Apache License 2.0** (VS18) |
+| **VC++ Redistributable x64** | Host system (`HKLM:\...\VC\Runtimes\X64`) | `v14.52.37029.00` | Satisfies VS17 & VS18 |
+
+### Verified Assertions
+- `localdev-runtime::import_runtime_archive` verified SHA-256 and extracted PHP `8.4.29` NTS x64 into an isolated temp `<DataRoot>`.
+- `httpd.exe -t`, `-S`, and `-M` passed with `fcgid_module` loaded (`mod_fcgid/2.3.10-dev`).
+- `GET /fcgi_check.php?n=1` returned **`200 OK`**, `SAPI=cgi-fcgi`, `VER=8.4.29`, `ZTS=0`, `MBSTRING=1`, `N=1`, and `INI=` matching the isolated managed `php.ini`.
+- Repeated `GET /fcgi_check.php?n=2` succeeded without restarting Apache with live temp-owned `php-cgi.exe` worker confirmed.
+- Named VirtualHost `Host: fcgi-vhost.test` (`GET /vhost_check.php`) returned **`200 OK`**, `VHOST_PHP=8.4.29`, `SAPI=cgi-fcgi`.
+- Invalid PHP syntax (`GET /syntax_err.php`) returned controlled **`500`** without crashing Apache; follow-up `GET /fcgi_check.php?n=3` returned **`200 OK`**.
+- Graceful Win32 `ap<pid>_shutdown` stop exited cleanly with **0 surviving `httpd.exe` or `php-cgi.exe` orphans**.
+- Failure & safety checks passed: TS PHP rejection, missing `php-cgi.exe`, invalid PHP exe, missing/non-PE `mod_fcgid.so`, invalid FastCGI directive rejected by `httpd.exe -t`, and port conflict leaving external listener intact.
+- Windows `PATH` and both Laragon binaries remained untouched byte-for-byte.
+
+### Known Limitations
+- Multi-PHP concurrent routing (two different NTS PHP versions on two VirtualHosts simultaneously) was not tested because only PHP `8.4.29` NTS was approved.
+- Only `mod_fcgid 2.3.10` VS18 with Apache `2.4.71` VS18 and PHP `8.4.29` NTS VS17 was tested in this live chain (no claim made for untested combinations).
+- On Windows `mpm_winnt` graceful exit, `mod_fcgid` logs a shutdown timeout notice before forcefully ending its own `php-cgi.exe` child after ~8s — clean exit completes with 0 orphans.
 
 ---
 
