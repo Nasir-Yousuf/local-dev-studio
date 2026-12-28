@@ -2107,6 +2107,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "localdev-domains"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "localdev-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.27",
+ "uuid",
+]
+
+[[package]]
 name = "localdev-mysql"
 version = "0.1.0"
 dependencies = [

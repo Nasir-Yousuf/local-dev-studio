@@ -1,0 +1,19 @@
+pub mod error;
+pub mod hosts_diff;
+pub mod hosts_parser;
+pub mod model;
+pub mod validate;
+
+pub use error::DomainError;
+pub use hosts_diff::{build_hosts_diff_preview, detect_external_conflicts};
+pub use hosts_parser::{ParsedHosts, compute_bytes_sha256, parse_hosts_bytes, render_hosts_bytes};
+pub use model::{
+    ConflictKind, DiffLineKind, DomainState, ExternalHostsEntry, HELPER_REQUEST_SCHEMA_VERSION,
+    HELPER_REQUEST_TTL_SECS, HelperOperation, HelperRequest, HelperResponse, HostsConflict,
+    HostsDiffLine, HostsDiffPreview, HostsEntry, MANAGED_BLOCK_END, MANAGED_BLOCK_START,
+    MAX_HELPER_REQUEST_BYTES, MAX_MANAGED_ENTRIES,
+};
+pub use validate::{
+    ALLOWED_LOOPBACK_IPS, validate_helper_request, validate_hosts_entry, validate_local_domain,
+    validate_loopback_ip, validate_sha256_hex,
+};

@@ -9,6 +9,7 @@ members = [
     "crates/localdev-composer",
     "crates/localdev-apache",
     "crates/localdev-mysql",
+    "crates/localdev-domains",
     "src-tauri",
 ]
 
