@@ -12,7 +12,7 @@ use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::detect::{probe_composer_with_php, validate_phar_file};
+use crate::detect::{probe_composer_with_php, strip_verbatim_path, validate_phar_file};
 use crate::error::ComposerError;
 use crate::model::{ComposerInstallation, ComposerState, MAX_COMPOSER_PHAR_BYTES};
 use crate::verify::{verify_composer_sha384, verify_composer_signature};
@@ -207,7 +207,9 @@ pub fn install_composer_from_phar(
         id: meta.id,
         state: ComposerState::Installed,
         version: Some(detected_version),
-        phar_path: final_dir.join("composer.phar").display().to_string(),
+        phar_path: strip_verbatim_path(&final_dir.join("composer.phar"))
+            .display()
+            .to_string(),
         size_bytes,
         is_managed: true,
         source_label: "managed".into(),

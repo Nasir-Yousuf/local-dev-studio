@@ -10,6 +10,7 @@ use localdev_runtime::{
 use localdev_win::CREATE_NO_WINDOW;
 use tokio_util::sync::CancellationToken;
 
+use crate::detect::strip_verbatim_path;
 use crate::error::ComposerError;
 
 /// Static PHP script invoked only when verifying a user-supplied Composer `.sig`
@@ -116,25 +117,26 @@ pub fn verify_composer_signature(
         });
     };
 
-    let mut cmd = Command::new(php);
+    let clean_php = strip_verbatim_path(php);
+    let mut cmd = Command::new(&clean_php);
     if let Some(ini) = php_ini
         && ini.is_file()
     {
-        cmd.arg("-c").arg(ini);
+        cmd.arg("-c").arg(strip_verbatim_path(ini));
     }
     cmd.arg("-r")
         .arg(VERIFY_SIG_PHP_SCRIPT)
         .arg("--")
-        .arg(phar_path)
-        .arg(sig)
-        .arg(pub_key)
+        .arg(strip_verbatim_path(phar_path))
+        .arg(strip_verbatim_path(sig))
+        .arg(strip_verbatim_path(pub_key))
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let output = cmd.output().map_err(|source| ComposerError::Io {
-        path: php.display().to_string(),
+        path: clean_php.display().to_string(),
         source,
     })?;
     let stdout = String::from_utf8_lossy(&output.stdout);

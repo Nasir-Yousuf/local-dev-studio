@@ -10,6 +10,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::detect::strip_verbatim_path;
 use crate::error::ComposerError;
 use crate::model::{
     ComposerAction, ComposerConfigSettings, ComposerExecutionContext, ComposerExecutionResult,
@@ -54,7 +55,10 @@ pub fn validate_package_spec(spec: &str) -> Result<String, ComposerError> {
         && (c.is_empty()
             || !c.chars().all(|ch| {
                 ch.is_ascii_alphanumeric()
-                    || matches!(ch, '.' | '-' | '^' | '~' | '*' | '<' | '>' | '=' | '|' | ',')
+                    || matches!(
+                        ch,
+                        '.' | '-' | '^' | '~' | '*' | '<' | '>' | '=' | '|' | ','
+                    )
             }))
     {
         return Err(ComposerError::Validation(format!(
@@ -66,7 +70,10 @@ pub fn validate_package_spec(spec: &str) -> Result<String, ComposerError> {
 }
 
 /// Refuses arbitrary system directories and requires `composer.json` for project actions.
-pub fn validate_project_dir(dir: &Path, require_composer_json: bool) -> Result<PathBuf, ComposerError> {
+pub fn validate_project_dir(
+    dir: &Path,
+    require_composer_json: bool,
+) -> Result<PathBuf, ComposerError> {
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(ComposerError::UnsafeProjectDir(format!(
             "Project directory must be an existing absolute directory: {}",
@@ -114,9 +121,13 @@ pub fn build_composer_args(
         && Path::new(ini).is_file()
     {
         args.push("-c".into());
-        args.push(ini.clone());
+        args.push(strip_verbatim_path(Path::new(ini)).display().to_string());
     }
-    args.push(ctx.composer_phar.clone());
+    args.push(
+        strip_verbatim_path(Path::new(&ctx.composer_phar))
+            .display()
+            .to_string(),
+    );
 
     let label = match action {
         ComposerAction::Version => {
@@ -265,7 +276,7 @@ pub async fn run_composer_action(
     }
 
     let start = Instant::now();
-    let mut cmd = Command::new(&ctx.php_exe);
+    let mut cmd = Command::new(strip_verbatim_path(Path::new(&ctx.php_exe)));
     cmd.args(&args)
         .envs(&env)
         .creation_flags(CREATE_NO_WINDOW)
@@ -273,7 +284,7 @@ pub async fn run_composer_action(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(ref wd) = validated_wd {
-        cmd.current_dir(wd);
+        cmd.current_dir(strip_verbatim_path(wd));
     }
 
     let mut child = cmd.spawn().map_err(|source| ComposerError::Io {

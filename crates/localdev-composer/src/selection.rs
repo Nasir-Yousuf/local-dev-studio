@@ -4,7 +4,7 @@ use localdev_core::{MetadataDb, StoragePaths};
 use localdev_php::{get_composer_php_context, resolve_and_verify_cli_php};
 use localdev_runtime::{RuntimeKind, list_registered_runtimes};
 
-use crate::detect::probe_composer_with_php;
+use crate::detect::{probe_composer_with_php, strip_verbatim_path};
 use crate::error::ComposerError;
 use crate::model::ComposerExecutionContext;
 
@@ -88,13 +88,21 @@ pub fn build_execution_context(
 
     Ok(ComposerExecutionContext {
         php_runtime_id: php_ctx.runtime_id.unwrap_or_default(),
-        php_exe: php_ctx.php_exe,
-        php_ini: php_ctx.php_ini,
+        php_exe: strip_verbatim_path(Path::new(&php_ctx.php_exe))
+            .display()
+            .to_string(),
+        php_ini: php_ctx
+            .php_ini
+            .map(|p| strip_verbatim_path(Path::new(&p)).display().to_string()),
         php_version: php_ctx.version,
         composer_id: rt.id,
-        composer_phar: phar.display().to_string(),
+        composer_phar: strip_verbatim_path(&phar).display().to_string(),
         composer_version,
-        composer_home: paths.config_composer_dir().display().to_string(),
-        composer_cache_dir: paths.cache_composer_dir().display().to_string(),
+        composer_home: strip_verbatim_path(&paths.config_composer_dir())
+            .display()
+            .to_string(),
+        composer_cache_dir: strip_verbatim_path(&paths.cache_composer_dir())
+            .display()
+            .to_string(),
     })
 }

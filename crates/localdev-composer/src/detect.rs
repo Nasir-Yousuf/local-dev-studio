@@ -55,6 +55,19 @@ pub fn validate_phar_file(phar_path: &Path) -> Result<(), ComposerError> {
     }
 }
 
+/// Strips Windows extended-length verbatim prefix (`\\?\`) before passing paths to PHP CLI,
+/// because `php.exe` on Windows rejects `\\?\C:\...` as an input file argument.
+pub(crate) fn strip_verbatim_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Probes a real `composer.phar` using an **explicit** `php.exe` (and optional `-c <php_ini>`).
 /// Never relies on ambient Windows `PATH`.
 pub fn probe_composer_with_php(
@@ -62,21 +75,23 @@ pub fn probe_composer_with_php(
     php_ini: Option<&Path>,
     phar_path: &Path,
 ) -> Result<String, ComposerError> {
-    validate_phar_file(phar_path)?;
-    if !php_exe.is_file() {
+    let clean_php = strip_verbatim_path(php_exe);
+    let clean_phar = strip_verbatim_path(phar_path);
+    validate_phar_file(&clean_phar)?;
+    if !clean_php.is_file() {
         return Err(ComposerError::Validation(format!(
             "PHP executable does not exist: {}",
-            php_exe.display()
+            clean_php.display()
         )));
     }
 
-    let mut cmd = Command::new(php_exe);
+    let mut cmd = Command::new(&clean_php);
     if let Some(ini) = php_ini
         && ini.is_file()
     {
-        cmd.arg("-c").arg(ini);
+        cmd.arg("-c").arg(strip_verbatim_path(ini));
     }
-    cmd.arg(phar_path)
+    cmd.arg(&clean_phar)
         .arg("--version")
         .arg("--no-interaction")
         .arg("--no-ansi")
@@ -86,7 +101,7 @@ pub fn probe_composer_with_php(
         .stderr(Stdio::piped());
 
     let output = cmd.output().map_err(|source| ComposerError::Io {
-        path: php_exe.display().to_string(),
+        path: clean_php.display().to_string(),
         source,
     })?;
 
@@ -121,7 +136,10 @@ pub fn detect_external_composers(
             PathBuf::from(r"C:\ProgramData\ComposerSetup\bin\composer.phar"),
             "composer-setup",
         ),
-        (PathBuf::from(r"C:\laragon\bin\composer\composer.phar"), "laragon"),
+        (
+            PathBuf::from(r"C:\laragon\bin\composer\composer.phar"),
+            "laragon",
+        ),
     ];
 
     if let Some(path_var) = std::env::var_os("PATH") {
