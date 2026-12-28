@@ -270,10 +270,16 @@ pub fn ensure_managed_ini_from_template(
 
 /// Validates a candidate `php.ini` file using the real `php.exe` binary.
 pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, PhpError> {
+    // Do NOT pass `-n`: `-n` tells PHP CLI to ignore `-c <ini_path>` completely!
     let output = Command::new(php_exe)
-        .args(["-n", "-c"])
+        .arg("-c")
         .arg(ini_path)
-        .args(["-r", "echo 'LOCALDEV_INI_OK';"])
+        .args([
+            "-d",
+            "display_startup_errors=1",
+            "-r",
+            "echo 'LOCALDEV_INI_OK';",
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -286,17 +292,18 @@ pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, 
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let combined = format!("{stderr}\n{stdout}");
 
-    let has_fatal_warning = stderr.contains("Unable to load dynamic library")
-        || stderr.contains("Fatal error:")
-        || stderr.contains("Parse error:")
-        || stderr.contains("PHP Warning:");
+    let has_fatal_warning = combined.contains("Unable to load dynamic library")
+        || combined.contains("Fatal error:")
+        || combined.contains("Parse error:")
+        || combined.contains("PHP Warning:")
+        || combined.contains("PHP Startup:");
 
     if !output.status.success() || !stdout.contains("LOCALDEV_INI_OK") || has_fatal_warning {
         return Err(PhpError::ValidationFailed(format!(
-            "php.ini validation failed: {} {}",
-            stderr.trim(),
-            stdout.trim()
+            "php.ini validation failed: {}",
+            combined.trim()
         )));
     }
     Ok(stdout.trim().to_string())
