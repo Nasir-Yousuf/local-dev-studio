@@ -138,3 +138,98 @@ export interface ProcessDiagnostics {
   stderr_lines: string[];
   transitions: StateTransition[];
 }
+
+export type RuntimeKind = "php" | "apache" | "mysql" | "composer";
+export type RuntimeArch = "x64" | "x86";
+export type ChecksumAlgorithm = "sha256" | "sha384";
+export type DistributionSource = "official_guide" | "local_import" | "external_detected";
+export type InstallStatus =
+  | "staging"
+  | "installed"
+  | "validating"
+  | "invalid"
+  | "interrupted"
+  | "removing";
+export type VerificationStatus =
+  | "verified"
+  | "checksum_mismatch"
+  | "unverified"
+  | "signature_invalid"
+  | "signature_unavailable";
+
+export interface ChecksumInfo {
+  algorithm: ChecksumAlgorithm;
+  expected: string | null;
+  actual: string;
+  matched: boolean | null;
+}
+
+export interface SignatureInfo {
+  format: "gpg_asc" | "open_ssl_sig" | "none";
+  signature_path: string | null;
+  verified: boolean;
+  note: string;
+}
+
+export interface RuntimeMetadata {
+  schema: number;
+  id: string;
+  kind: RuntimeKind;
+  version: string;
+  arch: RuntimeArch;
+  os: string;
+  source: DistributionSource;
+  install_dir: string;
+  import_source_filename: string | null;
+  checksum: ChecksumInfo;
+  signature: SignatureInfo;
+  install_status: InstallStatus;
+  verification_status: VerificationStatus;
+  created_at: string;
+  verified_at: string | null;
+  notes: string | null;
+}
+
+export interface OfficialVendorGuide {
+  kind: RuntimeKind;
+  display_name: string;
+  official_url: string;
+  license: string;
+  filename_hint: string;
+  verification_note: string;
+}
+
+export interface DetectedArchive {
+  path: string;
+  filename: string;
+  size_bytes: number;
+  guessed_kind: RuntimeKind | null;
+  has_adjacent_signature: boolean;
+}
+
+export interface ImportRuntimeRequest {
+  id: string;
+  kind: RuntimeKind;
+  version: string;
+  arch: RuntimeArch;
+  archive_path: string;
+  signature_path: string | null;
+  checksum_algorithm: ChecksumAlgorithm;
+  expected_checksum: string | null;
+  allow_unverified: boolean;
+  required_relative_files: string[];
+  notes: string | null;
+  source: DistributionSource;
+}
+
+export interface RecoveryReport {
+  staging_dirs_cleaned: number;
+  interrupted_rows_marked: number;
+}
+
+export interface ValidationReport {
+  runtime_id: string;
+  valid: boolean;
+  status: InstallStatus;
+  issues: string[];
+}

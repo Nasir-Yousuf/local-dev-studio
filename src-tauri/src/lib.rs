@@ -7,6 +7,12 @@ use localdev_core::{
     StoragePaths,
 };
 use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary};
+use localdev_runtime::{
+    DetectedArchive, ExtractionLimits, ImportRuntimeRequest, OfficialVendorGuide, RecoveryReport,
+    RuntimeMetadata, ValidationReport, detect_downloaded_archives, discover_runtimes_from_disk,
+    import_runtime_archive, list_registered_runtimes, official_vendor_guides,
+    recover_interrupted_imports, remove_managed_runtime, validate_runtime_installation,
+};
 use localdev_win::{
     OFFICIAL_MSVC_BUILD_TOOLS_URL, OFFICIAL_VC_REDIST_URL, PortConflictReport, PrerequisiteCheck,
     inspect_service_ports, run_prerequisite_checks,
@@ -14,6 +20,7 @@ use localdev_win::{
 use serde::Serialize;
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
+use tokio_util::sync::CancellationToken;
 
 const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     OFFICIAL_MSVC_BUILD_TOOLS_URL,
@@ -205,6 +212,98 @@ async fn process_clear_output(
 }
 
 #[tauri::command]
+fn runtime_get_vendor_guides() -> Vec<OfficialVendorGuide> {
+    official_vendor_guides()
+}
+
+#[tauri::command]
+fn runtime_list(state: State<'_, AppState>) -> Result<Vec<RuntimeMetadata>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    list_registered_runtimes(&db).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn runtime_detect_downloads() -> Vec<DetectedArchive> {
+    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    detect_downloaded_archives(&profile.join("Downloads"))
+}
+
+#[tauri::command]
+async fn runtime_import_archive(
+    state: State<'_, AppState>,
+    request: ImportRuntimeRequest,
+) -> Result<RuntimeMetadata, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let cancel = CancellationToken::new();
+        import_runtime_archive(&paths, &db, &request, &ExtractionLimits::default(), &cancel)
+            .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, format!("Import task failed: {e}")))?
+}
+
+#[tauri::command]
+fn runtime_validate(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> Result<ValidationReport, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    validate_runtime_installation(&paths, &db, &runtime_id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn runtime_remove(state: State<'_, AppState>, runtime_id: String) -> Result<(), ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    remove_managed_runtime(&paths, &db, &runtime_id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn runtime_recover_interrupted(state: State<'_, AppState>) -> Result<RecoveryReport, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    recover_interrupted_imports(&paths, &db).map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn runtime_discover_from_disk(
+    state: State<'_, AppState>,
+) -> Result<Vec<RuntimeMetadata>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    discover_runtimes_from_disk(&paths, &db).map_err(ApiError::from)
+}
+
+#[tauri::command]
 fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), ApiError> {
     if !ALLOWED_EXTERNAL_URLS.contains(&url.as_str()) {
         return Err(ApiError::new(
@@ -248,6 +347,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
             tracing::info!("Blocked second instance launch");
         }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             db: Mutex::new(db),
@@ -268,6 +368,14 @@ pub fn run() {
             process_stop,
             process_restart,
             process_clear_output,
+            runtime_get_vendor_guides,
+            runtime_list,
+            runtime_detect_downloads,
+            runtime_import_archive,
+            runtime_validate,
+            runtime_remove,
+            runtime_recover_interrupted,
+            runtime_discover_from_disk,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");

@@ -4,6 +4,7 @@
   "description": "Minimal Phase 1 capability ACLs for LocalDev Studio",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:allow-open"
   ]
 }

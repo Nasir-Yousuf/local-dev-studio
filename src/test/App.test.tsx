@@ -6,13 +6,15 @@ import {
   ProcessDiagnosticsPanel,
   ProcessStateBadge,
 } from "../features/processes/ProcessDiagnosticsPanel";
-import type { ProcessDiagnostics, ProcessState } from "../types/ipc";
+import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
+import type { ProcessDiagnostics, ProcessState, RuntimeMetadata } from "../types/ipc";
 
 describe("LocalDev Studio Shell & Diagnostics", () => {
   it("renders navigation and preview notice without Tauri bridge", () => {
     render(<App />);
     expect(screen.getByText("LocalDev Studio")).toBeInTheDocument();
     expect(screen.getByText("System Doctor")).toBeInTheDocument();
+    expect(screen.getByText("Runtimes")).toBeInTheDocument();
     expect(screen.getByText("Processes")).toBeInTheDocument();
     expect(screen.getByText("App Logs")).toBeInTheDocument();
     expect(screen.getByText("Settings")).toBeInTheDocument();
@@ -136,5 +138,80 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText("Diagnostics: Sample Worker")).toBeInTheDocument();
     expect(screen.getByText("PID 4321")).toBeInTheDocument();
     expect(screen.getByText(/\[REDACTED\]/)).toBeInTheDocument();
+  });
+
+  it("renders RuntimeManagerPanel empty state and installed runtime details", () => {
+    const noop = vi.fn();
+    const { rerender } = render(
+      <RuntimeManagerPanel
+        guides={[
+          {
+            kind: "php",
+            display_name: "PHP for Windows (NTS x64)",
+            official_url: "https://windows.php.net/",
+            license: "PHP License v3.01",
+            filename_hint: "php-8.x.y-nts-Win32-vs17-x64.zip",
+            verification_note: "Verify SHA-256.",
+          },
+        ]}
+        runtimes={[]}
+        detected={[]}
+        busy={false}
+        onOpenOfficialUrl={noop}
+        onImport={noop}
+        onValidate={noop}
+        onRequestRemove={noop}
+        onRecover={noop}
+        onRescan={noop}
+      />,
+    );
+    expect(screen.getByText(/No runtimes imported yet/i)).toBeInTheDocument();
+    expect(screen.getByText("PHP for Windows (NTS x64)")).toBeInTheDocument();
+
+    const sample: RuntimeMetadata = {
+      schema: 1,
+      id: "php-8.4.5-nts",
+      kind: "php",
+      version: "8.4.5",
+      arch: "x64",
+      os: "windows",
+      source: "official_guide",
+      install_dir: "C:\\LocalDev\\runtimes\\php\\php-8.4.5-nts",
+      import_source_filename: "php-8.4.5-nts-Win32-vs17-x64.zip",
+      checksum: {
+        algorithm: "sha256",
+        expected: "a".repeat(64),
+        actual: "a".repeat(64),
+        matched: true,
+      },
+      signature: {
+        format: "none",
+        signature_path: null,
+        verified: false,
+        note: "None",
+      },
+      install_status: "installed",
+      verification_status: "verified",
+      created_at: "2026-12-28T11:00:00Z",
+      verified_at: "2026-12-28T11:00:00Z",
+      notes: null,
+    };
+
+    rerender(
+      <RuntimeManagerPanel
+        guides={[]}
+        runtimes={[sample]}
+        detected={[]}
+        busy={false}
+        onOpenOfficialUrl={noop}
+        onImport={noop}
+        onValidate={noop}
+        onRequestRemove={noop}
+        onRecover={noop}
+        onRescan={noop}
+      />,
+    );
+    expect(screen.getByText("php-8.4.5-nts")).toBeInTheDocument();
+    expect(screen.getByText("Verified")).toBeInTheDocument();
   });
 });

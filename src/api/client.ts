@@ -1,11 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AppSettings,
+  DetectedArchive,
   DoctorSnapshot,
+  ImportRuntimeRequest,
   LogTailResult,
+  OfficialVendorGuide,
   PortConflictReport,
   ProcessDiagnostics,
   ProcessSummary,
+  RecoveryReport,
+  RuntimeMetadata,
+  ValidationReport,
 } from "../types/ipc";
 
 function isTauriRuntime(): boolean {
@@ -64,4 +70,38 @@ export async function restartProcess(processId: string): Promise<ProcessSummary>
 
 export async function clearProcessOutput(processId: string): Promise<void> {
   return invoke<void>("process_clear_output", { processId });
+}
+
+export async function getVendorGuides(): Promise<OfficialVendorGuide[]> {
+  return invoke<OfficialVendorGuide[]>("runtime_get_vendor_guides");
+}
+
+export async function listRuntimes(): Promise<RuntimeMetadata[]> {
+  return invoke<RuntimeMetadata[]>("runtime_list");
+}
+
+export async function detectDownloads(): Promise<DetectedArchive[]> {
+  return invoke<DetectedArchive[]>("runtime_detect_downloads");
+}
+
+export async function importRuntimeArchive(
+  request: ImportRuntimeRequest,
+): Promise<RuntimeMetadata> {
+  return invoke<RuntimeMetadata>("runtime_import_archive", { request });
+}
+
+export async function validateRuntime(runtimeId: string): Promise<ValidationReport> {
+  return invoke<ValidationReport>("runtime_validate", { runtimeId });
+}
+
+export async function removeRuntime(runtimeId: string): Promise<void> {
+  return invoke<void>("runtime_remove", { runtimeId });
+}
+
+export async function recoverInterruptedImports(): Promise<RecoveryReport> {
+  return invoke<RecoveryReport>("runtime_recover_interrupted");
+}
+
+export async function discoverRuntimesFromDisk(): Promise<RuntimeMetadata[]> {
+  return invoke<RuntimeMetadata[]>("runtime_discover_from_disk");
 }

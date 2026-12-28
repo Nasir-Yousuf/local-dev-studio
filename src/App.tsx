@@ -9,6 +9,7 @@ import {
   FileText,
   FolderGit2,
   Globe,
+  Package,
   RefreshCw,
   Server,
   Settings as SettingsIcon,
@@ -18,32 +19,44 @@ import {
 } from "lucide-react";
 import {
   clearProcessOutput,
+  detectDownloads,
+  discoverRuntimesFromDisk,
   getDoctorSnapshot,
   getProcessDiagnostics,
   getSettings,
+  getVendorGuides,
   hasTauriBridge,
+  importRuntimeArchive,
   listProcesses,
+  listRuntimes,
   openApprovedExternalUrl,
   readAppLogTail,
+  recoverInterruptedImports,
+  removeRuntime,
   restartProcess,
   startProcess,
   stopProcess,
   updateSettings,
+  validateRuntime,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
+import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
   ApiError,
   AppSettings,
+  DetectedArchive,
   DoctorSnapshot,
   LogTailResult,
+  OfficialVendorGuide,
   PortConflictReport,
   PrerequisiteState,
   ProcessDiagnostics,
   ProcessSummary,
+  RuntimeMetadata,
 } from "./types/ipc";
 
-type NavSection = "overview" | "processes" | "logs" | "settings";
+type NavSection = "overview" | "runtimes" | "processes" | "logs" | "settings";
 
 interface PendingAction {
   title: string;
@@ -90,6 +103,9 @@ export default function App() {
   const [logs, setLogs] = useState<LogTailResult | null>(null);
   const [processes, setProcesses] = useState<ProcessSummary[]>([]);
   const [selectedProcess, setSelectedProcess] = useState<ProcessDiagnostics | null>(null);
+  const [guides, setGuides] = useState<OfficialVendorGuide[]>([]);
+  const [runtimes, setRuntimes] = useState<RuntimeMetadata[]>([]);
+  const [detectedArchives, setDetectedArchives] = useState<DetectedArchive[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -101,17 +117,23 @@ export default function App() {
     setLoading(true);
     setError(null);
     try {
-      const [doc, cfg, logTail, procList] = await Promise.all([
+      const [doc, cfg, logTail, procList, guideList, rtList, dlList] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
         readAppLogTail(200),
         listProcesses(),
+        getVendorGuides(),
+        listRuntimes(),
+        detectDownloads(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
       setDraftSettings(cfg);
       setLogs(logTail);
       setProcesses(procList);
+      setGuides(guideList);
+      setRuntimes(rtList);
+      setDetectedArchives(dlList);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -214,6 +236,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => setSection("runtimes")}
+            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
+              section === "runtimes"
+                ? "bg-slate-900 text-white dark:bg-sky-600"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Package className="h-3.5 w-3.5" /> Runtimes
+          </button>
+          <button
+            type="button"
             onClick={() => setSection("processes")}
             className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
               section === "processes"
@@ -273,6 +306,7 @@ export default function App() {
         <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
           <h1 className="text-sm font-semibold">
             {section === "overview" && "System Readiness & Port Conflicts"}
+            {section === "runtimes" && "Runtime Infrastructure & Guided Import"}
             {section === "processes" && "Process Supervision & Diagnostics"}
             {section === "logs" && "Structured Application Logs"}
             {section === "settings" && "Application Settings"}
@@ -431,6 +465,69 @@ export default function App() {
                 )}
               </section>
             </>
+          )}
+
+          {section === "runtimes" && (
+            <RuntimeManagerPanel
+              guides={guides}
+              runtimes={runtimes}
+              detected={detectedArchives}
+              busy={loading}
+              onOpenOfficialUrl={requestOpenUrl}
+              onImport={(req) => {
+                setLoading(true);
+                setError(null);
+                setNotice(null);
+                void importRuntimeArchive(req)
+                  .then((meta) => {
+                    setNotice(`Imported '${meta.id}' (${meta.verification_status}).`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onValidate={(id) => {
+                void validateRuntime(id)
+                  .then((report) => {
+                    if (report.valid) {
+                      setNotice(`Runtime '${id}' validation passed.`);
+                    } else {
+                      setError(`Runtime '${id}' issues: ${report.issues.join(" ")}`);
+                    }
+                  })
+                  .catch((e) => setError(formatError(e)));
+              }}
+              onRequestRemove={(meta) => {
+                setPending({
+                  title: `Remove managed runtime '${meta.id}'?`,
+                  description: `Only ${meta.install_dir} will be removed. Your projects, databases, configs, and backups will NOT be affected.`,
+                  confirmLabel: "Remove Runtime",
+                  run: async () => {
+                    await removeRuntime(meta.id);
+                    setNotice(`Removed managed runtime '${meta.id}'.`);
+                    await refreshAll();
+                  },
+                });
+              }}
+              onRecover={() => {
+                void recoverInterruptedImports()
+                  .then((r) => {
+                    setNotice(
+                      `Cleaned ${r.staging_dirs_cleaned} staging dir(s) and marked ${r.interrupted_rows_marked} interrupted row(s).`,
+                    );
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)));
+              }}
+              onRescan={() => {
+                void discoverRuntimesFromDisk()
+                  .then((found) => {
+                    setNotice(`Rediscovered ${found.length} runtime(s) on disk.`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)));
+              }}
+            />
           )}
 
           {section === "processes" && (

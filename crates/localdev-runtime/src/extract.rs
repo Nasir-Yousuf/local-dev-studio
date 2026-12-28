@@ -29,7 +29,7 @@ impl Default for ExtractionLimits {
     fn default() -> Self {
         Self {
             max_files: 15_000,
-            max_total_bytes: 2 * 1024 * 1024 * 1024, // 2 GiB
+            max_total_bytes: 2 * 1024 * 1024 * 1024,  // 2 GiB
             max_single_file_bytes: 512 * 1024 * 1024, // 512 MiB
             max_compression_ratio: 100,
             denied_extensions: HashSet::new(),
@@ -47,7 +47,9 @@ pub struct ExtractionReport {
 /// Validates and normalizes a raw ZIP entry name into safe relative path segments.
 fn sanitize_entry_path(raw_name: &str) -> Result<PathBuf, RuntimeError> {
     if raw_name.is_empty() {
-        return Err(RuntimeError::SecurityViolation("Empty archive entry path.".into()));
+        return Err(RuntimeError::SecurityViolation(
+            "Empty archive entry path.".into(),
+        ));
     }
     if raw_name.contains('\0') {
         return Err(RuntimeError::SecurityViolation(format!(
@@ -288,17 +290,21 @@ pub fn extract_zip_securely(
                 )));
             }
             // Only apply ratio guard once at least 1 MiB is decompressed so tiny text files never false-positive.
-            if file_bytes >= 1024 * 1024 && (file_bytes / compressed_size) > limits.max_compression_ratio {
+            if file_bytes >= 1024 * 1024
+                && (file_bytes / compressed_size) > limits.max_compression_ratio
+            {
                 return Err(RuntimeError::LimitExceeded(format!(
                     "Potential zip bomb detected in '{raw_name}' (ratio > {}:1).",
                     limits.max_compression_ratio
                 )));
             }
 
-            out_file.write_all(&buf[..n]).map_err(|source| RuntimeError::Io {
-                path: target.display().to_string(),
-                source,
-            })?;
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|source| RuntimeError::Io {
+                    path: target.display().to_string(),
+                    source,
+                })?;
         }
 
         out_file.flush().map_err(|source| RuntimeError::Io {
@@ -369,10 +375,12 @@ pub fn stage_single_file(
                 "Single file exceeded max size ({max_bytes} bytes)."
             )));
         }
-        output.write_all(&buf[..n]).map_err(|source| RuntimeError::Io {
-            path: target.display().to_string(),
-            source,
-        })?;
+        output
+            .write_all(&buf[..n])
+            .map_err(|source| RuntimeError::Io {
+                path: target.display().to_string(),
+                source,
+            })?;
     }
     output.flush().map_err(|source| RuntimeError::Io {
         path: target.display().to_string(),

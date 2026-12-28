@@ -17,8 +17,7 @@ use zip::write::SimpleFileOptions;
 
 fn setup_env() -> (tempfile::TempDir, StoragePaths, MetadataDb) {
     let tmp = tempfile::tempdir().unwrap();
-    let paths =
-        StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
+    let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data_root")).unwrap();
     paths.ensure_layout().unwrap();
     let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
     (tmp, paths, db)
@@ -89,7 +88,13 @@ fn imports_valid_verified_zip_validates_and_removes_safely() {
     // Duplicate ID must be refused and preserve existing installation.
     let dup = import_runtime_archive(&paths, &db, &req, &ExtractionLimits::default(), &cancel);
     assert!(matches!(dup, Err(RuntimeError::AlreadyExists(_))));
-    assert!(paths.runtime_php_dir().join("php-8.4.1-nts").join("php.exe").is_file());
+    assert!(
+        paths
+            .runtime_php_dir()
+            .join("php-8.4.1-nts")
+            .join("php.exe")
+            .is_file()
+    );
 
     // Safe removal removes managed runtime and leaves data_root intact.
     remove_managed_runtime(&paths, &db, "php-8.4.1-nts").unwrap();
@@ -164,7 +169,13 @@ fn rejects_checksum_mismatch_even_with_allow_unverified_and_refuses_missing_chec
     bad_hash.expected_checksum = Some("f".repeat(64));
     bad_hash.allow_unverified = true;
     assert!(matches!(
-        import_runtime_archive(&paths, &db, &bad_hash, &ExtractionLimits::default(), &cancel),
+        import_runtime_archive(
+            &paths,
+            &db,
+            &bad_hash,
+            &ExtractionLimits::default(),
+            &cancel
+        ),
         Err(RuntimeError::ChecksumMismatch { .. })
     ));
 
@@ -218,7 +229,10 @@ fn blocks_zip_slip_absolute_ads_reserved_symlinks_and_case_duplicates() {
     type ZipEntry<'a> = (&'a str, &'a [u8], Option<u32>);
     let bad_cases: Vec<(&str, Vec<ZipEntry<'_>>)> = vec![
         ("traversal", vec![("../escape.txt", b"x", None)]),
-        ("nested-traversal", vec![("sub/../../escape.txt", b"x", None)]),
+        (
+            "nested-traversal",
+            vec![("sub/../../escape.txt", b"x", None)],
+        ),
         ("absolute-slash", vec![("/Windows/evil.dll", b"x", None)]),
         ("drive-letter", vec![("C:/evil.dll", b"x", None)]),
         ("ntfs-ads", vec![("file.txt:hidden", b"x", None)]),
@@ -257,13 +271,20 @@ fn blocks_archive_bombs_file_count_and_size_limits() {
         &ExtractionLimits::default(),
         &cancel,
     );
-    assert!(matches!(err, Err(RuntimeError::LimitExceeded(_))), "{err:?}");
+    assert!(
+        matches!(err, Err(RuntimeError::LimitExceeded(_))),
+        "{err:?}"
+    );
 
     // 2. Max files limit.
     let many = tmp.path().join("many.zip");
     write_zip(
         &many,
-        &[("1.txt", b"1", None), ("2.txt", b"2", None), ("3.txt", b"3", None)],
+        &[
+            ("1.txt", b"1", None),
+            ("2.txt", b"2", None),
+            ("3.txt", b"3", None),
+        ],
     );
     let tight = ExtractionLimits {
         max_files: 2,
@@ -274,7 +295,13 @@ fn blocks_archive_bombs_file_count_and_size_limits() {
 
     // 3. Total extracted bytes limit.
     let big = tmp.path().join("big.zip");
-    write_zip(&big, &[("a.bin", b"0123456789", None), ("b.bin", b"0123456789", None)]);
+    write_zip(
+        &big,
+        &[
+            ("a.bin", b"0123456789", None),
+            ("b.bin", b"0123456789", None),
+        ],
+    );
     let tight_bytes = ExtractionLimits {
         max_total_bytes: 15,
         ..Default::default()
@@ -330,7 +357,11 @@ fn recovers_interrupted_imports_and_rediscovers_disk_markers() {
         arch: RuntimeArch::X64,
         os: "windows".into(),
         source: DistributionSource::OfficialGuide,
-        install_dir: paths.runtime_mysql_dir().join("mysql-stuck").display().to_string(),
+        install_dir: paths
+            .runtime_mysql_dir()
+            .join("mysql-stuck")
+            .display()
+            .to_string(),
         import_source_filename: Some("mysql.zip".into()),
         checksum: localdev_runtime::ChecksumInfo {
             algorithm: ChecksumAlgorithm::Sha256,
@@ -503,7 +534,11 @@ fn detects_eligible_downloaded_archives_read_only() {
 
     let found = detect_downloaded_archives(tmp.path());
     assert_eq!(found.len(), 3);
-    assert!(found.iter().any(|f| f.guessed_kind == Some(RuntimeKind::Php)));
+    assert!(
+        found
+            .iter()
+            .any(|f| f.guessed_kind == Some(RuntimeKind::Php))
+    );
     assert!(
         found
             .iter()

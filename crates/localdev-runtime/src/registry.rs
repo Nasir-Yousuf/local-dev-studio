@@ -508,7 +508,9 @@ pub fn detect_downloaded_archives(downloads_dir: &Path) -> Vec<DetectedArchive> 
             && lower.ends_with(".zip")
         {
             Some(RuntimeKind::Apache)
-        } else if lower == "composer.phar" || (lower.starts_with("composer") && lower.ends_with(".phar")) {
+        } else if lower == "composer.phar"
+            || (lower.starts_with("composer") && lower.ends_with(".phar"))
+        {
             Some(RuntimeKind::Composer)
         } else {
             continue;
