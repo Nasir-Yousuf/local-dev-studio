@@ -18,6 +18,171 @@ use crate::model::{
 
 const MAX_OUTPUT_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 4096;
+pub const ALLOWED_STABILITIES: &[&str] = &["stable", "RC", "beta", "alpha", "dev"];
+
+fn normalize_for_boundary_check(path: &Path) -> String {
+    let raw = strip_verbatim_path(path).display().to_string();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    }
+}
+
+fn is_path_within(candidate: &str, root: &str) -> bool {
+    let root_norm = root.trim_end_matches('\\');
+    candidate == root_norm
+        || candidate
+            .strip_prefix(root_norm)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Validates Composer stability allow-list (`stable`, `RC`, `beta`, `alpha`, `dev`).
+pub fn validate_stability(stability: &str) -> Result<String, ComposerError> {
+    let trimmed = stability.trim();
+    if trimmed.is_empty() {
+        return Err(ComposerError::Validation(
+            "Stability value cannot be empty.".into(),
+        ));
+    }
+    if trimmed.eq_ignore_ascii_case("rc") {
+        return Ok("RC".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if ALLOWED_STABILITIES.contains(&lower.as_str()) {
+        Ok(lower)
+    } else {
+        Err(ComposerError::Validation(format!(
+            "Unsupported stability '{stability}'. Allowed: stable, RC, beta, alpha, dev."
+        )))
+    }
+}
+
+/// Strictly validates a standalone version constraint passed to `composer create-project`.
+pub fn validate_version_constraint(version: &str) -> Result<String, ComposerError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('-')
+        || !trimmed.chars().all(|ch| {
+            ch.is_ascii_alphanumeric()
+                || matches!(
+                    ch,
+                    '.' | '-' | '^' | '~' | '*' | '<' | '>' | '=' | '|' | ','
+                )
+        })
+    {
+        return Err(ComposerError::Validation(format!(
+            "Invalid version constraint: '{version}'."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates a target directory for `composer create-project`:
+/// - Must be an absolute path without `..` traversal or null bytes
+/// - Must not be a drive root or protected OS directory (`Windows`, `Program Files`, `ProgramData`)
+/// - Must not be inside LocalDev Studio's internal Data Root when supplied
+/// - If it already exists, it must be a **strictly empty** directory (never overwrites files!)
+pub fn validate_create_project_target(
+    target: &Path,
+    data_root: Option<&Path>,
+) -> Result<PathBuf, ComposerError> {
+    let raw = target.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(ComposerError::UnsafeProjectDir(
+            "Target directory path is empty or contains invalid characters.".into(),
+        ));
+    }
+    if !target.is_absolute() {
+        return Err(ComposerError::UnsafeProjectDir(format!(
+            "Target directory must be an absolute path: {}",
+            target.display()
+        )));
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ComposerError::UnsafeProjectDir(format!(
+            "Target directory cannot contain parent traversal ('..'): {}",
+            target.display()
+        )));
+    }
+
+    // Resolve against the deepest existing ancestor so symlinks/junctions cannot bypass boundaries.
+    let mut probe = target.to_path_buf();
+    let mut missing_tail = Vec::new();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            return Err(ComposerError::UnsafeProjectDir(format!(
+                "Target directory root does not exist: {}",
+                target.display()
+            )));
+        };
+        missing_tail.push(name.to_os_string());
+        if !probe.pop() {
+            return Err(ComposerError::UnsafeProjectDir(format!(
+                "Target directory root does not exist: {}",
+                target.display()
+            )));
+        }
+    }
+    let mut resolved = probe.canonicalize().map_err(|source| ComposerError::Io {
+        path: probe.display().to_string(),
+        source,
+    })?;
+    for seg in missing_tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+
+    let lower = normalize_for_boundary_check(&resolved);
+    if lower.len() <= 3
+        || is_path_within(&lower, r"c:\windows")
+        || is_path_within(&lower, r"c:\program files")
+        || is_path_within(&lower, r"c:\program files (x86)")
+        || is_path_within(&lower, r"c:\programdata")
+        || lower == r"c:\users"
+    {
+        return Err(ComposerError::UnsafeProjectDir(format!(
+            "Refused to create project inside protected system directory: {}",
+            target.display()
+        )));
+    }
+
+    if let Some(root) = data_root {
+        let root_resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root_lower = normalize_for_boundary_check(&root_resolved);
+        if is_path_within(&lower, &root_lower) {
+            return Err(ComposerError::UnsafeProjectDir(format!(
+                "Refused to create project inside LocalDev Studio's internal Data Root: {}",
+                target.display()
+            )));
+        }
+    }
+
+    if target.exists() {
+        if !target.is_dir() {
+            return Err(ComposerError::UnsafeProjectDir(format!(
+                "Target path exists and is not a directory: {}",
+                target.display()
+            )));
+        }
+        let mut entries = std::fs::read_dir(target).map_err(|source| ComposerError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        if entries.next().is_some() {
+            return Err(ComposerError::UnsafeProjectDir(format!(
+                "Refused to run create-project in non-empty directory (existing files are never overwritten): {}",
+                target.display()
+            )));
+        }
+    }
+
+    Ok(strip_verbatim_path(&resolved))
+}
 
 /// Strictly validates a Composer package specification (`vendor/package` or `vendor/package:^1.0`).
 /// Rejects flag injection (leading `-`), shell metacharacters, whitespace, and null bytes.
@@ -180,6 +345,40 @@ pub fn build_composer_args(
             args.push(pkg);
             "remove"
         }
+        ComposerAction::CreateProject {
+            package,
+            target_dir,
+            version,
+            stability,
+            prefer_dist,
+        } => {
+            let pkg = validate_package_spec(package)?;
+            if version.is_some() && pkg.contains(':') {
+                return Err(ComposerError::Validation(
+                    "Do not include a version suffix in package when a separate version constraint is provided."
+                        .into(),
+                ));
+            }
+            let validated_target = validate_create_project_target(Path::new(target_dir), None)?;
+            args.push("create-project".into());
+            if *prefer_dist {
+                args.push("--prefer-dist".into());
+            }
+            if let Some(stab) = stability
+                && !stab.trim().is_empty()
+            {
+                let norm = validate_stability(stab)?;
+                args.push(format!("--stability={norm}"));
+            }
+            args.push(pkg);
+            args.push(validated_target.display().to_string());
+            if let Some(ver) = version
+                && !ver.trim().is_empty()
+            {
+                args.push(validate_version_constraint(ver)?);
+            }
+            "create-project"
+        }
         ComposerAction::DumpAutoload { optimize } => {
             args.push("dump-autoload".into());
             if *optimize {
@@ -254,7 +453,34 @@ pub async fn run_composer_action(
     redactor: &SecretRedactor,
     cancel: &CancellationToken,
 ) -> Result<ComposerExecutionResult, ComposerError> {
-    let validated_wd = if action.requires_project_dir() {
+    run_composer_action_with_root(
+        ctx,
+        cfg,
+        action,
+        working_dir,
+        None,
+        timeout,
+        redactor,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_composer_action_with_root(
+    ctx: &ComposerExecutionContext,
+    cfg: &ComposerConfigSettings,
+    action: &ComposerAction,
+    working_dir: Option<&Path>,
+    data_root: Option<&Path>,
+    timeout: Duration,
+    redactor: &SecretRedactor,
+    cancel: &CancellationToken,
+) -> Result<ComposerExecutionResult, ComposerError> {
+    let validated_wd = if let ComposerAction::CreateProject { target_dir, .. } = action {
+        let _ = validate_create_project_target(Path::new(target_dir), data_root)?;
+        None
+    } else if action.requires_project_dir() {
         let dir = working_dir.ok_or_else(|| {
             ComposerError::Validation(
                 "An explicit project directory containing composer.json is required.".into(),

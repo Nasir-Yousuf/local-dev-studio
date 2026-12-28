@@ -54,6 +54,10 @@ pub struct ComposerExecutionContext {
     pub composer_cache_dir: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Curated, typed Composer commands — zero unrestricted shell strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -81,6 +85,16 @@ pub enum ComposerAction {
         #[serde(default)]
         dev: bool,
     },
+    CreateProject {
+        package: String,
+        target_dir: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        stability: Option<String>,
+        #[serde(default = "default_true")]
+        prefer_dist: bool,
+    },
     DumpAutoload {
         #[serde(default)]
         optimize: bool,
@@ -97,6 +111,7 @@ impl ComposerAction {
                 | ComposerAction::Update { dry_run: false }
                 | ComposerAction::Require { .. }
                 | ComposerAction::Remove { .. }
+                | ComposerAction::CreateProject { .. }
                 | ComposerAction::DumpAutoload { .. }
         )
     }
@@ -105,7 +120,10 @@ impl ComposerAction {
     pub fn requires_project_dir(&self) -> bool {
         !matches!(
             self,
-            ComposerAction::Version | ComposerAction::Diagnose | ComposerAction::ClearCache
+            ComposerAction::Version
+                | ComposerAction::Diagnose
+                | ComposerAction::ClearCache
+                | ComposerAction::CreateProject { .. }
         )
     }
 }

@@ -8,9 +8,10 @@ use localdev_composer::{
     InstallComposerRequest, build_composer_args, build_composer_env, build_execution_context,
     detect_external_composers, install_composer_from_phar, is_newer_version,
     parse_composer_version, probe_composer_with_php, read_managed_composer_config,
-    run_composer_action, set_default_composer, validate_package_spec, validate_phar_file,
-    validate_project_dir, verify_composer_sha384, verify_composer_signature,
-    write_managed_composer_config,
+    run_composer_action, run_composer_action_with_root, set_default_composer,
+    validate_create_project_target, validate_package_spec, validate_phar_file,
+    validate_project_dir, validate_stability, validate_version_constraint, verify_composer_sha384,
+    verify_composer_signature, write_managed_composer_config,
 };
 use localdev_core::{MetadataDb, RuntimeDbRow, SecretRedactor, StoragePaths};
 use localdev_php::{PhpCliSelection, set_default_cli_php};
@@ -781,4 +782,212 @@ echo 'GENERATED';
     let bad_res =
         verify_composer_signature(Some(&php_exe), None, &phar, Some(&sig_bad), Some(&pub_pem));
     assert!(matches!(bad_res, Err(ComposerError::SignatureInvalid(_))));
+}
+
+#[test]
+fn create_project_validation_blocks_unsafe_targets_and_bad_options() {
+    let (tmp, paths, _) = setup_env();
+
+    // Valid new directory outside DataRoot passes.
+    let ok_new = tmp.path().join("projects").join("fresh-app");
+    fs::create_dir_all(tmp.path().join("projects")).unwrap();
+    let resolved = validate_create_project_target(&ok_new, Some(paths.data_root())).unwrap();
+    assert!(resolved.ends_with("fresh-app"));
+
+    // Existing empty directory passes.
+    let ok_empty = tmp.path().join("projects").join("empty-app");
+    fs::create_dir_all(&ok_empty).unwrap();
+    assert!(validate_create_project_target(&ok_empty, Some(paths.data_root())).is_ok());
+
+    // Existing non-empty directory MUST be refused (never overwrite files!).
+    let non_empty = tmp.path().join("projects").join("existing-app");
+    fs::create_dir_all(&non_empty).unwrap();
+    fs::write(non_empty.join("index.php"), "<?php echo 'keep me';").unwrap();
+    assert!(matches!(
+        validate_create_project_target(&non_empty, Some(paths.data_root())),
+        Err(ComposerError::UnsafeProjectDir(msg)) if msg.contains("non-empty")
+    ));
+    assert_eq!(
+        fs::read_to_string(non_empty.join("index.php")).unwrap(),
+        "<?php echo 'keep me';"
+    );
+
+    // File path (not directory) refused.
+    let file_target = non_empty.join("index.php");
+    assert!(matches!(
+        validate_create_project_target(&file_target, Some(paths.data_root())),
+        Err(ComposerError::UnsafeProjectDir(_))
+    ));
+
+    // Inside DataRoot refused.
+    let in_data = paths.data_root().join("runtimes").join("bad-proj");
+    assert!(matches!(
+        validate_create_project_target(&in_data, Some(paths.data_root())),
+        Err(ComposerError::UnsafeProjectDir(msg)) if msg.contains("Data Root")
+    ));
+
+    // Drive roots, system dirs, relative paths, and parent traversal refused.
+    for bad in [
+        Path::new(r"C:\"),
+        Path::new(r"C:\Windows\System32\proj"),
+        Path::new(r"C:\Program Files\proj"),
+        Path::new(r"C:\ProgramData\proj"),
+        Path::new("relative/proj"),
+    ] {
+        assert!(
+            matches!(
+                validate_create_project_target(bad, Some(paths.data_root())),
+                Err(ComposerError::UnsafeProjectDir(_))
+            ),
+            "Expected UnsafeProjectDir for {}",
+            bad.display()
+        );
+    }
+    let traversal = tmp.path().join("projects").join("..").join("escape");
+    assert!(matches!(
+        validate_create_project_target(&traversal, Some(paths.data_root())),
+        Err(ComposerError::UnsafeProjectDir(_))
+    ));
+
+    // Stability & version constraint allow-lists.
+    assert_eq!(validate_stability("stable").unwrap(), "stable");
+    assert_eq!(validate_stability("rc").unwrap(), "RC");
+    assert_eq!(validate_stability("beta").unwrap(), "beta");
+    assert_eq!(validate_stability("alpha").unwrap(), "alpha");
+    assert_eq!(validate_stability("dev").unwrap(), "dev");
+    assert!(validate_stability("nightly").is_err());
+    assert!(validate_stability("stable;calc").is_err());
+
+    assert_eq!(validate_version_constraint("^12.0").unwrap(), "^12.0");
+    assert_eq!(validate_version_constraint("11.*").unwrap(), "11.*");
+    assert!(validate_version_constraint("--prefer-source").is_err());
+    assert!(validate_version_constraint("^12.0 && whoami").is_err());
+
+    // Direct argv builder emits safe, shell-free arguments.
+    let ctx = ComposerExecutionContext {
+        php_runtime_id: "php-8.4".into(),
+        php_exe: r"C:\LocalDev\runtimes\php\php-8.4\php.exe".into(),
+        php_ini: None,
+        php_version: "8.4.0".into(),
+        composer_id: "comp-2.10".into(),
+        composer_phar: r"C:\LocalDev\runtimes\composer\comp-2.10\composer.phar".into(),
+        composer_version: "2.10.3".into(),
+        composer_home: r"C:\LocalDev\config\composer".into(),
+        composer_cache_dir: r"C:\LocalDev\cache\composer".into(),
+    };
+    let action = ComposerAction::CreateProject {
+        package: "laravel/laravel".into(),
+        target_dir: ok_new.display().to_string(),
+        version: Some("^12.0".into()),
+        stability: Some("rc".into()),
+        prefer_dist: true,
+    };
+    assert!(action.is_project_modifying());
+    assert!(!action.requires_project_dir());
+    let (label, args) = build_composer_args(&ctx, &action).unwrap();
+    assert_eq!(label, "create-project");
+    assert_eq!(args[1], "create-project");
+    assert_eq!(args[2], "--prefer-dist");
+    assert_eq!(args[3], "--stability=RC");
+    assert_eq!(args[4], "laravel/laravel");
+    assert_eq!(args[6], "^12.0");
+    assert!(args.contains(&"--no-interaction".to_string()));
+    assert!(args.contains(&"--no-ansi".to_string()));
+
+    // Double version specification (both package:^11 and version:^12) rejected.
+    let double_ver = ComposerAction::CreateProject {
+        package: "laravel/laravel:^11.0".into(),
+        target_dir: ok_new.display().to_string(),
+        version: Some("^12.0".into()),
+        stability: None,
+        prefer_dist: true,
+    };
+    assert!(build_composer_args(&ctx, &double_ver).is_err());
+}
+
+#[tokio::test]
+async fn real_composer_create_project_guards_existing_files_and_data_root() {
+    let php_exes = find_host_php_exes();
+    let phars = find_host_composer_phars();
+    if php_exes.is_empty() || phars.is_empty() {
+        eprintln!("No host PHP or Composer PHAR found; skipping create-project test.");
+        return;
+    }
+
+    let (tmp, paths, db) = setup_env();
+    register_readonly_php_row(&db, "host-php-cp", &php_exes[0]);
+    let php_ctx = set_default_cli_php(&paths, &db, Some("host-php-cp"))
+        .unwrap()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (digest, _) = verify_composer_sha384(&phars[0], None, &cancel).unwrap();
+    let req = InstallComposerRequest {
+        id: "comp-cp".into(),
+        phar_path: phars[0].display().to_string(),
+        expected_sha384: Some(digest.actual),
+        signature_path: None,
+        public_key_path: None,
+        allow_unverified: false,
+        notes: None,
+    };
+    install_composer_from_phar(&paths, &db, &php_ctx, &req, &cancel).unwrap();
+    set_default_composer(&paths, &db, Some("comp-cp")).unwrap();
+    let exec_ctx = build_execution_context(&paths, &db, None, None).unwrap();
+    let cfg = ComposerConfigSettings::default();
+    let redactor = SecretRedactor::new();
+
+    // Non-empty project dir is rejected BEFORE spawning composer.phar.
+    let existing = tmp.path().join("existing-user-project");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("important.txt"), "do not touch").unwrap();
+    let refused_non_empty = run_composer_action_with_root(
+        &exec_ctx,
+        &cfg,
+        &ComposerAction::CreateProject {
+            package: "laravel/laravel".into(),
+            target_dir: existing.display().to_string(),
+            version: None,
+            stability: None,
+            prefer_dist: true,
+        },
+        None,
+        Some(paths.data_root()),
+        Duration::from_secs(10),
+        &redactor,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(
+        refused_non_empty,
+        Err(ComposerError::UnsafeProjectDir(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(existing.join("important.txt")).unwrap(),
+        "do not touch"
+    );
+
+    // Target inside DataRoot is rejected BEFORE spawning composer.phar.
+    let inside_root = paths.data_root().join("config").join("sneaky");
+    let refused_data_root = run_composer_action_with_root(
+        &exec_ctx,
+        &cfg,
+        &ComposerAction::CreateProject {
+            package: "laravel/laravel".into(),
+            target_dir: inside_root.display().to_string(),
+            version: None,
+            stability: None,
+            prefer_dist: true,
+        },
+        None,
+        Some(paths.data_root()),
+        Duration::from_secs(10),
+        &redactor,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(
+        refused_data_root,
+        Err(ComposerError::UnsafeProjectDir(_))
+    ));
+    assert!(!inside_root.exists());
 }
