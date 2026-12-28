@@ -2133,6 +2133,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "localdev-laravel"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "localdev-apache",
+ "localdev-composer",
+ "localdev-core",
+ "localdev-mysql",
+ "localdev-php",
+ "localdev-win",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "localdev-mysql"
 version = "0.1.0"
 dependencies = [
