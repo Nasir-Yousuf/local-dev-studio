@@ -15,8 +15,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetProcessTimes, OpenEventW, OpenProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, SetEvent,
-    SYNCHRONIZATION_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 
 /// Prevents spawned background processes from flashing a visible console window.
@@ -80,7 +80,8 @@ fn read_identity_from_handle(handle: HANDLE, pid: u32) -> Result<ProcessIdentity
     let mut kernel = creation;
     let mut user = creation;
 
-    let ok_times = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    let ok_times =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
     if ok_times == 0 {
         return Err(CoreError::Io {
             path: format!("PID {pid} (GetProcessTimes)"),

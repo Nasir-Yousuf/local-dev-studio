@@ -1952,6 +1952,7 @@ name = "localdev-studio"
 version = "0.1.0"
 dependencies = [
  "localdev-core",
+ "localdev-process",
  "localdev-win",
  "serde",
  "serde_json",

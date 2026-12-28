@@ -38,10 +38,7 @@ fn main() {
             }
         }
         "crash" => {
-            let code: i32 = args
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(42);
+            let code: i32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(42);
             eprintln!("crashing-with-{code}");
             let _ = io::stderr().flush();
             std::thread::sleep(Duration::from_millis(40));

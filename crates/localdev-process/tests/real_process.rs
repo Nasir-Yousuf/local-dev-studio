@@ -43,7 +43,8 @@ async fn starts_captures_redacted_output_and_stops_gracefully() {
 
     let mut spec = ProcessSpec::new("echo-test", "Echo Fixture", fixture_exe());
     spec.args = vec!["echo-quit".into()];
-    spec.env.insert("DB_PASSWORD".into(), "CANARY_PROC_SECRET_99".into());
+    spec.env
+        .insert("DB_PASSWORD".into(), "CANARY_PROC_SECRET_99".into());
     spec.shutdown_strategy = ShutdownStrategy::StdinLine {
         line: "quit".into(),
     };
@@ -63,8 +64,16 @@ async fn starts_captures_redacted_output_and_stops_gracefully() {
     assert!(stopped.shutdown_duration_ms.is_some());
 
     let diag = mgr.diagnostics("echo-test").await.unwrap();
-    assert!(diag.stdout_lines.iter().any(|l| l.contains("fixture-ready")));
-    assert!(diag.stderr_lines.iter().any(|l| l.contains("fixture-stderr-ok")));
+    assert!(
+        diag.stdout_lines
+            .iter()
+            .any(|l| l.contains("fixture-ready"))
+    );
+    assert!(
+        diag.stderr_lines
+            .iter()
+            .any(|l| l.contains("fixture-stderr-ok"))
+    );
     assert!(
         !diag
             .stdout_lines
@@ -199,14 +208,26 @@ async fn tcp_health_check_transitions_healthy_on_live_port_and_restarts() {
     mgr.start("tcp-health").await.unwrap();
 
     assert!(
-        wait_for_state(&mgr, "tcp-health", ProcessState::Healthy, Duration::from_secs(4)).await,
+        wait_for_state(
+            &mgr,
+            "tcp-health",
+            ProcessState::Healthy,
+            Duration::from_secs(4)
+        )
+        .await,
         "expected TCP worker to become Healthy"
     );
 
     let restarted = mgr.restart("tcp-health").await.unwrap();
     assert_eq!(restarted.state, ProcessState::Running);
     assert!(
-        wait_for_state(&mgr, "tcp-health", ProcessState::Healthy, Duration::from_secs(4)).await,
+        wait_for_state(
+            &mgr,
+            "tcp-health",
+            ProcessState::Healthy,
+            Duration::from_secs(4)
+        )
+        .await,
         "expected restarted TCP worker to become Healthy again"
     );
 
@@ -235,10 +256,19 @@ async fn failing_tcp_health_check_transitions_running_to_degraded() {
     mgr.start("tcp-degraded").await.unwrap();
 
     assert!(
-        wait_for_state(&mgr, "tcp-degraded", ProcessState::Degraded, Duration::from_secs(5)).await,
+        wait_for_state(
+            &mgr,
+            "tcp-degraded",
+            ProcessState::Degraded,
+            Duration::from_secs(5)
+        )
+        .await,
         "expected process with unreachable TCP probe to become Degraded"
     );
-    assert_eq!(mgr.stop("tcp-degraded").await.unwrap().state, ProcessState::Stopped);
+    assert_eq!(
+        mgr.stop("tcp-degraded").await.unwrap().state,
+        ProcessState::Stopped
+    );
 }
 
 #[tokio::test]
@@ -262,10 +292,19 @@ async fn http_health_check_transitions_running_to_healthy() {
     mgr.start("http-health").await.unwrap();
 
     assert!(
-        wait_for_state(&mgr, "http-health", ProcessState::Healthy, Duration::from_secs(4)).await,
+        wait_for_state(
+            &mgr,
+            "http-health",
+            ProcessState::Healthy,
+            Duration::from_secs(4)
+        )
+        .await,
         "expected HTTP worker to become Healthy"
     );
-    assert_eq!(mgr.stop("http-health").await.unwrap().state, ProcessState::Stopped);
+    assert_eq!(
+        mgr.stop("http-health").await.unwrap().state,
+        ProcessState::Stopped
+    );
 }
 
 #[tokio::test]
@@ -310,7 +349,10 @@ async fn job_object_cleans_up_grandchild_process_on_stop() {
         {
             break pid;
         }
-        assert!(tokio::time::Instant::now() < deadline, "grandchild pid not emitted");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "grandchild pid not emitted"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
@@ -325,7 +367,10 @@ async fn job_object_cleans_up_grandchild_process_on_stop() {
     let stopped = mgr.stop("grandchild").await.unwrap();
     assert_eq!(stopped.state, ProcessState::Stopped);
     tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(!is_pid_alive(grandchild_id.pid), "grandchild process should be terminated by job");
+    assert!(
+        !is_pid_alive(grandchild_id.pid),
+        "grandchild process should be terminated by job"
+    );
 }
 
 #[tokio::test]
