@@ -1,0 +1,54 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Vite / Frontend
+/node_modules/
+/dist/
+/dist-ssr/
+*.local
+
+# Tauri generated / bundler outputs
+/src-tauri/target/
+/src-tauri/gen/schemas/
+
+# LocalDev Studio secrets, metadata, databases, logs, and runtime data
+*.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.cnf
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+*.bak
+*.tmp
+
+# Never commit third-party runtime binaries or user projects
+/runtimes/
+/data/
+/projects/
+/backups/
+/cache/
+/logs/
+*.zip
+*.tar.gz
+*.msi
+*.exe
+
+# IDE / OS noise
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Keep local scratch notes untracked
+README.MD.txt
