@@ -153,7 +153,7 @@ localdev-studio/
 │   ├── localdev-php/                 # Read-only external & managed PHP probing, NTS/TS & PE DLL checks, line-preserving php.ini backup/rollback, reversible CLI selection (Composer contract)
 │   ├── localdev-apache/              # Config generator, mod_fcgid wiring, httpd -t, Win32 event stop/restart, error parser
 │   ├── localdev-mysql/               # Safe init, my.ini, mysqladmin stop, real ping, DB/user admin, mysqldump backup/restore
-│   ├── localdev-composer/            # PHAR installer/verifier, safe typed runner
+│   ├── localdev-composer/            # PHAR validation, SHA-384 + optional OpenSSL .sig verification, isolated install, explicit-PHP execution engine, safe managed config
 │   ├── localdev-laravel/             # Scaffold, .env preserving editor, artisan typed runner, dev server wrapper
 │   ├── localdev-domains/             # Domain validation, hosts file parser/diff/managed-block builder, helper invocation
 │   └── localdev-helper/              # Standalone elevated binary (ONLY hosts block apply/remove + DNS flush)
