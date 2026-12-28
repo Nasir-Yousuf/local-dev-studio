@@ -5,6 +5,7 @@ pub mod fastcgi;
 pub mod logs;
 pub mod model;
 pub mod supervision;
+pub mod vhost;
 
 pub use config::{
     apply_managed_apache_config, ensure_default_web_assets, managed_fcgid_conf_path,
@@ -32,4 +33,9 @@ pub use model::{
 pub use supervision::{
     APACHE_PROCESS_ID, build_apache_process_spec, map_process_state, reload_managed_apache,
     set_default_apache, start_managed_apache,
+};
+pub use vhost::{
+    VirtualHostApplyResult, VirtualHostSpec, list_virtual_hosts, remove_virtual_host,
+    render_vhost_conf, set_virtual_host_enabled, upsert_virtual_host, validate_server_name,
+    validate_vhost_id, vhost_conf_path,
 };

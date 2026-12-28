@@ -157,6 +157,18 @@ pub struct BackupDbRow {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualHostDbRow {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub domain: String,
+    pub document_root: String,
+    pub php_runtime_id: Option<String>,
+    pub enabled: bool,
+    pub config_path: String,
+    pub hosts_synced: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TaskStatus {
@@ -681,6 +693,93 @@ impl MetadataDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn upsert_virtual_host(&self, row: &VirtualHostDbRow) -> Result<(), CoreError> {
+        self.conn.execute(
+            "INSERT INTO virtual_hosts (
+                id, project_id, domain, document_root, php_runtime_id,
+                enabled, config_path, hosts_synced
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
+                domain = excluded.domain,
+                document_root = excluded.document_root,
+                php_runtime_id = excluded.php_runtime_id,
+                enabled = excluded.enabled,
+                config_path = excluded.config_path,
+                hosts_synced = excluded.hosts_synced",
+            params![
+                row.id,
+                row.project_id,
+                row.domain,
+                row.document_root,
+                row.php_runtime_id,
+                row.enabled as i64,
+                row.config_path,
+                row.hosts_synced as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_virtual_host(&self, id: &str) -> Result<Option<VirtualHostDbRow>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, project_id, domain, document_root, php_runtime_id,
+                        enabled, config_path, hosts_synced
+                 FROM virtual_hosts WHERE id = ?1",
+                params![id],
+                |row| {
+                    let enabled: i64 = row.get(5)?;
+                    let hosts_synced: i64 = row.get(7)?;
+                    Ok(VirtualHostDbRow {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        domain: row.get(2)?,
+                        document_root: row.get(3)?,
+                        php_runtime_id: row.get(4)?,
+                        enabled: enabled != 0,
+                        config_path: row.get(6)?,
+                        hosts_synced: hosts_synced != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn list_virtual_hosts(&self) -> Result<Vec<VirtualHostDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_id, domain, document_root, php_runtime_id,
+                    enabled, config_path, hosts_synced
+             FROM virtual_hosts ORDER BY domain ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let enabled: i64 = row.get(5)?;
+            let hosts_synced: i64 = row.get(7)?;
+            Ok(VirtualHostDbRow {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                domain: row.get(2)?,
+                document_root: row.get(3)?,
+                php_runtime_id: row.get(4)?,
+                enabled: enabled != 0,
+                config_path: row.get(6)?,
+                hosts_synced: hosts_synced != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_virtual_host(&self, id: &str) -> Result<(), CoreError> {
+        self.conn
+            .execute("DELETE FROM virtual_hosts WHERE id = ?1", params![id])?;
+        Ok(())
     }
 }
 
