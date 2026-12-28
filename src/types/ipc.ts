@@ -496,6 +496,101 @@ export interface StackStatus {
   recovery_outcomes: RecoveryOutcome[];
 }
 
+export type DomainState =
+  | "Draft"
+  | "VhostOnly"
+  | "Active"
+  | "Disabled"
+  | "Conflict"
+  | "Drifted"
+  | "Error";
+
+export interface HostsEntry {
+  ip: string;
+  domain: string;
+}
+
+export interface HostsConflict {
+  domain: string;
+  existing_ip: string;
+  line_number: number;
+  kind: "external_loopback" | "external_non_loopback";
+  detail: string;
+}
+
+export interface HostsDiffLine {
+  kind: "add" | "remove" | "context";
+  text: string;
+}
+
+export interface HostsDiffPreview {
+  has_changes: boolean;
+  expected_hosts_sha256: string;
+  candidate_hosts_sha256: string;
+  current_managed_entries: HostsEntry[];
+  desired_managed_entries: HostsEntry[];
+  added: HostsEntry[];
+  removed: HostsEntry[];
+  conflicts: HostsConflict[];
+  diff_lines: HostsDiffLine[];
+  can_apply: boolean;
+}
+
+export interface DomainStatusView {
+  id: string;
+  project_id: string | null;
+  domain: string;
+  document_root: string;
+  php_runtime_id: string | null;
+  vhost_enabled: boolean;
+  config_path: string;
+  include_ipv6: boolean;
+  hosts_synced: boolean;
+  desired_hosts_sync: boolean;
+  effective_port: number;
+  effective_url: string;
+  state: DomainState;
+  state_detail: string;
+  last_synced_at: string | null;
+}
+
+export interface DomainCheckResult {
+  domain: string;
+  port: number;
+  resolves: boolean;
+  resolved_ips: string[];
+  is_loopback_only: boolean;
+  http_status_code: number | null;
+  detail: string;
+}
+
+export interface HelperResponse {
+  ok: boolean;
+  exit_code: number;
+  previous_hosts_sha256: string | null;
+  new_hosts_sha256: string | null;
+  entry_count: number;
+  dns_flushed: boolean;
+  message: string;
+}
+
+export interface HostsBackupRow {
+  id: string;
+  kind: string;
+  target_id: string;
+  file_path: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+  notes: string | null;
+}
+
+export interface HostsApplyResult {
+  helper: HelperResponse;
+  backup: HostsBackupRow;
+  new_hosts_sha256: string | null;
+}
+
 export type ApacheState =
   | "NotInstalled"
   | "DetectedExternal"

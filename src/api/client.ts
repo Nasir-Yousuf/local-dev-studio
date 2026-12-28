@@ -18,8 +18,14 @@ import type {
   DatabaseInfo,
   DetectedArchive,
   DoctorSnapshot,
+  DomainCheckResult,
+  DomainStatusView,
   ExtensionToggle,
   FastCgiValidationReport,
+  HostsApplyResult,
+  HostsBackupRow,
+  HostsDiffPreview,
+  HostsEntry,
   ImportRuntimeRequest,
   IniUpdateResult,
   InstallComposerRequest,
@@ -469,4 +475,57 @@ export async function quitAppWithMode(
   mode: "stop_all" | "leave_running",
 ): Promise<StackOperationReport | null> {
   return invoke<StackOperationReport | null>("app_quit_with_mode", { mode });
+}
+
+export async function listDomains(): Promise<DomainStatusView[]> {
+  return invoke<DomainStatusView[]>("domain_list");
+}
+
+export async function previewHostsDiff(
+  desiredEntries: HostsEntry[] | null = null,
+): Promise<HostsDiffPreview> {
+  return invoke<HostsDiffPreview>("domain_preview_hosts_diff", { desiredEntries });
+}
+
+export async function previewHostsBackupRestore(backupId: string): Promise<HostsDiffPreview> {
+  return invoke<HostsDiffPreview>("domain_preview_backup_restore", { backupId });
+}
+
+export async function applyHostsDiff(
+  expectedHostsSha256: string,
+  entries: HostsEntry[],
+  confirmed: boolean,
+): Promise<HostsApplyResult> {
+  return invoke<HostsApplyResult>("domain_apply_hosts_diff", {
+    request: {
+      expected_hosts_sha256: expectedHostsSha256,
+      entries,
+      confirmed,
+    },
+  });
+}
+
+export async function removeManagedHosts(
+  expectedHostsSha256: string,
+  confirmed: boolean,
+): Promise<HostsApplyResult> {
+  return invoke<HostsApplyResult>("domain_remove_managed_hosts", {
+    expectedHostsSha256,
+    confirmed,
+  });
+}
+
+export async function listHostsBackups(): Promise<HostsBackupRow[]> {
+  return invoke<HostsBackupRow[]>("domain_list_hosts_backups");
+}
+
+export async function checkDomainResolution(id: string): Promise<DomainCheckResult> {
+  return invoke<DomainCheckResult>("domain_check_resolution", { id });
+}
+
+export async function setDomainIpv6(
+  id: string,
+  includeIpv6: boolean,
+): Promise<VirtualHostDbRow> {
+  return invoke<VirtualHostDbRow>("domain_set_ipv6", { id, includeIpv6 });
 }

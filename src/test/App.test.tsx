@@ -9,6 +9,7 @@ import {
 import { ApacheManagerSection } from "../features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "../features/runtimes/ComposerManagerSection";
 import { MysqlManagerSection } from "../features/runtimes/MysqlManagerSection";
+import { DomainsPanel } from "../features/domains/DomainsPanel";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
 import type {
@@ -566,5 +567,108 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Detected MariaDB/i)).toBeInTheDocument();
+  });
+
+  it("renders DomainsPanel and requires explicit UAC checkbox before applying hosts diff", () => {
+    const onConfirm = vi.fn();
+    render(
+      <DomainsPanel
+        domains={[
+          {
+            id: "myapp",
+            project_id: null,
+            domain: "myapp.test",
+            document_root: "C:\\projects\\myapp\\public",
+            php_runtime_id: "php-8.4.29-nts",
+            vhost_enabled: true,
+            config_path: "C:\\LocalDev\\config\\apache\\vhosts\\myapp.conf",
+            include_ipv6: false,
+            hosts_synced: false,
+            desired_hosts_sync: false,
+            effective_port: 8080,
+            effective_url: "http://myapp.test:8080/",
+            state: "VhostOnly",
+            state_detail: "Apache VirtualHost ready (not yet added to Windows hosts).",
+            last_synced_at: null,
+          },
+        ]}
+        backups={[]}
+        diffPreview={{
+          has_changes: true,
+          expected_hosts_sha256: "a".repeat(64),
+          candidate_hosts_sha256: "b".repeat(64),
+          current_managed_entries: [],
+          desired_managed_entries: [{ ip: "127.0.0.1", domain: "myapp.test" }],
+          added: [{ ip: "127.0.0.1", domain: "myapp.test" }],
+          removed: [],
+          conflicts: [],
+          diff_lines: [{ kind: "add", text: "127.0.0.1 myapp.test" }],
+          can_apply: true,
+        }}
+        diffMode="apply"
+        checkResults={{}}
+        busy={false}
+        onPreviewSync={vi.fn()}
+        onPreviewRemoveAll={vi.fn()}
+        onPreviewRestoreBackup={vi.fn()}
+        onConfirmApplyDiff={onConfirm}
+        onCloseDiff={vi.fn()}
+        onCheckResolution={vi.fn()}
+        onToggleIpv6={vi.fn()}
+        onToggleVhost={vi.fn()}
+        onRequestRemoveDomain={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("myapp.test")).toBeInTheDocument();
+    expect(screen.getByText("http://myapp.test:8080/")).toBeInTheDocument();
+    const applyBtn = screen.getByRole("button", { name: "Apply via UAC" });
+    expect(applyBtn).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: /localdev-helper\.exe/i }));
+    expect(applyBtn).not.toBeDisabled();
+    fireEvent.click(applyBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("blocks Apply via UAC when DomainsPanel diff reports external conflicts", () => {
+    render(
+      <DomainsPanel
+        domains={[]}
+        backups={[]}
+        diffPreview={{
+          has_changes: true,
+          expected_hosts_sha256: "a".repeat(64),
+          candidate_hosts_sha256: "b".repeat(64),
+          current_managed_entries: [],
+          desired_managed_entries: [{ ip: "127.0.0.1", domain: "taken.test" }],
+          added: [{ ip: "127.0.0.1", domain: "taken.test" }],
+          removed: [],
+          conflicts: [
+            {
+              domain: "taken.test",
+              existing_ip: "127.0.0.1",
+              line_number: 12,
+              kind: "external_loopback",
+              detail: "Line 12 already maps 'taken.test' externally.",
+            },
+          ],
+          diff_lines: [{ kind: "add", text: "127.0.0.1 taken.test" }],
+          can_apply: false,
+        }}
+        diffMode="apply"
+        checkResults={{}}
+        busy={false}
+        onPreviewSync={vi.fn()}
+        onPreviewRemoveAll={vi.fn()}
+        onPreviewRestoreBackup={vi.fn()}
+        onConfirmApplyDiff={vi.fn()}
+        onCloseDiff={vi.fn()}
+        onCheckResolution={vi.fn()}
+        onToggleIpv6={vi.fn()}
+        onToggleVhost={vi.fn()}
+        onRequestRemoveDomain={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/External conflicts detected/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Apply via UAC" })).toBeDisabled();
   });
 });

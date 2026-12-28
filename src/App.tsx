@@ -18,6 +18,8 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  applyHostsDiff,
+  checkDomainResolution,
   clearProcessOutput,
   createMysqlBackup,
   createMysqlDatabase,
@@ -45,6 +47,8 @@ import {
   listApacheInstallations,
   listApacheVhosts,
   listComposerInstallations,
+  listDomains,
+  listHostsBackups,
   listMysqlBackups,
   listMysqlDatabases,
   listMysqlInstallations,
@@ -53,12 +57,15 @@ import {
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
+  previewHostsBackupRestore,
+  previewHostsDiff,
   quitAppWithMode,
   readAppLogTail,
   readComposerConfig,
   recoverInterruptedImports,
   reloadApache,
   removeApacheVhost,
+  removeManagedHosts,
   removeRuntime,
   restartApache,
   restartProcess,
@@ -69,6 +76,7 @@ import {
   setApacheVhostEnabled,
   setDefaultCliPhp,
   setDefaultComposer,
+  setDomainIpv6,
   startApache,
   startMysql,
   startProcess,
@@ -89,6 +97,7 @@ import {
   wireCaBundle,
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { DomainsPanel } from "./features/domains/DomainsPanel";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
 import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
@@ -109,6 +118,10 @@ import type {
   DatabaseInfo,
   DetectedArchive,
   DoctorSnapshot,
+  DomainCheckResult,
+  DomainStatusView,
+  HostsBackupRow,
+  HostsDiffPreview,
   LogTailResult,
   MysqlIdentityProbe,
   MysqlLogResult,
@@ -126,7 +139,7 @@ import type {
   VirtualHostDbRow,
 } from "./types/ipc";
 
-type NavSection = "overview" | "runtimes" | "processes" | "logs" | "settings";
+type NavSection = "overview" | "runtimes" | "domains" | "processes" | "logs" | "settings";
 
 interface PendingAction {
   title: string;
@@ -193,6 +206,11 @@ export default function App() {
   const [vhosts, setVhosts] = useState<VirtualHostDbRow[]>([]);
   const [stackStatus, setStackStatus] = useState<StackStatus | null>(null);
   const [lastStackReport, setLastStackReport] = useState<StackOperationReport | null>(null);
+  const [domains, setDomains] = useState<DomainStatusView[]>([]);
+  const [hostsBackups, setHostsBackups] = useState<HostsBackupRow[]>([]);
+  const [diffPreview, setDiffPreview] = useState<HostsDiffPreview | null>(null);
+  const [diffMode, setDiffMode] = useState<"apply" | "remove" | null>(null);
+  const [domainChecks, setDomainChecks] = useState<Record<string, DomainCheckResult>>({});
   const [exitPromptServices, setExitPromptServices] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -221,6 +239,8 @@ export default function App() {
         caData,
         vhData,
         stkData,
+        domData,
+        hbakData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -237,6 +257,8 @@ export default function App() {
         inspectCaBundle(),
         listApacheVhosts(),
         getStackStatus(),
+        listDomains(),
+        listHostsBackups(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -254,6 +276,8 @@ export default function App() {
       setCaBundle(caData);
       setVhosts(vhData);
       setStackStatus(stkData);
+      setDomains(domData);
+      setHostsBackups(hbakData);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -332,7 +356,6 @@ export default function App() {
   }
 
   const plannedModules = [
-    { label: "Local Domains", icon: Globe, phase: "Phase 4" },
     { label: "Laravel Projects", icon: FolderGit2, phase: "Phase 5" },
   ];
 
@@ -371,6 +394,17 @@ export default function App() {
             }`}
           >
             <Package className="h-3.5 w-3.5" /> Runtimes
+          </button>
+          <button
+            type="button"
+            onClick={() => setSection("domains")}
+            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
+              section === "domains"
+                ? "bg-slate-900 text-white dark:bg-sky-600"
+                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            }`}
+          >
+            <Globe className="h-3.5 w-3.5" /> Local Domains
           </button>
           <button
             type="button"
@@ -434,6 +468,7 @@ export default function App() {
           <h1 className="text-sm font-semibold">
             {section === "overview" && "System Readiness & Port Conflicts"}
             {section === "runtimes" && "Runtime Infrastructure & Guided Import"}
+            {section === "domains" && "Local Domains & Hosts File Manager"}
             {section === "processes" && "Process Supervision & Diagnostics"}
             {section === "logs" && "Structured Application Logs"}
             {section === "settings" && "Application Settings"}
@@ -1244,6 +1279,138 @@ export default function App() {
               }}
               />
             </div>
+          )}
+
+          {section === "domains" && (
+            <DomainsPanel
+              domains={domains}
+              backups={hostsBackups}
+              diffPreview={diffPreview}
+              diffMode={diffMode}
+              checkResults={domainChecks}
+              busy={loading}
+              onPreviewSync={() => {
+                setLoading(true);
+                setError(null);
+                void previewHostsDiff(null)
+                  .then((p) => {
+                    setDiffMode("apply");
+                    setDiffPreview(p);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onPreviewRemoveAll={() => {
+                setLoading(true);
+                setError(null);
+                void previewHostsDiff([])
+                  .then((p) => {
+                    setDiffMode("remove");
+                    setDiffPreview(p);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onPreviewRestoreBackup={(backupId) => {
+                setLoading(true);
+                setError(null);
+                void previewHostsBackupRestore(backupId)
+                  .then((p) => {
+                    setDiffMode("apply");
+                    setDiffPreview(p);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onConfirmApplyDiff={(preview, mode) => {
+                setDiffPreview(null);
+                setDiffMode(null);
+                setLoading(true);
+                setError(null);
+                const call =
+                  mode === "remove"
+                    ? removeManagedHosts(preview.expected_hosts_sha256, true)
+                    : applyHostsDiff(
+                        preview.expected_hosts_sha256,
+                        preview.desired_managed_entries,
+                        true,
+                      );
+                void call
+                  .then((res) => {
+                    if (res.helper.ok) {
+                      setNotice(res.helper.message);
+                    } else {
+                      setError(res.helper.message);
+                    }
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onCloseDiff={() => {
+                setDiffPreview(null);
+                setDiffMode(null);
+              }}
+              onCheckResolution={(id) => {
+                setLoading(true);
+                void checkDomainResolution(id)
+                  .then((res) =>
+                    setDomainChecks((prev) => ({
+                      ...prev,
+                      [id]: res,
+                    })),
+                  )
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onToggleIpv6={(id, includeIpv6) => {
+                setLoading(true);
+                void setDomainIpv6(id, includeIpv6)
+                  .then(() => {
+                    setNotice(
+                      `Updated IPv6 (::1) preference for '${id}'. Preview hosts sync to apply.`,
+                    );
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onToggleVhost={(id, enabled, alsoPreviewHosts) => {
+                setLoading(true);
+                setError(null);
+                void setApacheVhostEnabled(id, enabled)
+                  .then(async (res) => {
+                    setNotice(
+                      `VirtualHost '${res.row.domain}' ${enabled ? "enabled" : "disabled"}.`,
+                    );
+                    await refreshAll();
+                    if (alsoPreviewHosts) {
+                      const p = await previewHostsDiff(null);
+                      setDiffMode("apply");
+                      setDiffPreview(p);
+                    }
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestRemoveDomain={(d) => {
+                setPending({
+                  title: `Remove domain '${d.domain}'?`,
+                  description: `Deletes the managed Apache VirtualHost config (backup saved first). Project files in '${d.document_root}' are NEVER modified. You can preview removing the Windows hosts entry afterwards.`,
+                  confirmLabel: "Remove Domain",
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      await removeApacheVhost(d.id);
+                      setNotice(`Removed VirtualHost '${d.domain}'.`);
+                      await refreshAll();
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+            />
           )}
 
           {section === "processes" && (
