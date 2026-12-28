@@ -2182,6 +2182,7 @@ dependencies = [
 name = "localdev-studio"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "localdev-apache",
  "localdev-composer",
  "localdev-core",
@@ -2197,9 +2198,11 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
