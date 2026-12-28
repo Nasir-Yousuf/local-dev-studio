@@ -544,3 +544,159 @@ export interface ApacheOverview {
   config_settings: ApacheConfigSettings;
   fastcgi_report: FastCgiValidationReport | null;
 }
+
+export type DatabaseEngine = "my_sql" | "maria_db_unsupported";
+
+export type MysqlState =
+  | "NotInstalled"
+  | "DetectedExternal"
+  | "Importing"
+  | "Verifying"
+  | "Installed"
+  | "Uninitialized"
+  | "Initializing"
+  | "Configured"
+  | "Starting"
+  | "Running"
+  | "Healthy"
+  | "Degraded"
+  | "Stopping"
+  | "Stopped"
+  | "Crashed"
+  | "Failed";
+
+export interface DatabaseVersion {
+  raw: string;
+  major: number;
+  minor: number;
+  patch: number;
+  series: string;
+  is_lts: boolean;
+}
+
+export interface DatabaseCapabilities {
+  engine: DatabaseEngine;
+  supports_validate_config: boolean;
+  uses_redo_log_capacity: boolean;
+  has_mysqldump: boolean;
+  has_mysqladmin: boolean;
+  default_auth_plugin: string;
+}
+
+export interface MysqlBuildInfo {
+  engine: DatabaseEngine;
+  base_dir: string;
+  mysqld_exe: string;
+  mysql_exe: string | null;
+  mysqladmin_exe: string | null;
+  mysqldump_exe: string | null;
+  version: DatabaseVersion;
+  arch: string;
+  banner: string;
+  has_errmsg_sys: boolean;
+  is_managed: boolean;
+  runtime_id: string | null;
+  source_label: string;
+  capabilities: DatabaseCapabilities;
+}
+
+export interface MysqlValidationReport {
+  is_valid: boolean;
+  is_supported_engine: boolean;
+  is_x64: boolean;
+  is_supported_series: boolean;
+  vc_runtime_ok: boolean;
+  has_required_tools: boolean;
+  has_errmsg_sys: boolean;
+  warnings: string[];
+  errors: string[];
+}
+
+export interface MysqlInstallation {
+  id: string;
+  state: MysqlState;
+  info: MysqlBuildInfo;
+  validation: MysqlValidationReport;
+  verification_status: VerificationStatus;
+}
+
+export interface MysqlInstanceSummary {
+  id: string;
+  runtime_id: string;
+  version: string | null;
+  data_dir: string;
+  config_path: string;
+  error_log_path: string;
+  bind_address: string;
+  port: number;
+  initialized: boolean;
+  initialization_interrupted: boolean;
+  has_root_credential: boolean;
+  state: MysqlState;
+  pid: number | null;
+  db_healthy: boolean;
+  last_health_message: string | null;
+  process: ProcessSummary | null;
+}
+
+export interface MysqlOverview {
+  managed: MysqlInstallation[];
+  external: MysqlInstallation[];
+  instances: MysqlInstanceSummary[];
+  active_runtime_id: string | null;
+  active_instance_id: string | null;
+}
+
+export interface MysqlConfigSettings {
+  bind_address: string;
+  port: number;
+  character_set_server: string;
+  collation_server: string;
+  max_connections: number;
+  max_allowed_packet_mb: number;
+  innodb_buffer_pool_size_mb: number;
+  innodb_redo_log_capacity_mb: number;
+  default_storage_engine: string;
+  sql_mode: string;
+}
+
+export interface MysqlIdentityProbe {
+  ping_ok: boolean;
+  server_version: string;
+  server_datadir: string;
+  datadir_matches_expected: boolean;
+  database_count: number;
+}
+
+export interface DatabaseInfo {
+  name: string;
+  charset: string | null;
+  collation: string | null;
+  table_count: number;
+  size_bytes: number;
+  is_system: boolean;
+}
+
+export interface MysqlUserInfo {
+  user: string;
+  host: string;
+  plugin: string | null;
+  account_locked: boolean;
+}
+
+export interface BackupRecord {
+  id: string;
+  instance_id: string;
+  database_name: string | null;
+  file_path: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+  notes: string | null;
+}
+
+export interface MysqlLogResult {
+  file_path: string;
+  lines: string[];
+  truncated: boolean;
+}

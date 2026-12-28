@@ -20,6 +20,14 @@ import type {
   IniUpdateResult,
   InstallComposerRequest,
   LogTailResult,
+  BackupRecord,
+  DatabaseInfo,
+  MysqlConfigSettings,
+  MysqlIdentityProbe,
+  MysqlInstanceSummary,
+  MysqlLogResult,
+  MysqlOverview,
+  MysqlUserInfo,
   OfficialVendorGuide,
   PhpCliSelection,
   PhpOverview,
@@ -246,4 +254,115 @@ export async function getApacheLogs(
   maxLines = 200,
 ): Promise<ApacheLogResult> {
   return invoke<ApacheLogResult>("apache_get_logs", { logKind, maxLines });
+}
+
+export async function listMysqlInstallations(): Promise<MysqlOverview> {
+  return invoke<MysqlOverview>("mysql_list_installations");
+}
+
+export async function setActiveMysqlRuntime(
+  runtimeId: string | null,
+): Promise<string | null> {
+  return invoke<string | null>("mysql_set_active_runtime", { runtimeId });
+}
+
+export async function createMysqlInstance(
+  runtimeId: string,
+  instanceId: string,
+  bindAddress: string,
+  port: number,
+): Promise<MysqlInstanceSummary> {
+  return invoke<MysqlInstanceSummary>("mysql_create_instance", {
+    runtimeId,
+    instanceId,
+    bindAddress,
+    port,
+  });
+}
+
+export async function initializeMysqlInstance(
+  instanceId: string,
+): Promise<{ instance_id: string; data_dir: string; temp_password_captured: boolean }> {
+  return invoke("mysql_initialize_instance", { instanceId });
+}
+
+export async function updateMysqlConfig(
+  instanceId: string,
+  config: MysqlConfigSettings,
+): Promise<{ config_path: string; backup_path: string | null; validation_output: string }> {
+  return invoke("mysql_update_config", { instanceId, config });
+}
+
+export async function startMysql(instanceId: string): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("mysql_start", { instanceId });
+}
+
+export async function stopMysql(instanceId: string): Promise<ProcessSummary> {
+  return invoke<ProcessSummary>("mysql_stop", { instanceId });
+}
+
+export async function testMysqlConnection(
+  instanceId: string,
+): Promise<MysqlIdentityProbe> {
+  return invoke<MysqlIdentityProbe>("mysql_test_connection", { instanceId });
+}
+
+export async function listMysqlDatabases(
+  instanceId: string,
+): Promise<DatabaseInfo[]> {
+  return invoke<DatabaseInfo[]>("mysql_list_databases", { instanceId });
+}
+
+export async function createMysqlDatabase(
+  instanceId: string,
+  dbName: string,
+): Promise<void> {
+  return invoke<void>("mysql_create_database", { instanceId, dbName });
+}
+
+export async function dropMysqlDatabase(
+  instanceId: string,
+  dbName: string,
+  confirmName: string,
+): Promise<void> {
+  return invoke<void>("mysql_drop_database", { instanceId, dbName, confirmName });
+}
+
+export async function listMysqlUsers(
+  instanceId: string,
+): Promise<MysqlUserInfo[]> {
+  return invoke<MysqlUserInfo[]>("mysql_list_users", { instanceId });
+}
+
+export async function listMysqlBackups(
+  instanceId: string,
+): Promise<BackupRecord[]> {
+  return invoke<BackupRecord[]>("mysql_list_backups", { instanceId });
+}
+
+export async function createMysqlBackup(
+  instanceId: string,
+  databaseName: string | null,
+  notes: string | null = null,
+): Promise<BackupRecord> {
+  return invoke<BackupRecord>("mysql_create_backup", { instanceId, databaseName, notes });
+}
+
+export async function restoreMysqlBackup(
+  instanceId: string,
+  backupId: string,
+  preRestoreDatabase: string | null = null,
+): Promise<BackupRecord | null> {
+  return invoke<BackupRecord | null>("mysql_restore_backup", {
+    instanceId,
+    backupId,
+    preRestoreDatabase,
+  });
+}
+
+export async function getMysqlLogs(
+  instanceId: string,
+  maxLines = 200,
+): Promise<MysqlLogResult> {
+  return invoke<MysqlLogResult>("mysql_get_logs", { instanceId, maxLines });
 }

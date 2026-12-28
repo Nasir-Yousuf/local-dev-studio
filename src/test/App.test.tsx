@@ -8,11 +8,13 @@ import {
 } from "../features/processes/ProcessDiagnosticsPanel";
 import { ApacheManagerSection } from "../features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "../features/runtimes/ComposerManagerSection";
+import { MysqlManagerSection } from "../features/runtimes/MysqlManagerSection";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
 import type {
   ApacheOverview,
   ComposerOverview,
+  MysqlOverview,
   PhpOverview,
   ProcessDiagnostics,
   ProcessState,
@@ -434,5 +436,131 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
     expect(screen.getByText(/third-party \(Apache Lounge\)/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Start$/i })).toBeDisabled();
+  });
+
+  it("renders MysqlManagerSection distinguishing MySQL 8.4 LTS and MariaDB read-only", () => {
+    const overview: MysqlOverview = {
+      managed: [],
+      external: [
+        {
+          id: "external-laragon-mysql-8.4.3",
+          state: "DetectedExternal",
+          info: {
+            engine: "my_sql",
+            base_dir: "C:\\laragon\\bin\\mysql\\mysql-8.4.3-winx64",
+            mysqld_exe: "C:\\laragon\\bin\\mysql\\mysql-8.4.3-winx64\\bin\\mysqld.exe",
+            mysql_exe: null,
+            mysqladmin_exe: null,
+            mysqldump_exe: null,
+            version: { raw: "8.4.3", major: 8, minor: 4, patch: 3, series: "8.4", is_lts: true },
+            arch: "x64",
+            banner: "mysqld 8.4.3",
+            has_errmsg_sys: true,
+            is_managed: false,
+            runtime_id: null,
+            source_label: "laragon",
+            capabilities: {
+              engine: "my_sql",
+              supports_validate_config: true,
+              uses_redo_log_capacity: true,
+              has_mysqldump: true,
+              has_mysqladmin: true,
+              default_auth_plugin: "caching_sha2_password",
+            },
+          },
+          validation: {
+            is_valid: true,
+            is_supported_engine: true,
+            is_x64: true,
+            is_supported_series: true,
+            vc_runtime_ok: true,
+            has_required_tools: true,
+            has_errmsg_sys: true,
+            warnings: [],
+            errors: [],
+          },
+          verification_status: "unverified",
+        },
+        {
+          id: "external-xampp-mariadb-10.4.32",
+          state: "DetectedExternal",
+          info: {
+            engine: "maria_db_unsupported",
+            base_dir: "C:\\xampp\\mysql",
+            mysqld_exe: "C:\\xampp\\mysql\\bin\\mysqld.exe",
+            mysql_exe: null,
+            mysqladmin_exe: null,
+            mysqldump_exe: null,
+            version: {
+              raw: "10.4.32",
+              major: 10,
+              minor: 4,
+              patch: 32,
+              series: "10.4",
+              is_lts: false,
+            },
+            arch: "x64",
+            banner: "10.4.32-MariaDB",
+            has_errmsg_sys: true,
+            is_managed: false,
+            runtime_id: null,
+            source_label: "xampp",
+            capabilities: {
+              engine: "maria_db_unsupported",
+              supports_validate_config: false,
+              uses_redo_log_capacity: false,
+              has_mysqldump: true,
+              has_mysqladmin: true,
+              default_auth_plugin: "mysql_native_password",
+            },
+          },
+          validation: {
+            is_valid: false,
+            is_supported_engine: false,
+            is_x64: true,
+            is_supported_series: false,
+            vc_runtime_ok: true,
+            has_required_tools: true,
+            has_errmsg_sys: true,
+            warnings: [],
+            errors: ["Detected MariaDB — unsupported in v1.0."],
+          },
+          verification_status: "unverified",
+        },
+      ],
+      instances: [],
+      active_runtime_id: null,
+      active_instance_id: null,
+    };
+
+    render(
+      <MysqlManagerSection
+        overview={overview}
+        probe={null}
+        databases={[]}
+        users={[]}
+        backups={[]}
+        logs={null}
+        busy={false}
+        onOpenOfficialUrl={vi.fn()}
+        onSetActiveRuntime={vi.fn()}
+        onCreateInstance={vi.fn()}
+        onRequestInitialize={vi.fn()}
+        onStart={vi.fn()}
+        onStop={vi.fn()}
+        onTestConnection={vi.fn()}
+        onLoadMetadata={vi.fn()}
+        onCreateDatabase={vi.fn()}
+        onRequestDropDatabase={vi.fn()}
+        onCreateBackup={vi.fn()}
+        onRequestRestoreBackup={vi.fn()}
+        onLoadLogs={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("MySQL 8.4.3")).toBeInTheDocument();
+    expect(screen.getByText("MariaDB 10.4.32")).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Detected MariaDB/i)).toBeInTheDocument();
   });
 });

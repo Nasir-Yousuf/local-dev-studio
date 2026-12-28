@@ -22,8 +22,22 @@ use localdev_composer::{
 };
 use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};
 use localdev_core::{
-    ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, PathWarnings, SecretRedactor,
-    StoragePaths,
+    ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, MysqlInstanceDbRow,
+    PathWarnings, SecretRedactor, StoragePaths,
+};
+use localdev_mysql::{
+    BackupRecord, DEFAULT_MYSQL_GRACEFUL_TIMEOUT_SECS, DatabaseInfo, MysqlBackupParams,
+    MysqlBuildInfo, MysqlConfigSettings, MysqlConfigUpdateResult, MysqlError, MysqlIdentityProbe,
+    MysqlInitResult, MysqlInstallation, MysqlInstanceSummary, MysqlLogResult, MysqlRestoreParams,
+    MysqlStartParams, MysqlState, MysqlStopParams, MysqlUserInfo, OFFICIAL_MYSQL_DOCS_URL,
+    OFFICIAL_MYSQL_DOWNLOAD_URL, OFFICIAL_MYSQL_LICENSE_URL, OFFICIAL_MYSQL_WINDOWS_DOCS_URL,
+    apply_managed_my_ini, connect_instance, create_database, create_mysql_backup,
+    create_mysql_instance, detect_external_mysql_installations,
+    discover_managed_mysql_installations, drop_database, initialize_mysql_instance,
+    is_init_interrupted, is_instance_initialized, list_databases, list_mysql_backups, list_users,
+    managed_error_log_path, managed_my_ini_path, map_process_state as map_mysql_process_state,
+    mysql_process_id, read_mysql_error_log_tail, restore_mysql_backup, set_default_mysql_runtime,
+    start_managed_mysql, stop_managed_mysql, verify_instance_identity,
 };
 use localdev_php::{
     EDITABLE_INI_KEYS, ExtensionToggle, IniUpdateResult, PhpBuildInfo, PhpCliSelection,
@@ -52,7 +66,10 @@ const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     OFFICIAL_VC_REDIST_URL,
     "https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
     "https://windows.php.net/",
-    "https://dev.mysql.com/downloads/mysql/",
+    OFFICIAL_MYSQL_DOWNLOAD_URL,
+    OFFICIAL_MYSQL_DOCS_URL,
+    OFFICIAL_MYSQL_WINDOWS_DOCS_URL,
+    OFFICIAL_MYSQL_LICENSE_URL,
     APACHE_LOUNGE_DOWNLOAD_URL,
     OFFICIAL_APACHE_HOME_URL,
     OFFICIAL_APACHE_WIN_DOCS_URL,
@@ -110,6 +127,90 @@ pub struct ApacheOverview {
     pub status: ApacheStatusSnapshot,
     pub config_settings: ApacheConfigSettings,
     pub fastcgi_report: Option<FastCgiValidationReport>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MysqlOverview {
+    pub managed: Vec<MysqlInstallation>,
+    pub external: Vec<MysqlInstallation>,
+    pub instances: Vec<MysqlInstanceSummary>,
+    pub active_runtime_id: Option<String>,
+    pub active_instance_id: Option<String>,
+}
+
+fn resolve_mysql_instance_and_info(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    instance_id: &str,
+) -> Result<(MysqlInstanceDbRow, MysqlBuildInfo), ApiError> {
+    let row = db
+        .get_mysql_instance(instance_id)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::from(MysqlError::InstanceNotFound(instance_id.to_string())))?;
+    let managed = discover_managed_mysql_installations(paths, db).map_err(ApiError::from)?;
+    let inst = managed
+        .into_iter()
+        .find(|m| m.id == row.runtime_id)
+        .ok_or_else(|| ApiError::from(MysqlError::RuntimeNotFound(row.runtime_id.clone())))?;
+    Ok((row, inst.info))
+}
+
+async fn summarize_mysql_instance(
+    state: &AppState,
+    paths: &StoragePaths,
+    row: &MysqlInstanceDbRow,
+    version: Option<String>,
+) -> MysqlInstanceSummary {
+    let proc_id = mysql_process_id(&row.id);
+    let proc_summary = state
+        .process_manager
+        .diagnostics(&proc_id)
+        .await
+        .ok()
+        .map(|d| d.summary);
+    let data_path = PathBuf::from(&row.data_dir);
+    let initialized = is_instance_initialized(&data_path);
+    let interrupted = is_init_interrupted(&data_path);
+    let has_root_cred = row.credential_ref.is_some();
+
+    let (mysql_state, pid, db_healthy, last_health_message) = match &proc_summary {
+        Some(s) => (
+            map_mysql_process_state(s.state),
+            s.identity.as_ref().map(|i| i.pid),
+            s.state == localdev_process::ProcessState::Healthy,
+            s.last_health.as_ref().map(|h| h.message.clone()),
+        ),
+        None if interrupted => (
+            MysqlState::Failed,
+            None,
+            false,
+            Some("Interrupted init".into()),
+        ),
+        None if !initialized => (MysqlState::Uninitialized, None, false, None),
+        None if managed_my_ini_path(paths, &row.id).is_file() => {
+            (MysqlState::Configured, None, false, None)
+        }
+        None => (MysqlState::Installed, None, false, None),
+    };
+
+    MysqlInstanceSummary {
+        id: row.id.clone(),
+        runtime_id: row.runtime_id.clone(),
+        version,
+        data_dir: row.data_dir.clone(),
+        config_path: managed_my_ini_path(paths, &row.id).display().to_string(),
+        error_log_path: managed_error_log_path(paths, &row.id).display().to_string(),
+        bind_address: row.bind_address.clone(),
+        port: row.port,
+        initialized,
+        initialization_interrupted: interrupted,
+        has_root_credential: has_root_cred,
+        state: mysql_state,
+        pid,
+        db_healthy,
+        last_health_message,
+        process: proc_summary,
+    }
 }
 
 fn default_apache_settings(settings: &AppSettings, paths: &StoragePaths) -> ApacheConfigSettings {
@@ -1264,6 +1365,557 @@ fn apache_get_logs(
 }
 
 #[tauri::command]
+async fn mysql_list_installations(state: State<'_, AppState>) -> Result<MysqlOverview, ApiError> {
+    let (settings, paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (settings, paths, db_path)
+    };
+
+    let (managed, external, rows) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let managed = discover_managed_mysql_installations(&paths, &db).map_err(ApiError::from)?;
+        let external = detect_external_mysql_installations();
+        let rows = db.list_mysql_instances().map_err(ApiError::from)?;
+        Ok::<_, ApiError>((managed, external, rows))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    let (_, paths_for_status) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        current_paths(&db)?
+    };
+    let mut instances = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let ver = managed
+            .iter()
+            .find(|m| m.id == row.runtime_id)
+            .map(|m| m.info.version.raw.clone());
+        instances.push(summarize_mysql_instance(&state, &paths_for_status, row, ver).await);
+    }
+
+    Ok(MysqlOverview {
+        managed,
+        external,
+        instances,
+        active_runtime_id: settings.default_mysql_runtime_id,
+        active_instance_id: settings.active_mysql_instance_id,
+    })
+}
+
+#[tauri::command]
+async fn mysql_set_active_runtime(
+    state: State<'_, AppState>,
+    runtime_id: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    let db_path = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        paths.metadata_db_path()
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        set_default_mysql_runtime(&db, runtime_id.as_deref()).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn mysql_create_instance(
+    state: State<'_, AppState>,
+    runtime_id: String,
+    instance_id: String,
+    bind_address: String,
+    port: u16,
+) -> Result<MysqlInstanceSummary, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+    let paths_clone = paths.clone();
+    let row = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        create_mysql_instance(
+            &paths_clone,
+            &db,
+            &runtime_id,
+            &instance_id,
+            &bind_address,
+            port,
+        )
+        .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    Ok(summarize_mysql_instance(&state, &paths, &row, None).await)
+}
+
+#[tauri::command]
+async fn mysql_initialize_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<MysqlInitResult, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, info) = resolve_mysql_instance_and_info(&paths, &db, &instance_id)?;
+        initialize_mysql_instance(&paths, &db, &info, &instance_id, &redactor)
+            .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn mysql_update_config(
+    state: State<'_, AppState>,
+    instance_id: String,
+    config: MysqlConfigSettings,
+) -> Result<MysqlConfigUpdateResult, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (mut row, info) = resolve_mysql_instance_and_info(&paths, &db, &instance_id)?;
+        let res = apply_managed_my_ini(
+            &paths,
+            &instance_id,
+            &info,
+            &PathBuf::from(&row.data_dir),
+            &config,
+        )
+        .map_err(ApiError::from)?;
+        row.bind_address = config.bind_address;
+        row.port = config.port;
+        db.upsert_mysql_instance(&row).map_err(ApiError::from)?;
+        Ok(res)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn mysql_start(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<ProcessSummary, ApiError> {
+    let (settings, paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (settings, paths, db_path)
+    };
+    let paths_clone = paths.clone();
+    let (row, info) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    start_managed_mysql(
+        &state.process_manager,
+        &paths,
+        MysqlStartParams {
+            info: &info,
+            instance_id: &row.id,
+            data_dir: &PathBuf::from(&row.data_dir),
+            bind_address: &row.bind_address,
+            port: row.port,
+            graceful_timeout_secs: settings
+                .graceful_mysql_timeout_secs
+                .max(DEFAULT_MYSQL_GRACEFUL_TIMEOUT_SECS),
+        },
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn mysql_stop(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<ProcessSummary, ApiError> {
+    let (settings, paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (settings, paths, db_path, state.redactor.clone())
+    };
+    let paths_clone = paths.clone();
+    let (row, info) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    stop_managed_mysql(
+        &state.process_manager,
+        &paths,
+        &redactor,
+        MysqlStopParams {
+            info: &info,
+            instance_id: &row.id,
+            bind_address: &row.bind_address,
+            port: row.port,
+            graceful_timeout: std::time::Duration::from_secs(
+                settings.graceful_mysql_timeout_secs.clamp(15, 300),
+            ),
+            explicit_password: None,
+        },
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn mysql_test_connection(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<MysqlIdentityProbe, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    let data_dir = PathBuf::from(&row.data_dir);
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &data_dir,
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let probe = verify_instance_identity(&mut conn, &data_dir)
+        .await
+        .map_err(ApiError::from)?;
+    let _ = conn.disconnect().await;
+    Ok(probe)
+}
+
+#[tauri::command]
+async fn mysql_list_databases(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Vec<DatabaseInfo>, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let res = list_databases(&mut conn).await.map_err(ApiError::from)?;
+    let _ = conn.disconnect().await;
+    Ok(res)
+}
+
+#[tauri::command]
+async fn mysql_create_database(
+    state: State<'_, AppState>,
+    instance_id: String,
+    db_name: String,
+) -> Result<(), ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    create_database(&mut conn, &db_name)
+        .await
+        .map_err(ApiError::from)?;
+    let _ = conn.disconnect().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn mysql_drop_database(
+    state: State<'_, AppState>,
+    instance_id: String,
+    db_name: String,
+    confirm_name: String,
+) -> Result<(), ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    drop_database(&mut conn, &db_name, &confirm_name)
+        .await
+        .map_err(ApiError::from)?;
+    let _ = conn.disconnect().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn mysql_list_users(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Vec<MysqlUserInfo>, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let (row, _) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let mut conn = connect_instance(
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &PathBuf::from(&row.data_dir),
+        &redactor,
+        None,
+    )
+    .await
+    .map_err(ApiError::from)?;
+    let users = list_users(&mut conn).await.map_err(ApiError::from)?;
+    let _ = conn.disconnect().await;
+    Ok(users)
+}
+
+#[tauri::command]
+fn mysql_list_backups(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<Vec<BackupRecord>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    list_mysql_backups(&db, &instance_id).map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn mysql_create_backup(
+    state: State<'_, AppState>,
+    instance_id: String,
+    database_name: Option<String>,
+    notes: Option<String>,
+) -> Result<BackupRecord, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let paths_clone = paths.clone();
+    let db_path_clone = db_path.clone();
+    let (row, info) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path_clone).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let cancel = CancellationToken::new();
+    create_mysql_backup(
+        &paths,
+        &db_path,
+        &redactor,
+        MysqlBackupParams {
+            info: &info,
+            instance_id: &row.id,
+            database_name: database_name.as_deref(),
+            bind_address: &row.bind_address,
+            port: row.port,
+            notes: notes.as_deref(),
+            explicit_password: None,
+        },
+        &cancel,
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn mysql_restore_backup(
+    state: State<'_, AppState>,
+    instance_id: String,
+    backup_id: String,
+    pre_restore_database: Option<String>,
+) -> Result<Option<BackupRecord>, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let paths_clone = paths.clone();
+    let db_path_clone = db_path.clone();
+    let (row, info) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path_clone).map_err(ApiError::from)?;
+        resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    let cancel = CancellationToken::new();
+    restore_mysql_backup(
+        &paths,
+        &db_path,
+        &redactor,
+        MysqlRestoreParams {
+            info: &info,
+            instance_id: &row.id,
+            backup_id: &backup_id,
+            bind_address: &row.bind_address,
+            port: row.port,
+            pre_restore_database: pre_restore_database.as_deref(),
+            explicit_password: None,
+        },
+        &cancel,
+    )
+    .await
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn mysql_get_logs(
+    state: State<'_, AppState>,
+    instance_id: String,
+    max_lines: Option<usize>,
+) -> Result<MysqlLogResult, ApiError> {
+    let (_, paths) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        current_paths(&db)?
+    };
+    read_mysql_error_log_tail(
+        &paths,
+        &instance_id,
+        max_lines.unwrap_or(200),
+        &state.redactor,
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
 fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), ApiError> {
     if !ALLOWED_EXTERNAL_URLS.contains(&url.as_str()) {
         return Err(ApiError::new(
@@ -1357,6 +2009,22 @@ pub fn run() {
             apache_restart,
             apache_reload,
             apache_get_logs,
+            mysql_list_installations,
+            mysql_set_active_runtime,
+            mysql_create_instance,
+            mysql_initialize_instance,
+            mysql_update_config,
+            mysql_start,
+            mysql_stop,
+            mysql_test_connection,
+            mysql_list_databases,
+            mysql_create_database,
+            mysql_drop_database,
+            mysql_list_users,
+            mysql_list_backups,
+            mysql_create_backup,
+            mysql_restore_backup,
+            mysql_get_logs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");

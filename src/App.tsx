@@ -19,19 +19,29 @@ import {
 } from "lucide-react";
 import {
   clearProcessOutput,
+  createMysqlBackup,
+  createMysqlDatabase,
+  createMysqlInstance,
   detectDownloads,
   discoverRuntimesFromDisk,
+  dropMysqlDatabase,
   getApacheDiagnostics,
   getApacheLogs,
   getDoctorSnapshot,
+  getMysqlLogs,
   getProcessDiagnostics,
   getSettings,
   getVendorGuides,
   hasTauriBridge,
   importRuntimeArchive,
+  initializeMysqlInstance,
   installComposerPhar,
   listApacheInstallations,
   listComposerInstallations,
+  listMysqlBackups,
+  listMysqlDatabases,
+  listMysqlInstallations,
+  listMysqlUsers,
   listPhpInstallations,
   listProcesses,
   listRuntimes,
@@ -43,14 +53,19 @@ import {
   removeRuntime,
   restartApache,
   restartProcess,
+  restoreMysqlBackup,
   runComposerAction,
   setActiveApacheVersion,
+  setActiveMysqlRuntime,
   setDefaultCliPhp,
   setDefaultComposer,
   startApache,
+  startMysql,
   startProcess,
   stopApache,
+  stopMysql,
   stopProcess,
+  testMysqlConnection,
   updateApacheConfig,
   updateComposerConfig,
   updateManagedPhpIni,
@@ -62,6 +77,7 @@ import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
 import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
+import { MysqlManagerSection } from "./features/runtimes/MysqlManagerSection";
 import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
@@ -70,12 +86,18 @@ import type {
   ApacheOverview,
   ApiError,
   AppSettings,
+  BackupRecord,
   ComposerConfigSettings,
   ComposerExecutionResult,
   ComposerOverview,
+  DatabaseInfo,
   DetectedArchive,
   DoctorSnapshot,
   LogTailResult,
+  MysqlIdentityProbe,
+  MysqlLogResult,
+  MysqlOverview,
+  MysqlUserInfo,
   OfficialVendorGuide,
   PhpOverview,
   PortConflictReport,
@@ -142,6 +164,12 @@ export default function App() {
   const [apacheOverview, setApacheOverview] = useState<ApacheOverview | null>(null);
   const [apacheDiagnostics, setApacheDiagnostics] = useState<ApacheDiagnostics | null>(null);
   const [apacheLogs, setApacheLogs] = useState<ApacheLogResult | null>(null);
+  const [mysqlOverview, setMysqlOverview] = useState<MysqlOverview | null>(null);
+  const [mysqlProbe, setMysqlProbe] = useState<MysqlIdentityProbe | null>(null);
+  const [mysqlDbs, setMysqlDbs] = useState<DatabaseInfo[]>([]);
+  const [mysqlUsers, setMysqlUsers] = useState<MysqlUserInfo[]>([]);
+  const [mysqlBackups, setMysqlBackups] = useState<BackupRecord[]>([]);
+  const [mysqlLogs, setMysqlLogs] = useState<MysqlLogResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -165,6 +193,7 @@ export default function App() {
         compData,
         compCfg,
         apData,
+        myData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -177,6 +206,7 @@ export default function App() {
         listComposerInstallations(),
         readComposerConfig(),
         listApacheInstallations(),
+        listMysqlInstallations(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -190,6 +220,7 @@ export default function App() {
       setComposerOverview(compData);
       setComposerConfig(compCfg);
       setApacheOverview(apData);
+      setMysqlOverview(myData);
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -739,6 +770,170 @@ export default function App() {
                 onLoadLogs={(kind) => {
                   void getApacheLogs(kind, 200)
                     .then(setApacheLogs)
+                    .catch((e) => setError(formatError(e)));
+                }}
+              />
+              <MysqlManagerSection
+                overview={mysqlOverview}
+                probe={mysqlProbe}
+                databases={mysqlDbs}
+                users={mysqlUsers}
+                backups={mysqlBackups}
+                logs={mysqlLogs}
+                busy={loading}
+                onOpenOfficialUrl={requestOpenUrl}
+                onSetActiveRuntime={(runtimeId) => {
+                  setLoading(true);
+                  setError(null);
+                  void setActiveMysqlRuntime(runtimeId)
+                    .then(() => {
+                      setNotice(
+                        runtimeId
+                          ? `Active MySQL runtime set to '${runtimeId}'.`
+                          : "Cleared active MySQL runtime.",
+                      );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onCreateInstance={(runtimeId, instanceId, port) => {
+                  setLoading(true);
+                  setError(null);
+                  void createMysqlInstance(runtimeId, instanceId, "127.0.0.1", port)
+                    .then((inst) => {
+                      setNotice(`Created uninitialized MySQL instance '${inst.id}'.`);
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestInitialize={(inst) => {
+                  setPending({
+                    title: `Initialize new MySQL data directory '${inst.id}'?`,
+                    description: `Runs mysqld --initialize inside the empty isolated directory:\n${inst.data_dir}\n\nExisting non-empty directories are always refused. Root credential is stored in Windows Credential Manager (never logged).`,
+                    confirmLabel: "Initialize Instance",
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        await initializeMysqlInstance(inst.id);
+                        setNotice(`MySQL instance '${inst.id}' initialized safely.`);
+                        await refreshAll();
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onStart={(instanceId) => {
+                  setLoading(true);
+                  setError(null);
+                  void startMysql(instanceId)
+                    .then(() => {
+                      setNotice(`MySQL instance '${instanceId}' started.`);
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onStop={(instanceId) => {
+                  setLoading(true);
+                  setError(null);
+                  void stopMysql(instanceId)
+                    .then(() => {
+                      setNotice(`MySQL instance '${instanceId}' stopped gracefully.`);
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onTestConnection={(instanceId) => {
+                  setLoading(true);
+                  setError(null);
+                  void testMysqlConnection(instanceId)
+                    .then((p) => {
+                      setMysqlProbe(p);
+                      setNotice(`Connected to MySQL ${p.server_version}.`);
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onLoadMetadata={(instanceId) => {
+                  setLoading(true);
+                  setError(null);
+                  void Promise.all([
+                    listMysqlDatabases(instanceId),
+                    listMysqlUsers(instanceId),
+                    listMysqlBackups(instanceId),
+                  ])
+                    .then(([dbs, usrs, baks]) => {
+                      setMysqlDbs(dbs);
+                      setMysqlUsers(usrs);
+                      setMysqlBackups(baks);
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onCreateDatabase={(instanceId, dbName) => {
+                  setLoading(true);
+                  setError(null);
+                  void createMysqlDatabase(instanceId, dbName)
+                    .then(() => listMysqlDatabases(instanceId))
+                    .then((dbs) => {
+                      setMysqlDbs(dbs);
+                      setNotice(`Created database '${dbName}'.`);
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestDropDatabase={(instanceId, dbName) => {
+                  setPending({
+                    title: `Permanently DROP database '${dbName}'?`,
+                    description: `This action is irreversible without a verified backup! Confirm dropping '${dbName}' on instance '${instanceId}'.`,
+                    confirmLabel: `Drop ${dbName}`,
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        await dropMysqlDatabase(instanceId, dbName, dbName);
+                        setMysqlDbs(await listMysqlDatabases(instanceId));
+                        setNotice(`Dropped database '${dbName}'.`);
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onCreateBackup={(instanceId, dbName) => {
+                  setLoading(true);
+                  setError(null);
+                  void createMysqlBackup(instanceId, dbName)
+                    .then((b) => {
+                      setNotice(`Verified backup created (${Math.round(b.size_bytes / 1024)} KB).`);
+                      return listMysqlBackups(instanceId);
+                    })
+                    .then(setMysqlBackups)
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onRequestRestoreBackup={(instanceId, backup) => {
+                  setPending({
+                    title: `Restore MySQL backup?`,
+                    description: `Restoring ${backup.file_path} may overwrite existing tables in '${instanceId}'. SHA-256 and completion markers are verified before restore.`,
+                    confirmLabel: "Verify & Restore",
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        await restoreMysqlBackup(instanceId, backup.id, null);
+                        setNotice(`Backup restored safely into '${instanceId}'.`);
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onLoadLogs={(instanceId) => {
+                  void getMysqlLogs(instanceId, 200)
+                    .then(setMysqlLogs)
                     .catch((e) => setError(formatError(e)));
                 }}
               />
