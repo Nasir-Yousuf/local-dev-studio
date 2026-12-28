@@ -34,18 +34,20 @@ flowchart LR
 
 ---
 
-## Phase 1 — Core Foundation & Safety Skeleton
+## Phase 1 — Core Foundation & Safety Skeleton *(In Progress — Core & UI Verified; MSVC Shell Pending Build Tools)*
 - **Goal:** Working Tauri 2 + React + TS + Rust workspace skeleton with SQLite metadata, strict IPC, structured logging, secret storage, and physical directory layout — zero runtime downloads yet.
-- **Deliverables:**
-  - Cargo workspace (`localdev-core`, `localdev-win`, shell `src-tauri`) with `edition = "2024"`, strict `clippy` config, and `rust-toolchain.toml`.
-  - React + Vite + Tailwind v4 compact app shell (Dashboard, Logs, Settings placeholders — minimal, functional navigation).
-  - SQLite metadata repository (`rusqlite` bundled, WAL, versioned migrations, `VACUUM INTO` backup).
-  - Directory layout manager (`<DataRoot>` initialization with space/permission/disk checks).
-  - Structured `tracing` daily rolling JSONL logs + centralized secret redaction layer.
-  - `localdev-win`: VC++ Redistributable check, WebView2 check, Windows Credential Manager wrapper, owner-only NTFS DACL helper, TCP port/PID owner inspector.
-  - System Readiness / **Doctor** screen wired to real backend checks.
-  - Tauri 2 capability ACLs & strict CSP; single-instance lock.
-- **Exit Gate:** App builds cleanly with MSVC, passes unit tests, Doctor accurately reports host VC++/WebView2/Laragon port conflicts (`80`/`3306`/`8000`), and redaction tests pass.
+- **Completed & Verified (2026-12-28):**
+  - [x] Git repository initialized with incremental Conventional Commits.
+  - [x] MIT `LICENSE` and separate `THIRD-PARTY-LICENSES.md` added (OQ-1).
+  - [x] `crates/localdev-core`: typed errors/DTOs, strict storage separation (`<DataRoot>` outside AppData), validated settings (`deny_unknown_fields`), secret redactor, SQLite metadata store (`rusqlite` bundled, WAL, migrations, `VACUUM INTO` backup), redacted daily rolling JSONL `tracing` logger & bounded tail reader (**17/17 tests passing, clippy clean**).
+  - [x] `crates/localdev-win`: WebView2 & VC++ Redistributable checks, Rust MSVC & VS C++ Build Tools detector with official Microsoft link (OQ-8), disk space & write probe, `GetExtendedTcpTable` read-only port conflict detector with `8080`/`3307` suggestions (OQ-5), Windows Credential Manager wrapper (**6/6 real Win32 tests passing, clippy clean**).
+  - [x] React 19 + TypeScript + Vite + Tailwind v4 compact UI shell (Doctor, Port Conflicts with confirmation modal, App Logs, Settings) (**typecheck clean, 2/2 Vitest tests passing, production build succeeded**).
+  - [x] `src-tauri/` scaffolded with strict CSP, minimal capability ACLs, single-instance guard, allow-listed external URL opener, and typed IPC handlers (JSON configs validated).
+- **Remaining / Blocked on Host Prerequisite:**
+  - [ ] Install **Visual Studio C++ Build Tools (Desktop development with C++)** + Windows 10/11 SDK on this workstation (OQ-8), switch default to `stable-x86_64-pc-windows-msvc`, add app icon assets, include `src-tauri` in root `Cargo.toml` workspace `members`, and run `npm run tauri dev` to verify the compiled desktop binary end-to-end.
+  - [ ] Add `localdev-win` owner-only NTFS DACL temp-file helper (can be completed right before MySQL `--defaults-extra-file` in Phase 3E).
+  - [ ] Review `npm audit` findings in frontend dev dependencies (e.g., `esbuild`/`vitest`) before Phase 7.
+- **Exit Gate:** Native MSVC `src-tauri` binary compiles, opens cleanly, Doctor displays live WebView2/VC++/MSVC/Laragon port conflicts (`80`/`3306`/`8000`) inside WebView2, and redaction + settings persistence work end-to-end in the desktop window.
 
 ---
 
