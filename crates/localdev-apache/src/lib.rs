@@ -2,7 +2,9 @@ pub mod config;
 pub mod detect;
 pub mod error;
 pub mod fastcgi;
+pub mod logs;
 pub mod model;
+pub mod supervision;
 
 pub use config::{
     apply_managed_apache_config, ensure_default_web_assets, managed_fcgid_conf_path,
@@ -17,6 +19,7 @@ pub use detect::{
 };
 pub use error::ApacheError;
 pub use fastcgi::{format_apache_path, render_fcgid_conf, validate_fastcgi_integration};
+pub use logs::read_apache_log_tail;
 pub use model::{
     APACHE_LICENSE, APACHE_LOUNGE_DOWNLOAD_URL, ApacheBuildInfo, ApacheConfigSettings,
     ApacheConfigUpdateResult, ApacheDiagnostics, ApacheInstallation, ApacheLogResult,
@@ -25,4 +28,8 @@ pub use model::{
     DEFAULT_FCGID_MAX_PROCESSES_PER_CLASS, DEFAULT_FCGID_MAX_REQUEST_LEN,
     DEFAULT_FCGID_MAX_REQUESTS_PER_PROCESS, FastCgiValidationReport, OFFICIAL_APACHE_HOME_URL,
     OFFICIAL_APACHE_LICENSE_URL, OFFICIAL_APACHE_MOD_FCGID_DOCS_URL, OFFICIAL_APACHE_WIN_DOCS_URL,
+};
+pub use supervision::{
+    APACHE_PROCESS_ID, build_apache_process_spec, map_process_state, reload_managed_apache,
+    set_default_apache, start_managed_apache,
 };
