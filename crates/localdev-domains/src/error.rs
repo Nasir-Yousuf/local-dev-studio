@@ -52,7 +52,7 @@ impl From<DomainError> for ApiError {
                     "Inspect C:\\Windows\\System32\\drivers\\etc\\hosts manually; LocalDev Studio refused to modify malformed markers.",
                 ),
             DomainError::HostsConflict { domain, detail } => ApiError::new(
-                ErrorCode::ConfigError,
+                ErrorCode::Conflict,
                 format!("Domain '{domain}' conflicts with an existing unmanaged hosts entry."),
             )
             .with_detail(detail)
@@ -63,15 +63,15 @@ impl From<DomainError> for ApiError {
                 ErrorCode::ValidationFailed,
                 format!("Exceeded maximum of {max} managed hosts entries."),
             ),
-            DomainError::ConcurrentModification(msg) => {
-                ApiError::new(ErrorCode::ConfigError, msg)
-                    .with_remediation("Refresh and preview the hosts diff again before applying.")
-                    .retryable(true)
-            }
+            DomainError::ConcurrentModification(msg) => ApiError::new(ErrorCode::Conflict, msg)
+                .with_remediation("Refresh and preview the hosts diff again before applying.")
+                .retryable(true),
             DomainError::ReparsePoint(msg) => ApiError::new(ErrorCode::PathOutsideBoundary, msg),
-            DomainError::PermissionDenied(msg) => ApiError::new(ErrorCode::IoError, msg),
+            DomainError::PermissionDenied(msg) => {
+                ApiError::new(ErrorCode::PermissionDenied, msg)
+            }
             DomainError::ElevationCancelled => ApiError::new(
-                ErrorCode::Cancelled,
+                ErrorCode::ElevationCancelled,
                 "Administrator elevation (UAC) was cancelled. Windows hosts was not modified.",
             ),
             DomainError::Io { path, source } => ApiError::new(

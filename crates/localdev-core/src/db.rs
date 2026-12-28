@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppSettings;
 use crate::error::CoreError;
 
-const LATEST_SCHEMA_VERSION: i64 = 3;
+const LATEST_SCHEMA_VERSION: i64 = 4;
 const SETTINGS_KEY: &str = "app_settings";
 
 const MIGRATION_V1: &str = r#"
@@ -122,6 +122,14 @@ ALTER TABLE mysql_instances ADD COLUMN exe_path TEXT;
 ALTER TABLE mysql_instances ADD COLUMN config_path TEXT;
 "#;
 
+const MIGRATION_V4: &str = r#"
+ALTER TABLE virtual_hosts ADD COLUMN include_ipv6 INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE virtual_hosts ADD COLUMN desired_hosts_sync INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE virtual_hosts ADD COLUMN last_hosts_hash TEXT;
+ALTER TABLE virtual_hosts ADD COLUMN last_synced_at TEXT;
+ALTER TABLE virtual_hosts ADD COLUMN last_error TEXT;
+"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeDbRow {
     pub id: String,
@@ -176,6 +184,16 @@ pub struct VirtualHostDbRow {
     pub enabled: bool,
     pub config_path: String,
     pub hosts_synced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualHostDomainMeta {
+    pub id: String,
+    pub include_ipv6: bool,
+    pub desired_hosts_sync: bool,
+    pub last_hosts_hash: Option<String>,
+    pub last_synced_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,6 +372,16 @@ impl MetadataDb {
             tx.execute(
                 "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
                 params![3_i64, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+        }
+
+        if current < 4 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(MIGRATION_V4)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![4_i64, Utc::now().to_rfc3339()],
             )?;
             tx.commit()?;
         }
@@ -816,6 +844,69 @@ impl MetadataDb {
         Ok(())
     }
 
+    pub fn get_virtual_host_domain_meta(
+        &self,
+        id: &str,
+    ) -> Result<Option<VirtualHostDomainMeta>, CoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, include_ipv6, desired_hosts_sync, last_hosts_hash, last_synced_at, last_error
+                 FROM virtual_hosts WHERE id = ?1",
+                params![id],
+                |row| {
+                    let ipv6: i64 = row.get(1)?;
+                    let desired: i64 = row.get(2)?;
+                    Ok(VirtualHostDomainMeta {
+                        id: row.get(0)?,
+                        include_ipv6: ipv6 != 0,
+                        desired_hosts_sync: desired != 0,
+                        last_hosts_hash: row.get(3)?,
+                        last_synced_at: row.get(4)?,
+                        last_error: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub fn set_virtual_host_ipv6(&self, id: &str, include_ipv6: bool) -> Result<(), CoreError> {
+        self.conn.execute(
+            "UPDATE virtual_hosts SET include_ipv6 = ?2 WHERE id = ?1",
+            params![id, include_ipv6 as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_virtual_host_hosts_sync(
+        &self,
+        id: &str,
+        hosts_synced: bool,
+        desired_hosts_sync: bool,
+        last_hosts_hash: Option<&str>,
+        last_error: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let synced_at = hosts_synced.then(|| Utc::now().to_rfc3339());
+        self.conn.execute(
+            "UPDATE virtual_hosts
+             SET hosts_synced = ?2,
+                 desired_hosts_sync = ?3,
+                 last_hosts_hash = COALESCE(?4, last_hosts_hash),
+                 last_synced_at = COALESCE(?5, last_synced_at),
+                 last_error = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                hosts_synced as i64,
+                desired_hosts_sync as i64,
+                last_hosts_hash,
+                synced_at,
+                last_error,
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_service(&self, row: &ServiceDbRow) -> Result<(), CoreError> {
         self.conn.execute(
             "INSERT INTO services (
@@ -1084,6 +1175,27 @@ mod tests {
         let cleared = db.get_service("apache").unwrap().unwrap();
         assert_eq!(cleared.last_pid, None);
         assert!(cleared.last_clean_stop_at.is_some());
+
+        let vh = VirtualHostDbRow {
+            id: "vh-m2".into(),
+            project_id: None,
+            domain: "m2-test.test".into(),
+            document_root: r"C:\projects\m2".into(),
+            php_runtime_id: None,
+            enabled: true,
+            config_path: r"C:\LocalDev\config\apache\vhosts\vh-m2.conf".into(),
+            hosts_synced: false,
+        };
+        db.upsert_virtual_host(&vh).unwrap();
+        db.set_virtual_host_ipv6("vh-m2", true).unwrap();
+        db.update_virtual_host_hosts_sync("vh-m2", true, true, Some("abc123"), None)
+            .unwrap();
+        let meta = db.get_virtual_host_domain_meta("vh-m2").unwrap().unwrap();
+        assert!(meta.include_ipv6);
+        assert!(meta.desired_hosts_sync);
+        assert_eq!(meta.last_hosts_hash.as_deref(), Some("abc123"));
+        assert!(meta.last_synced_at.is_some());
+        assert!(db.get_virtual_host("vh-m2").unwrap().unwrap().hosts_synced);
 
         let row = RuntimeDbRow {
             id: "php-8.4.1-nts".into(),

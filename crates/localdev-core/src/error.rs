@@ -14,6 +14,9 @@ pub enum ErrorCode {
     PrerequisiteMissing,
     NotFound,
     Cancelled,
+    PermissionDenied,
+    ElevationCancelled,
+    Conflict,
     InternalError,
 }
 
