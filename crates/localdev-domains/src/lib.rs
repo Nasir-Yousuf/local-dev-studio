@@ -1,8 +1,15 @@
+pub mod apply;
 pub mod error;
 pub mod hosts_diff;
 pub mod hosts_parser;
 pub mod model;
 pub mod validate;
+
+pub use apply::{
+    EXIT_CONCURRENT_MOD, EXIT_CONFLICT, EXIT_DNS_FLUSH_WARN, EXIT_IO_ERROR, EXIT_MALFORMED_MARKERS,
+    EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_VALIDATION, SIBLING_BACKUP_NAME,
+    apply_hosts_request_to_target, error_to_exit_code, secure_unlink_file, system_hosts_path,
+};
 
 pub use error::DomainError;
 pub use hosts_diff::{build_hosts_diff_preview, detect_external_conflicts};
