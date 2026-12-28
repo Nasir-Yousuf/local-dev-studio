@@ -152,7 +152,7 @@ localdev-studio/
 │   ├── localdev-runtime/             # Runtime metadata, guided vendor import, SHA-256/384 verifier, hardened Zip/PHAR extractor, registry & recovery
 │   ├── localdev-php/                 # Read-only external & managed PHP probing, NTS/TS & PE DLL checks, line-preserving php.ini backup/rollback, reversible CLI selection (Composer contract)
 │   ├── localdev-apache/              # Read-only external & managed Apache 2.4 probing, PE module checks, isolated httpd.conf/fcgid.conf backup/rollback, PHP NTS mod_fcgid gate, httpd -t/-S/-M, Win32 ap<pid>_shutdown & HTTP health probe, bounded redacted logs
-│   ├── localdev-mysql/               # Safe init, my.ini, mysqladmin stop, real ping, DB/user admin, mysqldump backup/restore
+│   ├── localdev-mysql/               # MySQL 8.4 LTS detection (vs MariaDB), isolated my.ini + --validate-config rollback, safe minimal-config --initialize + Credential Manager, non-force-kill supervision, mysql_async TLS + @@datadir identity check, DB/user admin, verified mysqldump backup/restore
 │   ├── localdev-composer/            # PHAR validation, SHA-384 + optional OpenSSL .sig verification, isolated install, explicit-PHP execution engine, safe managed config
 │   ├── localdev-laravel/             # Scaffold, .env preserving editor, artisan typed runner, dev server wrapper
 │   ├── localdev-domains/             # Domain validation, hosts file parser/diff/managed-block builder, helper invocation
