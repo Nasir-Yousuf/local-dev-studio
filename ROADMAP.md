@@ -58,14 +58,16 @@ flowchart LR
 
 ---
 
-## Phase 2 — Process Supervision & Logs Engine
+## Phase 2 — Process Supervision & Diagnostics *(Complete & Verified — Pending Phase 3 Approval)*
 - **Goal:** Battle-tested Windows process lifecycle engine before wiring real servers.
-- **Deliverables:**
-  - `localdev-process` crate: service state machine, `CREATE_NO_WINDOW`, Win32 Job Objects (separate policies for Apache vs MySQL vs CLI tasks), cancellation tokens, timeouts, crash watcher, stale-PID-safe re-attachment.
-  - Operation locks (prevent concurrent start/stop/reconfigure races).
-  - Live log tailer with bounded ring buffer + streaming events + diagnostic `.zip` export (redacted).
-  - Port conflict inspector UI in Dashboard/Diagnostics.
-- **Exit Gate:** All Layer 2 process-fixture tests pass (graceful stop, timeout without kill, crash detection, cancel kills child tree, recycled PID rejection, port conflict detection).
+- **Completed & Verified (2026-12-28 — see [PHASE-2-VERIFICATION.md](./PHASE-2-VERIFICATION.md)):**
+  - [x] `localdev-win/src/process.rs`: `ProcessIdentity` (PID + creation timestamp + normalized exe path), PID-reuse-safe `verify_process_identity` & `terminate_verified_process`, RAII `JobObject` (`kill_on_close` configurable), `signal_named_event`, `CREATE_NO_WINDOW`.
+  - [x] `localdev-process` crate: explicit 9-state machine, strict `ProcessSpec` validation, `RestartPolicy` (`Never`/`OnFailure`/`Always`), `ShutdownStrategy` (`StandardClose`/`StdinLine`/`NamedEvent`/`GracefulCommand`), `allow_force_kill_on_timeout`, decoupled `HealthEvaluator` (`ProcessAlive`/`TcpPort`/`HttpGet`), bounded redacted stdout/stderr capture, per-process async operation locks, cancellation tokens.
+  - [x] **11/11 real child-process integration tests** (`tests/real_process.rs` using `proc-fixture`), **47/47 total Rust tests**, **0 Clippy warnings**, **4/4 Vitest tests**.
+  - [x] Typed Tauri IPC (`process_list`, `process_get_diagnostics`, `process_start`, `process_stop`, `process_restart`, `process_clear_output`) and compact **Processes** Diagnostics UI view.
+- **Deferred / Follow-Up:**
+  - [ ] Live Tauri event push streaming, diagnostic `.zip` export, and SQLite PID re-attachment (pair with real Apache/MySQL integration in Phase 3).
+- **Exit Gate:** Met — all real child-process lifecycle, Job Object orphan cleanup, graceful timeout safety, health probe, port conflict, and cancellation tests pass.
 
 ---
 

@@ -113,5 +113,6 @@ Executed in **Windows Sandbox** or clean Windows 10/11 VM before every beta/stab
 ## 5. Toolchain Verification Policy (GNU vs. MSVC)
 
 - Initial pure-crate unit and Win32 tests for `localdev-core` and `localdev-win` were run on `stable-x86_64-pc-windows-gnu` while Visual Studio C++ Build Tools were absent on the workstation. **GNU-only runs are historical/logic verification only.**
-- **Native Tauri 2 build, launch, single-instance, CSP, and live IPC verification MUST run on `stable-x86_64-pc-windows-msvc`** once MSVC Build Tools and Windows 10/11 SDK are installed (see [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md)).
+- **Native Tauri 2 build, launch, single-instance, CSP, and live IPC verification MUST run on `stable-x86_64-pc-windows-msvc`** (now active and verified — see [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md) and [PHASE-2-VERIFICATION.md](./PHASE-2-VERIFICATION.md)).
+- **Real child-process integration tests** in `crates/localdev-process/tests/real_process.rs` (using `tests/fixture/main.rs`) verify startup, redaction, graceful shutdown, timeout force-kill vs MySQL-safe preserve, crash detection, bounded restarts, TCP/HTTP probes, port conflicts, Job Object grandchild cleanup, and cancellation — all 11 passing under MSVC.
 - Do not mark a desktop phase complete based solely on mocked tests or GNU-only compilation.

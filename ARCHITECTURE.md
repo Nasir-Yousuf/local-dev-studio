@@ -253,30 +253,35 @@ Avoid dependency bloat. Recommended core dependencies:
 
 ## 7. Process Supervision & Lifecycle Architecture
 
-### 7.1 Service State Machine
+### 7.1 Implemented Process State Machine (`crates/localdev-process`)
+
+The Phase 2 supervisor enforces an explicit 9-state lifecycle. **Invariant:** a freshly spawned process enters `Starting` → `Running`, never directly to `Healthy`. Only a passing probe from the decoupled `HealthEvaluator` promotes `Running` → `Healthy`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> NotInstalled
-    NotInstalled --> Stopped: Runtime installed & verified
-    Stopped --> CheckingPorts: Start requested
-    CheckingPorts --> ExternalConflict: Port owned by non-LocalDev PID
-    CheckingPorts --> PreflightFailed: Config test / data guard failed
-    CheckingPorts --> Starting: Port free & preflight OK
-    Starting --> Healthy: Real readiness probe passed
-    Starting --> Degraded: Process alive, probe timed out
-    Starting --> Crashed: Process exited unexpectedly
-    Healthy --> Crashed: Unexpected exit / watcher alert
-    Healthy --> Degraded: Consecutive health probes failed
-    Degraded --> Healthy: Probe recovers
-    Healthy --> Stopping: Stop requested
-    Degraded --> Stopping: Stop requested
-    Stopping --> Stopped: Graceful exit confirmed
-    Stopping --> StopTimeout: Exceeded grace window (user notified)
-    StopTimeout --> Stopped: Process exited later
-    Crashed --> Stopped: User acknowledged / reset
-    ExternalConflict --> Stopped: Port freed / port changed
-    PreflightFailed --> Stopped: Config fixed
+    [*] --> NotStarted
+    NotStarted --> Starting: start()
+    Starting --> Running: spawn + identity captured
+    Starting --> Failed: port conflict / spawn error
+    Starting --> Stopped: cancelled
+    Starting --> Crashed: immediate abnormal exit
+    Running --> Healthy: health probe threshold met
+    Running --> Degraded: health probe failures >= threshold
+    Healthy --> Degraded: consecutive failures >= threshold
+    Degraded --> Healthy: probe recovers
+    Running --> Stopping: stop()
+    Healthy --> Stopping: stop()
+    Degraded --> Stopping: stop()
+    Stopping --> Stopped: graceful exit (or allowed force-kill)
+    Stopping --> Failed: timeout (force-kill disabled) / cancelled
+    Running --> Crashed: unexpected non-zero exit
+    Healthy --> Crashed: unexpected non-zero exit
+    Degraded --> Crashed: unexpected non-zero exit
+    Crashed --> Starting: bounded RestartPolicy / manual start
+    Failed --> Starting: manual start
+    Stopped --> Starting: manual start
+    Crashed --> Stopped: clear / reset
+    Failed --> Stopped: clear / reset
 ```
 
 ### 7.2 Windows Process Management Strategy
