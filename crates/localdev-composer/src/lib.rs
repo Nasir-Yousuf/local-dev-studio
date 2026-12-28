@@ -1,15 +1,25 @@
+pub mod config;
 pub mod detect;
 pub mod error;
+pub mod execution;
 pub mod install;
 pub mod model;
 pub mod selection;
 pub mod verify;
 
+pub use config::{
+    ComposerConfigUpdateResult, managed_composer_config_path, read_managed_composer_config,
+    validate_composer_config, write_managed_composer_config,
+};
 pub use detect::{
     detect_external_composers, discover_managed_composers, parse_composer_version,
     probe_composer_with_php, validate_phar_file,
 };
 pub use error::ComposerError;
+pub use execution::{
+    build_composer_args, build_composer_env, is_newer_version, run_composer_action,
+    validate_package_spec, validate_project_dir,
+};
 pub use install::{InstallComposerRequest, install_composer_from_phar};
 pub use model::{
     COMPOSER_LICENSE, ComposerAction, ComposerConfigSettings, ComposerExecutionContext,
