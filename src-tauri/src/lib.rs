@@ -1,16 +1,21 @@
+pub mod orchestrator;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use localdev_apache::{
     APACHE_LOUNGE_DOWNLOAD_URL, APACHE_PROCESS_ID, ApacheBuildInfo, ApacheConfigSettings,
     ApacheConfigUpdateResult, ApacheDiagnostics, ApacheError, ApacheInstallation, ApacheLogResult,
     ApacheState, ApacheStatusSnapshot, FastCgiValidationReport, OFFICIAL_APACHE_HOME_URL,
     OFFICIAL_APACHE_LICENSE_URL, OFFICIAL_APACHE_MOD_FCGID_DOCS_URL, OFFICIAL_APACHE_WIN_DOCS_URL,
-    apply_managed_apache_config, detect_external_apache_installations,
-    discover_managed_apache_installations, ensure_default_web_assets, managed_httpd_conf_path,
-    map_process_state, parse_loaded_modules, read_apache_log_tail, reload_managed_apache,
-    run_httpd_check, set_default_apache, start_managed_apache, validate_fastcgi_integration,
+    VirtualHostApplyResult, VirtualHostSpec, apply_managed_apache_config,
+    detect_external_apache_installations, discover_managed_apache_installations,
+    ensure_default_web_assets, list_virtual_hosts, managed_httpd_conf_path, map_process_state,
+    parse_loaded_modules, read_apache_log_tail, reload_managed_apache, remove_virtual_host,
+    run_httpd_check, set_default_apache, set_virtual_host_enabled, start_managed_apache,
+    upsert_virtual_host, validate_fastcgi_integration,
 };
 use localdev_composer::{
     ComposerAction, ComposerConfigSettings, ComposerConfigUpdateResult, ComposerError,
@@ -18,12 +23,12 @@ use localdev_composer::{
     OFFICIAL_COMPOSER_DOWNLOAD_URL, OFFICIAL_COMPOSER_HOME_URL, OFFICIAL_COMPOSER_PUBKEYS_URL,
     build_execution_context, detect_external_composers, discover_managed_composers,
     install_composer_from_phar, managed_composer_config_path, read_managed_composer_config,
-    run_composer_action, set_default_composer, write_managed_composer_config,
+    run_composer_action_with_root, set_default_composer, write_managed_composer_config,
 };
 use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};
 use localdev_core::{
     ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, MysqlInstanceDbRow,
-    PathWarnings, SecretRedactor, StoragePaths,
+    PathWarnings, SecretRedactor, StoragePaths, VirtualHostDbRow,
 };
 use localdev_mysql::{
     BackupRecord, DEFAULT_MYSQL_GRACEFUL_TIMEOUT_SECS, DatabaseInfo, MysqlBackupParams,
@@ -41,12 +46,13 @@ use localdev_mysql::{
     update_user_password, verify_instance_identity,
 };
 use localdev_php::{
-    EDITABLE_INI_KEYS, ExtensionToggle, IniUpdateResult, PhpBuildInfo, PhpCliSelection,
-    PhpValidationReport, detect_external_php_installations, discover_managed_php_installations,
-    ensure_managed_ini_from_template, get_composer_php_context, parse_ini_directives,
-    set_default_cli_php, update_managed_php_ini, validate_php_installation,
+    CaBundleImportResult, CaBundleInfo, EDITABLE_INI_KEYS, ExtensionToggle, IniUpdateResult,
+    PhpBuildInfo, PhpCliSelection, PhpValidationReport, detect_external_php_installations,
+    discover_managed_php_installations, ensure_managed_ini_from_template, get_composer_php_context,
+    import_ca_bundle, inspect_managed_ca_bundle, parse_ini_directives, set_default_cli_php,
+    update_managed_php_ini, validate_php_installation, wire_ca_bundle_into_php_ini,
 };
-use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary};
+use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary, RecoveryOutcome};
 use localdev_runtime::{
     DetectedArchive, ExtractionLimits, ImportRuntimeRequest, OfficialVendorGuide, RecoveryReport,
     RuntimeMetadata, ValidationReport, detect_downloaded_archives, discover_runtimes_from_disk,
@@ -58,9 +64,14 @@ use localdev_win::{
     inspect_service_ports, run_prerequisite_checks,
 };
 use serde::Serialize;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
+
+use crate::orchestrator::{
+    StackOperationReport, StackStatus, active_managed_services, build_stack_status,
+    execute_stack_start_all, execute_stack_stop_all, recover_persisted_services,
+};
 
 const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     OFFICIAL_MSVC_BUILD_TOOLS_URL,
@@ -85,6 +96,8 @@ pub struct AppState {
     db: Mutex<MetadataDb>,
     redactor: SecretRedactor,
     process_manager: ProcessManager,
+    stack_op_lock: tokio::sync::Mutex<()>,
+    allow_exit: AtomicBool,
     _logging_guard: LoggingGuard,
 }
 
@@ -871,6 +884,14 @@ async fn composer_run_action(
         (paths, db_path, state.redactor.clone())
     };
 
+    let paths_for_root = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        paths
+    };
     let (ctx, cfg) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         let ctx = build_execution_context(
@@ -898,11 +919,12 @@ async fn composer_run_action(
     let timeout = std::time::Duration::from_secs(cfg.process_timeout_secs.clamp(10, 1800));
     let cancel = CancellationToken::new();
 
-    run_composer_action(
+    run_composer_action_with_root(
         &ctx,
         &cfg,
         &action,
         wd.as_deref(),
+        Some(paths_for_root.data_root()),
         timeout,
         &redactor,
         &cancel,
@@ -2092,6 +2114,359 @@ fn system_open_official_url(app: tauri::AppHandle, url: String) -> Result<(), Ap
     })
 }
 
+#[tauri::command]
+fn php_inspect_ca_bundle(state: State<'_, AppState>) -> Result<CaBundleInfo, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    Ok(inspect_managed_ca_bundle(&paths))
+}
+
+#[tauri::command]
+fn php_import_ca_bundle(
+    state: State<'_, AppState>,
+    source_path: String,
+    expected_sha256: Option<String>,
+) -> Result<CaBundleImportResult, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    let expected = expected_sha256
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    import_ca_bundle(
+        &paths,
+        PathBuf::from(source_path).as_path(),
+        expected.as_deref(),
+        &CancellationToken::new(),
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn php_wire_ca_bundle(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> Result<IniUpdateResult, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (_, paths) = current_paths(&db)?;
+    let php = discover_managed_php_installations(&paths, &db)
+        .map_err(ApiError::from)?
+        .into_iter()
+        .find(|p| p.runtime_id.as_deref() == Some(runtime_id.as_str()))
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!("Managed PHP runtime '{runtime_id}' not found."),
+            )
+        })?;
+    let install_dir = PathBuf::from(&php.executable_path)
+        .parent()
+        .map(PathBuf::from)
+        .ok_or_else(|| ApiError::new(ErrorCode::ValidationFailed, "Invalid PHP path."))?;
+    let ini_path = ensure_managed_ini_from_template(&paths, &runtime_id, &install_dir)
+        .map_err(ApiError::from)?;
+    let bundle = inspect_managed_ca_bundle(&paths);
+    if !bundle.exists {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            "No managed CA bundle imported yet. Import cacert.pem first.",
+        ));
+    }
+    wire_ca_bundle_into_php_ini(
+        &paths,
+        &runtime_id,
+        PathBuf::from(&php.executable_path).as_path(),
+        &ini_path,
+        PathBuf::from(&bundle.path).as_path(),
+    )
+    .map_err(ApiError::from)
+}
+
+#[tauri::command]
+fn apache_list_vhosts(state: State<'_, AppState>) -> Result<Vec<VirtualHostDbRow>, ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    list_virtual_hosts(&db).map_err(ApiError::from)
+}
+
+#[tauri::command]
+async fn apache_upsert_vhost(
+    state: State<'_, AppState>,
+    spec: VirtualHostSpec,
+) -> Result<VirtualHostApplyResult, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, apache_info) = resolve_active_apache_info(&paths, &db)?;
+        let php_info = if let Some(ref pid) = spec.php_runtime_id {
+            let phps = discover_managed_php_installations(&paths, &db).map_err(ApiError::from)?;
+            Some(
+                phps.into_iter()
+                    .find(|p| p.runtime_id.as_deref() == Some(pid.as_str()))
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            ErrorCode::NotFound,
+                            format!("Managed PHP runtime '{pid}' not found."),
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        upsert_virtual_host(&paths, &db, &apache_info, &spec, php_info.as_ref(), None)
+            .map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn apache_set_vhost_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<VirtualHostApplyResult, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, apache_info) = resolve_active_apache_info(&paths, &db)?;
+        set_virtual_host_enabled(&paths, &db, &apache_info, &id, enabled).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn apache_remove_vhost(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<String>, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let (_, apache_info) = resolve_active_apache_info(&paths, &db)?;
+        remove_virtual_host(&paths, &db, &apache_info, &id).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+type MysqlStackTarget = (
+    String,
+    localdev_mysql::MysqlBuildInfo,
+    PathBuf,
+    String,
+    u16,
+    u64,
+);
+type ApacheStackTarget = (ApacheBuildInfo, String, u16);
+
+fn resolve_stack_targets(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+) -> (Option<MysqlStackTarget>, Option<ApacheStackTarget>) {
+    let settings = db.get_settings().unwrap_or_default();
+    let mysql_target = db.list_mysql_instances().ok().and_then(|rows| {
+        let chosen = rows.into_iter().find(|r| {
+            r.initialized_at.is_some()
+                || is_instance_initialized(PathBuf::from(&r.data_dir).as_path())
+        })?;
+        let (_, info) = resolve_mysql_instance_and_info(paths, db, &chosen.id).ok()?;
+        Some((
+            chosen.id,
+            info,
+            PathBuf::from(chosen.data_dir),
+            chosen.bind_address,
+            chosen.port,
+            settings.graceful_mysql_timeout_secs,
+        ))
+    });
+    let apache_target = resolve_active_apache_info(paths, db)
+        .ok()
+        .map(|(s, info)| (info, s.bind_address, s.apache_port));
+    (mysql_target, apache_target)
+}
+
+#[tauri::command]
+async fn stack_get_status(state: State<'_, AppState>) -> Result<StackStatus, ApiError> {
+    let (settings, paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (settings, paths, db_path, state.redactor.clone())
+    };
+    let mysql_pair = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).ok()?;
+        let row = db
+            .list_mysql_instances()
+            .ok()?
+            .into_iter()
+            .find(|r| r.initialized_at.is_some())?;
+        Some((row.id, row.port))
+    })
+    .await
+    .unwrap_or(None);
+
+    let db_path2 = paths.metadata_db_path();
+    let recoveries = recover_persisted_services(&paths, &db_path2, &redactor).await;
+    Ok(build_stack_status(
+        &state.process_manager,
+        mysql_pair,
+        Some(settings.apache_port),
+        recoveries,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn stack_recover_processes(
+    state: State<'_, AppState>,
+) -> Result<Vec<RecoveryOutcome>, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    Ok(recover_persisted_services(&paths, &db_path, &redactor).await)
+}
+
+#[tauri::command]
+async fn stack_start_all(state: State<'_, AppState>) -> Result<StackOperationReport, ApiError> {
+    let _guard = state.stack_op_lock.lock().await;
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let paths_c = paths.clone();
+    let db_p = db_path.clone();
+    let (mysql_target, apache_target) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_p).map_err(ApiError::from)?;
+        Ok::<_, ApiError>(resolve_stack_targets(&paths_c, &db))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    Ok(execute_stack_start_all(
+        &state.process_manager,
+        &paths,
+        &db_path,
+        &redactor,
+        mysql_target,
+        apache_target,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn stack_stop_all(state: State<'_, AppState>) -> Result<StackOperationReport, ApiError> {
+    let _guard = state.stack_op_lock.lock().await;
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path, state.redactor.clone())
+    };
+    let paths_c = paths.clone();
+    let db_p = db_path.clone();
+    let (mysql_target, apache_target) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_p).map_err(ApiError::from)?;
+        Ok::<_, ApiError>(resolve_stack_targets(&paths_c, &db))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    let mysql_stop_target =
+        mysql_target.map(|(id, info, _, bind, port, timeout)| (id, info, bind, port, timeout));
+    let apache_port = apache_target.map(|(_, _, p)| p);
+    Ok(execute_stack_stop_all(
+        &state.process_manager,
+        &paths,
+        &db_path,
+        &redactor,
+        mysql_stop_target,
+        apache_port,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn app_quit_with_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<Option<StackOperationReport>, ApiError> {
+    match mode.as_str() {
+        "stop_all" => {
+            let report = stack_stop_all(state.clone()).await?;
+            if !report.succeeded {
+                return Ok(Some(report));
+            }
+            state.allow_exit.store(true, Ordering::SeqCst);
+            app.exit(0);
+            Ok(Some(report))
+        }
+        "leave_running" => {
+            // Persisted identities remain in SQLite for safe verification on next launch.
+            state.allow_exit.store(true, Ordering::SeqCst);
+            app.exit(0);
+            Ok(None)
+        }
+        _ => Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Invalid quit mode. Expected 'stop_all' or 'leave_running'.",
+        )),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let bootstrap_paths = StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
@@ -2128,7 +2503,23 @@ pub fn run() {
             db: Mutex::new(db),
             redactor,
             process_manager,
+            stack_op_lock: tokio::sync::Mutex::new(()),
+            allow_exit: AtomicBool::new(false),
             _logging_guard: logging_guard,
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.allow_exit.load(Ordering::SeqCst) {
+                    return;
+                }
+                let active =
+                    tauri::async_runtime::block_on(active_managed_services(&state.process_manager));
+                if !active.is_empty() {
+                    api.prevent_close();
+                    let _ = window.emit("localdev://exit-requested", active);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             settings_get,
@@ -2137,6 +2528,11 @@ pub fn run() {
             system_get_port_conflicts,
             logs_read_app_tail,
             system_open_official_url,
+            stack_get_status,
+            stack_recover_processes,
+            stack_start_all,
+            stack_stop_all,
+            app_quit_with_mode,
             process_list,
             process_get_diagnostics,
             process_start,
@@ -2155,6 +2551,9 @@ pub fn run() {
             php_set_default_cli,
             php_read_managed_ini,
             php_update_managed_ini,
+            php_inspect_ca_bundle,
+            php_import_ca_bundle,
+            php_wire_ca_bundle,
             composer_list_installations,
             composer_install_phar,
             composer_set_default,
@@ -2172,6 +2571,10 @@ pub fn run() {
             apache_restart,
             apache_reload,
             apache_get_logs,
+            apache_list_vhosts,
+            apache_upsert_vhost,
+            apache_set_vhost_enabled,
+            apache_remove_vhost,
             mysql_list_installations,
             mysql_set_active_runtime,
             mysql_create_instance,
