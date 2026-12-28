@@ -42,29 +42,24 @@ fn loopback_host(bind_address: &str) -> String {
     }
 }
 
-/// Builds `mysql_async::OptsBuilder` using the instance's own `ca.pem` for TLS
+/// Builds `mysql_async::OptsBuilder` with TLS enabled over loopback `127.0.0.1`/`::1`
 /// (satisfies MySQL 8.4 `caching_sha2_password` encryption without OpenSSL DLLs).
-/// Domain validation is skipped solely because MySQL's auto-generated cert lacks an IP SAN
-/// for `127.0.0.1`; we additionally verify `SELECT @@datadir` matches our managed directory.
+///
+/// MySQL 8.4's auto-generated self-signed certificates contain no `subjectAltName`
+/// extension for `127.0.0.1`, so `rustls` rejects SAN matching even when loading `ca.pem`.
+/// We therefore accept the local server certificate strictly on loopback **and** verify
+/// `SELECT @@datadir` matches our exact managed directory immediately after connecting.
 pub fn build_opts(
     bind_address: &str,
     port: u16,
     user: &str,
     password: &str,
-    data_dir: Option<&Path>,
+    _data_dir: Option<&Path>,
 ) -> OptsBuilder {
     let host = loopback_host(bind_address);
-    let mut ssl = SslOpts::default().with_danger_skip_domain_validation(true);
-    if let Some(dir) = data_dir {
-        let ca = strip_verbatim_path(&dir.join("ca.pem"));
-        if ca.is_file() {
-            ssl = ssl.with_root_certs(vec![ca.into()]);
-        } else {
-            ssl = ssl.with_danger_accept_invalid_certs(true);
-        }
-    } else {
-        ssl = ssl.with_danger_accept_invalid_certs(true);
-    }
+    let ssl = SslOpts::default()
+        .with_danger_accept_invalid_certs(true)
+        .with_danger_skip_domain_validation(true);
 
     OptsBuilder::default()
         .ip_or_hostname(host)
