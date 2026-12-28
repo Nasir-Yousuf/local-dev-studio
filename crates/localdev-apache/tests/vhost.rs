@@ -382,10 +382,17 @@ async fn real_apache_fail_closed_denies_php_and_env_plaintext_without_fastcgi() 
     assert!(!main_text.contains("<IfModule fcgid_module>"));
 
     // Place a static file, a PHP file with secret marker, and a `.env` file in a vhost docroot.
-    let site_dir = paths.default_projects_dir().join("static-site").join("public");
+    let site_dir = paths
+        .default_projects_dir()
+        .join("static-site")
+        .join("public");
     fs::create_dir_all(&site_dir).unwrap();
     fs::write(site_dir.join("index.html"), "STATIC_OK").unwrap();
-    fs::write(site_dir.join("secret.php"), "<?php echo 'PHP_SECRET_CANARY_42';").unwrap();
+    fs::write(
+        site_dir.join("secret.php"),
+        "<?php echo 'PHP_SECRET_CANARY_42';",
+    )
+    .unwrap();
     fs::write(site_dir.join(".env"), "DB_PASSWORD=ENV_SECRET_CANARY_99\n").unwrap();
 
     let spec = VirtualHostSpec {
@@ -424,10 +431,19 @@ async fn real_apache_fail_closed_denies_php_and_env_plaintext_without_fastcgi() 
 
     assert!(ok_static.contains("200 OK"), "static: {ok_static}");
     assert!(ok_static.contains("STATIC_OK"), "static: {ok_static}");
-    assert!(deny_php.contains("403 Forbidden"), "php must be 403: {deny_php}");
-    assert!(!deny_php.contains("PHP_SECRET_CANARY_42"), "PHP source leaked!");
+    assert!(
+        deny_php.contains("403 Forbidden"),
+        "php must be 403: {deny_php}"
+    );
+    assert!(
+        !deny_php.contains("PHP_SECRET_CANARY_42"),
+        "PHP source leaked!"
+    );
     assert!(!deny_php.contains("<?php"), "PHP tag leaked!");
-    assert!(deny_env.contains("403 Forbidden"), ".env must be 403: {deny_env}");
+    assert!(
+        deny_env.contains("403 Forbidden"),
+        ".env must be 403: {deny_env}"
+    );
     assert!(!deny_env.contains("ENV_SECRET_CANARY_99"), ".env leaked!");
 
     // Refuses disabling FastCGI when an enabled PHP vhost exists, and refuses starting Apache
@@ -438,13 +454,19 @@ async fn real_apache_fail_closed_denies_php_and_env_plaintext_without_fastcgi() 
         "<VirtualHost *:8080>\r\n    ServerName php-app.test\r\n    SetHandler fcgid-script\r\n    FcgidWrapper \"C:/php/php-cgi.exe\" .php\r\n</VirtualHost>\r\n",
     )
     .unwrap();
-    assert_eq!(find_enabled_php_vhosts(&paths), vec!["php-app.conf".to_string()]);
+    assert_eq!(
+        find_enabled_php_vhosts(&paths),
+        vec!["php-app.conf".to_string()]
+    );
     assert!(matches!(
         apply_managed_apache_config(&paths, &apache_info, &cfg, None),
         Err(ApacheError::FastCgiIncompatible(_))
     ));
     let start_err = start_managed_apache(&mgr, &apache_info, &main_conf, "127.0.0.1", port).await;
-    assert!(matches!(start_err, Err(ApacheError::FastCgiIncompatible(_))));
+    assert!(matches!(
+        start_err,
+        Err(ApacheError::FastCgiIncompatible(_))
+    ));
     let _ = fs::remove_file(&rogue_php_vhost);
 
     // Refuses creating a PHP-enabled VirtualHost when `fcgid.conf` is missing.

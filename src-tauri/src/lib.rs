@@ -3,8 +3,8 @@ pub mod orchestrator;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use localdev_apache::{
     APACHE_LOUNGE_DOWNLOAD_URL, APACHE_PROCESS_ID, ApacheBuildInfo, ApacheConfigSettings,
@@ -1003,7 +1003,12 @@ async fn composer_cancel_action(
     task_id: String,
 ) -> Result<bool, ApiError> {
     let clean_id = validate_composer_task_id(&task_id)?;
-    let token = state.active_composer_tasks.lock().await.get(&clean_id).cloned();
+    let token = state
+        .active_composer_tasks
+        .lock()
+        .await
+        .get(&clean_id)
+        .cloned();
     if let Some(cancel) = token {
         cancel.cancel();
         Ok(true)

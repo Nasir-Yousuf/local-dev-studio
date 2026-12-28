@@ -107,9 +107,8 @@ pub fn httpd_conf_includes_fcgid(httpd_conf: &Path) -> bool {
 /// and reparse-point escapes can never be exposed. Uses the same shared boundary rules as
 /// `localdev-composer` (while allowing `<DataRoot>\www` as Apache's default static root).
 pub fn validate_document_root(doc_root: &Path, data_root: &Path) -> Result<PathBuf, ApacheError> {
-    let canon_doc = resolve_candidate_path(doc_root).map_err(|e| {
-        ApacheError::UnsafePath(e.to_string())
-    })?;
+    let canon_doc =
+        resolve_candidate_path(doc_root).map_err(|e| ApacheError::UnsafePath(e.to_string()))?;
     if !doc_root.is_dir() {
         return Err(ApacheError::UnsafePath(format!(
             "DocumentRoot directory does not exist: {}",

@@ -22,9 +22,9 @@ pub use detect::{
 pub use error::ApacheError;
 pub use fastcgi::{
     DOTENV_FILES_PATTERN, PHP_NON_EXEC_SOURCE_PATTERN, PHP_SOURCE_FILES_PATTERN,
-    default_fcgid_max_requests, format_apache_path, render_dotenv_deny_block, render_fcgid_conf,
-    render_fcgid_cmd_options, render_php_deny_block, render_php_non_exec_deny_block,
-    validate_fastcgi_integration,
+    default_fcgid_max_requests, format_apache_path, render_dotenv_deny_block,
+    render_fcgid_cmd_options, render_fcgid_conf, render_php_deny_block,
+    render_php_non_exec_deny_block, validate_fastcgi_integration,
 };
 pub use logs::read_apache_log_tail;
 pub use model::{
