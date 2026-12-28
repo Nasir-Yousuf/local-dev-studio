@@ -115,7 +115,11 @@ fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
     }
 
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(OsString::from_wide(&buf[..len]).to_string_lossy().into_owned())
+    Some(
+        OsString::from_wide(&buf[..len])
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 fn reg_read_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
@@ -209,8 +213,9 @@ pub fn check_vc_redist_x64() -> PrerequisiteCheck {
             state,
             detected_version: version,
             detail: detail.into(),
-            instructions: (state != PrerequisiteState::Ready)
-                .then(|| "Download and install the latest x64 VC++ Redistributable from Microsoft.".into()),
+            instructions: (state != PrerequisiteState::Ready).then(|| {
+                "Download and install the latest x64 VC++ Redistributable from Microsoft.".into()
+            }),
             official_url: (state != PrerequisiteState::Ready)
                 .then(|| OFFICIAL_VC_REDIST_URL.into()),
         }
@@ -244,14 +249,14 @@ pub fn check_build_tools() -> BuildToolsReport {
         .lines()
         .any(|line| line.contains("x86_64-pc-windows-msvc") && line.contains("default"));
 
-    let vswhere_path = PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    let vswhere_path =
+        PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
     let vswhere_found = vswhere_path.exists();
 
     let cl_or_link_found = has_msvc_linker(&vswhere_path);
     let windows_sdk_libs_found = has_windows_sdk_libs();
 
-    let ready_for_msvc_build =
-        rust_msvc_installed && cl_or_link_found && windows_sdk_libs_found;
+    let ready_for_msvc_build = rust_msvc_installed && cl_or_link_found && windows_sdk_libs_found;
 
     let mut instructions = Vec::new();
     if !cl_or_link_found || !windows_sdk_libs_found {
@@ -410,8 +415,9 @@ pub fn run_prerequisite_checks(data_root: &Path) -> Vec<PrerequisiteCheck> {
             state,
             detected_version: Some(format!("{free_gb:.1} GB free")),
             detail: format!("Checked volume hosting {}.", space.path),
-            instructions: (state != PrerequisiteState::Ready)
-                .then(|| "Free at least 5 GB before installing runtimes and creating databases.".into()),
+            instructions: (state != PrerequisiteState::Ready).then(|| {
+                "Free at least 5 GB before installing runtimes and creating databases.".into()
+            }),
             official_url: None,
         });
     }

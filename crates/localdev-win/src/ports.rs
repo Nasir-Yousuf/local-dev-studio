@@ -200,8 +200,20 @@ pub fn inspect_service_ports(apache_port: u16, mysql_port: u16) -> Vec<PortConfl
     let occupied: BTreeSet<u16> = listeners.iter().map(|l| l.port).collect();
 
     vec![
-        build_report("apache", apache_port, SUGGESTED_ALT_APACHE_PORT, &listeners, &occupied),
-        build_report("mysql", mysql_port, SUGGESTED_ALT_MYSQL_PORT, &listeners, &occupied),
+        build_report(
+            "apache",
+            apache_port,
+            SUGGESTED_ALT_APACHE_PORT,
+            &listeners,
+            &occupied,
+        ),
+        build_report(
+            "mysql",
+            mysql_port,
+            SUGGESTED_ALT_MYSQL_PORT,
+            &listeners,
+            &occupied,
+        ),
     ]
 }
 

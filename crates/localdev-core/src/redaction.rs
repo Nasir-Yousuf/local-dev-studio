@@ -129,7 +129,9 @@ fn redact_assignment(line: &str, key: &str, sep: char) -> String {
                 }
             } else {
                 let end = val
-                    .find(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '&' || c == '}')
+                    .find(|c: char| {
+                        c.is_whitespace() || c == ',' || c == ';' || c == '&' || c == '}'
+                    })
                     .unwrap_or(val.len());
                 if end == 0 {
                     rest = val;

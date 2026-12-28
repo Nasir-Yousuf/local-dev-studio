@@ -88,11 +88,12 @@ impl From<CoreError> for ApiError {
             CoreError::Validation(msg) => ApiError::new(ErrorCode::ValidationFailed, msg),
             CoreError::PathBoundary(msg) => ApiError::new(ErrorCode::PathOutsideBoundary, msg)
                 .with_remediation("Choose a path inside the configured LocalDev directory."),
-            CoreError::Io { path, source } => {
-                ApiError::new(ErrorCode::IoError, format!("File operation failed for {path}"))
-                    .with_detail(source.to_string())
-                    .with_remediation("Verify disk space, path length, and folder permissions.")
-            }
+            CoreError::Io { path, source } => ApiError::new(
+                ErrorCode::IoError,
+                format!("File operation failed for {path}"),
+            )
+            .with_detail(source.to_string())
+            .with_remediation("Verify disk space, path length, and folder permissions."),
             CoreError::Database(e) => ApiError::new(
                 ErrorCode::DatabaseError,
                 "Failed to access LocalDev Studio metadata database.",

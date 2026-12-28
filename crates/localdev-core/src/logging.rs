@@ -65,10 +65,7 @@ impl<'a> MakeWriter<'a> for RedactingMakeWriter {
 
 /// Initializes structured daily rolling JSONL logging inside `logs_dir`.
 /// Secrets matching `redactor` patterns or registered values are scrubbed before writing.
-pub fn init_logging(
-    logs_dir: &Path,
-    redactor: SecretRedactor,
-) -> Result<LoggingGuard, CoreError> {
+pub fn init_logging(logs_dir: &Path, redactor: SecretRedactor) -> Result<LoggingGuard, CoreError> {
     std::fs::create_dir_all(logs_dir).map_err(|source| CoreError::Io {
         path: logs_dir.display().to_string(),
         source,
