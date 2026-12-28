@@ -2212,6 +2212,7 @@ dependencies = [
  "localdev-apache",
  "localdev-composer",
  "localdev-core",
+ "localdev-domains",
  "localdev-mysql",
  "localdev-php",
  "localdev-process",

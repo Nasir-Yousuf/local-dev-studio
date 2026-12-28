@@ -30,6 +30,7 @@ localdev-php = { path = "../crates/localdev-php" }
 localdev-composer = { path = "../crates/localdev-composer" }
 localdev-apache = { path = "../crates/localdev-apache" }
 localdev-mysql = { path = "../crates/localdev-mysql" }
+localdev-domains = { path = "../crates/localdev-domains" }
 
 [dev-dependencies]
 chrono.workspace = true
