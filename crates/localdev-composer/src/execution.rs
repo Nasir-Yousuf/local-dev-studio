@@ -4,6 +4,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use localdev_core::SecretRedactor;
+use localdev_core::paths::{
+    is_protected_system_path, is_reparse_point, resolve_candidate_path,
+    validate_new_project_dir_in_data_root,
+};
 use localdev_process::is_sensitive_env_key;
 use localdev_win::CREATE_NO_WINDOW;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -19,24 +23,6 @@ use crate::model::{
 const MAX_OUTPUT_LINES: usize = 500;
 const MAX_LINE_BYTES: usize = 4096;
 pub const ALLOWED_STABILITIES: &[&str] = &["stable", "RC", "beta", "alpha", "dev"];
-
-fn normalize_for_boundary_check(path: &Path) -> String {
-    let raw = strip_verbatim_path(path).display().to_string();
-    let trimmed = raw.trim_end_matches(['\\', '/']);
-    if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\").to_ascii_lowercase()
-    } else {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
-    }
-}
-
-fn is_path_within(candidate: &str, root: &str) -> bool {
-    let root_norm = root.trim_end_matches('\\');
-    candidate == root_norm
-        || candidate
-            .strip_prefix(root_norm)
-            .is_some_and(|rest| rest.starts_with('\\'))
-}
 
 /// Validates Composer stability allow-list (`stable`, `RC`, `beta`, `alpha`, `dev`).
 pub fn validate_stability(stability: &str) -> Result<String, ComposerError> {
@@ -83,86 +69,36 @@ pub fn validate_version_constraint(version: &str) -> Result<String, ComposerErro
 /// Validates a target directory for `composer create-project`:
 /// - Must be an absolute path without `..` traversal or null bytes
 /// - Must not be a drive root or protected OS directory (`Windows`, `Program Files`, `ProgramData`)
-/// - Must not be inside LocalDev Studio's internal Data Root when supplied
+/// - When `data_root` is provided, **must** reside strictly inside `<DataRoot>\projects\`
+///   (permitting nested project dirs like `<DataRoot>\projects\team\app`), while rejecting
+///   the Data Root itself, `projects` root itself, all internal LocalDev dirs (`data`, `config`,
+///   `backups`, `logs`, `cache`, `runtimes`, `www`), and `%LOCALAPPDATA%\LocalDevStudio`
+/// - Rejects symlinks and Windows reparse points (junctions) escaping the boundary
 /// - If it already exists, it must be a **strictly empty** directory (never overwrites files!)
 pub fn validate_create_project_target(
     target: &Path,
     data_root: Option<&Path>,
 ) -> Result<PathBuf, ComposerError> {
-    let raw = target.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
-        return Err(ComposerError::UnsafeProjectDir(
-            "Target directory path is empty or contains invalid characters.".into(),
-        ));
-    }
-    if !target.is_absolute() {
-        return Err(ComposerError::UnsafeProjectDir(format!(
-            "Target directory must be an absolute path: {}",
-            target.display()
-        )));
-    }
-    if target
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(ComposerError::UnsafeProjectDir(format!(
-            "Target directory cannot contain parent traversal ('..'): {}",
-            target.display()
-        )));
+    if let Some(root) = data_root {
+        return validate_new_project_dir_in_data_root(target, root)
+            .map_err(|e| ComposerError::UnsafeProjectDir(e.to_string()));
     }
 
-    // Resolve against the deepest existing ancestor so symlinks/junctions cannot bypass boundaries.
-    let mut probe = target.to_path_buf();
-    let mut missing_tail = Vec::new();
-    while !probe.exists() {
-        let Some(name) = probe.file_name() else {
-            return Err(ComposerError::UnsafeProjectDir(format!(
-                "Target directory root does not exist: {}",
-                target.display()
-            )));
-        };
-        missing_tail.push(name.to_os_string());
-        if !probe.pop() {
-            return Err(ComposerError::UnsafeProjectDir(format!(
-                "Target directory root does not exist: {}",
-                target.display()
-            )));
-        }
-    }
-    let mut resolved = probe.canonicalize().map_err(|source| ComposerError::Io {
-        path: probe.display().to_string(),
-        source,
-    })?;
-    for seg in missing_tail.into_iter().rev() {
-        resolved.push(seg);
-    }
-
-    let lower = normalize_for_boundary_check(&resolved);
-    if lower.len() <= 3
-        || is_path_within(&lower, r"c:\windows")
-        || is_path_within(&lower, r"c:\program files")
-        || is_path_within(&lower, r"c:\program files (x86)")
-        || is_path_within(&lower, r"c:\programdata")
-        || lower == r"c:\users"
-    {
+    let resolved = resolve_candidate_path(target)
+        .map_err(|e| ComposerError::UnsafeProjectDir(e.to_string()))?;
+    if is_protected_system_path(&resolved) {
         return Err(ComposerError::UnsafeProjectDir(format!(
             "Refused to create project inside protected system directory: {}",
             target.display()
         )));
     }
-
-    if let Some(root) = data_root {
-        let root_resolved = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let root_lower = normalize_for_boundary_check(&root_resolved);
-        if is_path_within(&lower, &root_lower) {
+    if target.symlink_metadata().is_ok() {
+        if is_reparse_point(target).map_err(|e| ComposerError::UnsafeProjectDir(e.to_string()))? {
             return Err(ComposerError::UnsafeProjectDir(format!(
-                "Refused to create project inside LocalDev Studio's internal Data Root: {}",
+                "Refused to create project at symlink or reparse point: {}",
                 target.display()
             )));
         }
-    }
-
-    if target.exists() {
         if !target.is_dir() {
             return Err(ComposerError::UnsafeProjectDir(format!(
                 "Target path exists and is not a directory: {}",
@@ -181,7 +117,7 @@ pub fn validate_create_project_target(
         }
     }
 
-    Ok(strip_verbatim_path(&resolved))
+    Ok(resolved)
 }
 
 /// Strictly validates a Composer package specification (`vendor/package` or `vendor/package:^1.0`).

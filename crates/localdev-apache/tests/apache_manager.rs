@@ -113,8 +113,12 @@ fn update_directive_preserving_keeps_comments_crlf_and_blocks_injection() {
 #[test]
 fn validate_document_root_blocks_unsafe_paths_and_allows_managed_www() {
     let (_tmp, paths, _) = setup_env();
+    // Managed `www` and `projects\<app>\public` are both allowed.
     let htdocs = ensure_default_web_assets(&paths).unwrap();
     validate_document_root(&htdocs, paths.data_root()).unwrap();
+    let proj_public = paths.default_projects_dir().join("demo").join("public");
+    fs::create_dir_all(&proj_public).unwrap();
+    validate_document_root(&proj_public, paths.data_root()).unwrap();
 
     // Refuse drive roots, protected OS dirs, relative paths, and '..'.
     assert!(validate_document_root(Path::new(r"C:\"), paths.data_root()).is_err());
@@ -129,6 +133,29 @@ fn validate_document_root_blocks_unsafe_paths_and_allows_managed_www() {
     assert!(validate_document_root(&paths.backups_dir(), paths.data_root()).is_err());
     assert!(validate_document_root(&paths.apache_logs_dir(), paths.data_root()).is_err());
     assert!(validate_document_root(&paths.cache_composer_dir(), paths.data_root()).is_err());
+    assert!(validate_document_root(&paths.runtime_php_dir(), paths.data_root()).is_err());
+
+    #[cfg(windows)]
+    {
+        let outside = _tmp.path().join("outside_doc");
+        fs::create_dir_all(&outside).unwrap();
+        let junction = paths.default_projects_dir().join("doc-junc");
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.display().to_string(),
+                &outside.display().to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("create junction");
+        assert!(status.success());
+        assert!(validate_document_root(&junction, paths.data_root()).is_err());
+        let _ = fs::remove_dir(&junction);
+    }
 }
 
 #[test]

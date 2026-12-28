@@ -2,11 +2,15 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use localdev_core::StoragePaths;
+use localdev_core::paths::{
+    ensure_no_reparse_point_below, is_protected_internal_data_path, is_protected_system_path,
+    is_reparse_point, is_within_normalized, resolve_candidate_path,
+};
 use localdev_php::PhpBuildInfo;
 use localdev_win::CREATE_NO_WINDOW;
 
@@ -48,64 +52,41 @@ pub fn managed_health_file_path(paths: &StoragePaths) -> PathBuf {
 }
 
 /// Validates a candidate document root so sensitive directories (DataRoot itself, MySQL data,
-/// configs, backups, logs, runtimes, Windows system dirs, drive roots) can never be exposed.
+/// configs, backups, logs, runtimes, cache, app metadata, Windows system dirs, drive roots)
+/// and reparse-point escapes can never be exposed. Uses the same shared boundary rules as
+/// `localdev-composer` (while allowing `<DataRoot>\www` as Apache's default static root).
 pub fn validate_document_root(doc_root: &Path, data_root: &Path) -> Result<PathBuf, ApacheError> {
-    if !doc_root.is_absolute() {
-        return Err(ApacheError::UnsafePath(
-            "DocumentRoot must be an absolute path.".into(),
-        ));
-    }
-    for comp in doc_root.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(ApacheError::UnsafePath(
-                "DocumentRoot cannot contain '..' traversal segments.".into(),
-            ));
-        }
-    }
+    let canon_doc = resolve_candidate_path(doc_root).map_err(|e| {
+        ApacheError::UnsafePath(e.to_string())
+    })?;
     if !doc_root.is_dir() {
         return Err(ApacheError::UnsafePath(format!(
             "DocumentRoot directory does not exist: {}",
             doc_root.display()
         )));
     }
-
-    let canon_doc =
-        strip_verbatim_path(&doc_root.canonicalize().map_err(|source| ApacheError::Io {
-            path: doc_root.display().to_string(),
-            source,
-        })?);
-    let doc_lower = canon_doc.to_string_lossy().to_ascii_lowercase();
-
-    if doc_lower.len() <= 3
-        || doc_lower.starts_with(r"c:\windows")
-        || doc_lower.starts_with(r"c:\program files")
-        || doc_lower.starts_with(r"c:\programdata")
-    {
+    if is_reparse_point(doc_root).map_err(|e| ApacheError::UnsafePath(e.to_string()))? {
+        return Err(ApacheError::UnsafePath(format!(
+            "Refused to expose symlink or reparse point as DocumentRoot: {}",
+            doc_root.display()
+        )));
+    }
+    if is_protected_system_path(&canon_doc) {
         return Err(ApacheError::UnsafePath(format!(
             "Refused to expose protected OS directory as DocumentRoot: {}",
             canon_doc.display()
         )));
     }
-
-    if let Ok(raw_data) = data_root.canonicalize() {
-        let canon_data = strip_verbatim_path(&raw_data);
-        let data_lower = canon_data.to_string_lossy().to_ascii_lowercase();
-        if doc_lower == data_lower {
-            return Err(ApacheError::UnsafePath(
-                "Refused to expose LocalDev Studio's root data directory as a public web root."
-                    .into(),
-            ));
+    if let Ok(resolved_data) = resolve_candidate_path(data_root) {
+        if is_within_normalized(doc_root, data_root) {
+            ensure_no_reparse_point_below(&resolved_data, doc_root)
+                .map_err(|e| ApacheError::UnsafePath(e.to_string()))?;
         }
-        for private_sub in ["data", "config", "backups", "logs", "cache", "runtimes"] {
-            let sub_lower = canon_data
-                .join(private_sub)
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if doc_lower == sub_lower || doc_lower.starts_with(&format!("{sub_lower}\\")) {
-                return Err(ApacheError::UnsafePath(format!(
-                    "Refused to expose internal LocalDev directory ({private_sub}\\) as DocumentRoot."
-                )));
-            }
+        if is_protected_internal_data_path(&canon_doc, &resolved_data, true) {
+            return Err(ApacheError::UnsafePath(format!(
+                "Refused to expose internal LocalDev directory as DocumentRoot: {}",
+                canon_doc.display()
+            )));
         }
     }
 

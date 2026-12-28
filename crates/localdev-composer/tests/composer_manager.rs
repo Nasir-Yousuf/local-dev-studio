@@ -788,19 +788,24 @@ echo 'GENERATED';
 fn create_project_validation_blocks_unsafe_targets_and_bad_options() {
     let (tmp, paths, _) = setup_env();
 
-    // Valid new directory outside DataRoot passes.
-    let ok_new = tmp.path().join("projects").join("fresh-app");
-    fs::create_dir_all(tmp.path().join("projects")).unwrap();
+    // Valid new directory and nested directory inside `<DataRoot>\projects\` pass.
+    let ok_new = paths.default_projects_dir().join("fresh-app");
     let resolved = validate_create_project_target(&ok_new, Some(paths.data_root())).unwrap();
     assert!(resolved.ends_with("fresh-app"));
 
-    // Existing empty directory passes.
-    let ok_empty = tmp.path().join("projects").join("empty-app");
+    let ok_nested = paths
+        .default_projects_dir()
+        .join("team-a")
+        .join("nested-app");
+    assert!(validate_create_project_target(&ok_nested, Some(paths.data_root())).is_ok());
+
+    // Existing empty directory inside `<DataRoot>\projects\` passes.
+    let ok_empty = paths.default_projects_dir().join("empty-app");
     fs::create_dir_all(&ok_empty).unwrap();
     assert!(validate_create_project_target(&ok_empty, Some(paths.data_root())).is_ok());
 
     // Existing non-empty directory MUST be refused (never overwrite files!).
-    let non_empty = tmp.path().join("projects").join("existing-app");
+    let non_empty = paths.default_projects_dir().join("existing-app");
     fs::create_dir_all(&non_empty).unwrap();
     fs::write(non_empty.join("index.php"), "<?php echo 'keep me';").unwrap();
     assert!(matches!(
@@ -819,12 +824,28 @@ fn create_project_validation_blocks_unsafe_targets_and_bad_options() {
         Err(ComposerError::UnsafeProjectDir(_))
     ));
 
-    // Inside DataRoot refused.
-    let in_data = paths.data_root().join("runtimes").join("bad-proj");
-    assert!(matches!(
-        validate_create_project_target(&in_data, Some(paths.data_root())),
-        Err(ComposerError::UnsafeProjectDir(msg)) if msg.contains("Data Root")
-    ));
+    // DataRoot itself, `projects` root itself, internal subdirs, `www`, and outside dirs refused.
+    for bad_internal in [
+        paths.data_root().to_path_buf(),
+        paths.default_projects_dir(),
+        paths.data_root().join("runtimes").join("bad-proj"),
+        paths.mysql_data_dir().join("bad-proj"),
+        paths.backups_dir().join("bad-proj"),
+        paths.apache_logs_dir().join("bad-proj"),
+        paths.config_apache_dir().join("bad-proj"),
+        paths.cache_composer_dir().join("bad-proj"),
+        paths.apache_htdocs_dir().join("bad-proj"),
+        tmp.path().join("outside-projects").join("fresh-app"),
+    ] {
+        assert!(
+            matches!(
+                validate_create_project_target(&bad_internal, Some(paths.data_root())),
+                Err(ComposerError::UnsafeProjectDir(_))
+            ),
+            "Expected UnsafeProjectDir for {}",
+            bad_internal.display()
+        );
+    }
 
     // Drive roots, system dirs, relative paths, and parent traversal refused.
     for bad in [
@@ -843,7 +864,11 @@ fn create_project_validation_blocks_unsafe_targets_and_bad_options() {
             bad.display()
         );
     }
-    let traversal = tmp.path().join("projects").join("..").join("escape");
+    let traversal = paths
+        .default_projects_dir()
+        .join("..")
+        .join("config")
+        .join("escape");
     assert!(matches!(
         validate_create_project_target(&traversal, Some(paths.data_root())),
         Err(ComposerError::UnsafeProjectDir(_))

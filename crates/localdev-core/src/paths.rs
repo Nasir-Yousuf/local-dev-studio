@@ -7,6 +7,253 @@ use crate::error::CoreError;
 pub const DEFAULT_DATA_ROOT: &str = r"C:\LocalDev";
 pub const APP_METADATA_FOLDER: &str = "LocalDevStudio";
 pub const METADATA_DB_FILENAME: &str = "metadata.sqlite";
+/// Internal LocalDev Studio subdirectories that must never be used as web roots or project targets.
+pub const PROTECTED_DATA_SUBDIRS: &[&str] =
+    &["data", "config", "backups", "logs", "cache", "runtimes"];
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Strips Windows verbatim prefix (`\\?\`) and normalizes separators and casing for comparison.
+pub fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let normalized = stripped.replace('/', "\\");
+    let trimmed = normalized.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\").to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Returns `true` if `candidate` equals `root` or lies strictly within `root` on a segment boundary.
+pub fn is_within_normalized(candidate: &Path, root: &Path) -> bool {
+    let c = normalize_path_key(candidate);
+    let r = normalize_path_key(root);
+    let r_trimmed = r.trim_end_matches('\\');
+    c == r_trimmed
+        || c.strip_prefix(r_trimmed)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Returns `true` for drive roots and protected Windows OS directories.
+pub fn is_protected_system_path(path: &Path) -> bool {
+    let lower = normalize_path_key(path);
+    lower.len() <= 3
+        || is_within_normalized(path, Path::new(r"C:\Windows"))
+        || is_within_normalized(path, Path::new(r"C:\Program Files"))
+        || is_within_normalized(path, Path::new(r"C:\Program Files (x86)"))
+        || is_within_normalized(path, Path::new(r"C:\ProgramData"))
+        || lower == r"c:\users"
+}
+
+/// Resolves `%LOCALAPPDATA%\LocalDevStudio` if `LOCALAPPDATA` is set.
+pub fn default_metadata_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(APP_METADATA_FOLDER))
+}
+
+/// Returns `true` if `path` is the Data Root itself, inside any protected internal LocalDev
+/// subdirectory (`data`, `config`, `backups`, `logs`, `cache`, `runtimes`, and optionally `www`),
+/// or inside the application metadata directory (`%LOCALAPPDATA%\LocalDevStudio`).
+pub fn is_protected_internal_data_path(
+    path: &Path,
+    data_root: &Path,
+    allow_data_root_www: bool,
+) -> bool {
+    let canon_root = data_root
+        .canonicalize()
+        .unwrap_or_else(|_| data_root.to_path_buf());
+    if normalize_path_key(path) == normalize_path_key(&canon_root) {
+        return true;
+    }
+    for sub in PROTECTED_DATA_SUBDIRS {
+        if is_within_normalized(path, &canon_root.join(sub)) {
+            return true;
+        }
+    }
+    if !allow_data_root_www && is_within_normalized(path, &canon_root.join("www")) {
+        return true;
+    }
+    if let Some(meta_dir) = default_metadata_dir() {
+        let canon_meta = meta_dir.canonicalize().unwrap_or(meta_dir);
+        if is_within_normalized(path, &canon_meta) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if an existing filesystem entry is a symlink or Windows reparse point (junction).
+pub fn is_reparse_point(path: &Path) -> Result<bool, CoreError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| CoreError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks every existing path segment from `target` up to (and including) `base` for
+/// symlinks or Windows junctions/reparse points.
+pub fn ensure_no_reparse_point_below(base: &Path, target: &Path) -> Result<(), CoreError> {
+    let base_key = normalize_path_key(base);
+    let mut current = target.to_path_buf();
+    loop {
+        if current.symlink_metadata().is_ok() && is_reparse_point(&current)? {
+            return Err(CoreError::PathBoundary(format!(
+                "Symlink or reparse point is not allowed: {}",
+                current.display()
+            )));
+        }
+        if normalize_path_key(&current) == base_key {
+            break;
+        }
+        if !current.pop() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalizes `target` even when trailing directory segments do not yet exist.
+/// Rejects parent traversal (`..`), control characters, null bytes, and relative paths.
+pub fn resolve_candidate_path(target: &Path) -> Result<PathBuf, CoreError> {
+    let raw = target.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(CoreError::Validation(
+            "Path is empty or contains invalid characters.".into(),
+        ));
+    }
+    if !target.is_absolute() {
+        return Err(CoreError::PathBoundary(format!(
+            "Path must be absolute: {}",
+            target.display()
+        )));
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CoreError::PathBoundary(format!(
+            "Parent directory traversal ('..') is not allowed: {}",
+            target.display()
+        )));
+    }
+
+    let mut ancestor = target.to_path_buf();
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            return Err(CoreError::PathBoundary(format!(
+                "Cannot resolve existing ancestor for {}",
+                target.display()
+            )));
+        };
+        tail.push(name.to_os_string());
+        if !ancestor.pop() {
+            return Err(CoreError::PathBoundary(format!(
+                "Cannot resolve existing ancestor for {}",
+                target.display()
+            )));
+        }
+    }
+
+    let mut resolved = ancestor.canonicalize().map_err(|source| CoreError::Io {
+        path: ancestor.display().to_string(),
+        source,
+    })?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    let clean = resolved
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(PathBuf::from)
+        .unwrap_or(resolved);
+    Ok(clean)
+}
+
+/// Shared validator for creating a **new** project directory under `<data_root>\projects\`.
+/// Allows nested project directories (e.g. `<data_root>\projects\team\app`), rejects the
+/// Data Root and `projects` root itself, rejects internal/metadata/OS directories, rejects
+/// traversal and reparse points escaping the projects root, and never allows overwriting a
+/// non-empty directory or regular file.
+pub fn validate_new_project_dir_in_data_root(
+    target: &Path,
+    data_root: &Path,
+) -> Result<PathBuf, CoreError> {
+    let resolved_root = resolve_candidate_path(data_root)?;
+    let projects_root = resolved_root.join("projects");
+    let resolved_target = resolve_candidate_path(target)?;
+
+    if is_protected_system_path(&resolved_target) {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused to create project inside protected system directory: {}",
+            target.display()
+        )));
+    }
+    if is_protected_internal_data_path(&resolved_target, &resolved_root, false) {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused to create project inside protected LocalDev internal directory: {}",
+            target.display()
+        )));
+    }
+
+    // Check raw path segments for reparse points before comparing canonical paths so
+    // junctions inside `<DataRoot>\projects\` are always caught explicitly.
+    if projects_root.exists() {
+        ensure_no_reparse_point_below(&resolved_root, &projects_root)?;
+        ensure_no_reparse_point_below(&projects_root, target)?;
+    }
+
+    // Must reside STRICTLY inside `<data_root>\projects\` (not equal to `projects` itself).
+    if normalize_path_key(&resolved_target) == normalize_path_key(&projects_root)
+        || !is_within_normalized(&resolved_target, &projects_root)
+    {
+        return Err(CoreError::PathBoundary(format!(
+            "New projects must be created inside {} (got {}).",
+            projects_root.display(),
+            resolved_target.display()
+        )));
+    }
+
+    if target.symlink_metadata().is_ok() {
+        if is_reparse_point(target)? {
+            return Err(CoreError::PathBoundary(format!(
+                "Refused to create project at symlink or reparse point: {}",
+                target.display()
+            )));
+        }
+        if !target.is_dir() {
+            return Err(CoreError::PathBoundary(format!(
+                "Target path exists and is not a directory: {}",
+                target.display()
+            )));
+        }
+        let mut entries = std::fs::read_dir(target).map_err(|source| CoreError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        if entries.next().is_some() {
+            return Err(CoreError::PathBoundary(format!(
+                "Refused to run create-project in non-empty directory (existing files are never overwritten): {}",
+                target.display()
+            )));
+        }
+    }
+
+    Ok(resolved_target)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathWarnings {
@@ -379,5 +626,100 @@ mod tests {
         assert!(!clean.has_spaces);
         assert!(!clean.in_program_files);
         assert!(!clean.exceeds_recommended_length);
+    }
+
+    #[test]
+    fn validates_new_projects_strictly_inside_data_root_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = tmp.path().join("meta");
+        let data = tmp.path().join("data_root");
+        let paths = StoragePaths::new(meta, data).unwrap();
+        paths.ensure_layout().unwrap();
+
+        // Normal & nested project paths inside `<DataRoot>\projects\` succeed.
+        let fresh = paths.default_projects_dir().join("blog");
+        let resolved = validate_new_project_dir_in_data_root(&fresh, paths.data_root()).unwrap();
+        assert!(resolved.ends_with(r"projects\blog"));
+
+        let nested = paths.default_projects_dir().join("client-a").join("api");
+        assert!(validate_new_project_dir_in_data_root(&nested, paths.data_root()).is_ok());
+
+        // Existing empty directory succeeds.
+        let empty = paths.default_projects_dir().join("empty-app");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(validate_new_project_dir_in_data_root(&empty, paths.data_root()).is_ok());
+
+        // Existing non-empty directory is rejected without touching its contents.
+        let existing = paths.default_projects_dir().join("existing-app");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(existing.join("artisan"), "keep").unwrap();
+        assert!(validate_new_project_dir_in_data_root(&existing, paths.data_root()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(existing.join("artisan")).unwrap(),
+            "keep"
+        );
+
+        // DataRoot itself, projects root itself, internal dirs, www, metadata dir, and outside dirs rejected.
+        let mut rejected = vec![
+            paths.data_root().to_path_buf(),
+            paths.default_projects_dir(),
+            paths.mysql_data_dir().join("evil"),
+            paths.runtime_php_dir().join("evil"),
+            paths.backups_dir().join("evil"),
+            paths.app_logs_dir().join("evil"),
+            paths.config_apache_dir().join("evil"),
+            paths.cache_ipc_dir().join("evil"),
+            paths.apache_htdocs_dir().join("evil"),
+            tmp.path().join("outside-app"),
+            paths.default_projects_dir().join("..").join("escape"),
+            PathBuf::from(r"C:\Windows\Temp\proj"),
+            PathBuf::from("relative/proj"),
+        ];
+        if let Some(meta_dir) = default_metadata_dir() {
+            rejected.push(meta_dir.join("evil-proj"));
+        }
+        for bad in rejected {
+            assert!(
+                validate_new_project_dir_in_data_root(&bad, paths.data_root()).is_err(),
+                "Expected rejection for {}",
+                bad.display()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_windows_junction_escaping_projects_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data_root");
+        let outside = tmp.path().join("outside_secret");
+        std::fs::create_dir_all(&outside).unwrap();
+        let paths = StoragePaths::new(tmp.path().join("meta"), data).unwrap();
+        paths.ensure_layout().unwrap();
+
+        let junction = paths.default_projects_dir().join("junc-escape");
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.display().to_string(),
+                &outside.display().to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("create junction via mklink /J");
+        assert!(status.success(), "mklink /J failed");
+
+        assert!(validate_new_project_dir_in_data_root(&junction, paths.data_root()).is_err());
+        assert!(
+            validate_new_project_dir_in_data_root(&junction.join("nested"), paths.data_root())
+                .is_err()
+        );
+
+        // Clean up junction without deleting `outside`.
+        let _ = std::fs::remove_dir(&junction);
+        assert!(outside.is_dir());
     }
 }
