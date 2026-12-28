@@ -1,7 +1,14 @@
+pub mod config;
 pub mod detect;
 pub mod error;
+pub mod fastcgi;
 pub mod model;
 
+pub use config::{
+    apply_managed_apache_config, ensure_default_web_assets, managed_fcgid_conf_path,
+    managed_health_file_path, managed_httpd_conf_path, render_managed_httpd_conf, run_httpd_check,
+    update_directive_preserving, validate_document_root,
+};
 pub use detect::{
     check_apache_dlls, detect_external_apache_installations, discover_managed_apache_installations,
     discover_modules, inspect_pe_arch, parse_apache_build_info, parse_apache_version,
@@ -9,6 +16,7 @@ pub use detect::{
     validate_apache_installation,
 };
 pub use error::ApacheError;
+pub use fastcgi::{format_apache_path, render_fcgid_conf, validate_fastcgi_integration};
 pub use model::{
     APACHE_LICENSE, APACHE_LOUNGE_DOWNLOAD_URL, ApacheBuildInfo, ApacheConfigSettings,
     ApacheConfigUpdateResult, ApacheDiagnostics, ApacheInstallation, ApacheLogResult,
