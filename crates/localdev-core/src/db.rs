@@ -1826,7 +1826,10 @@ mod tests {
 
         let legacy = db.get_project("legacy-1").unwrap().unwrap();
         assert_eq!(legacy.name, "Legacy Blog");
-        assert_eq!(legacy.canonical_root_key, r"c:\localdev\projects\legacyblog");
+        assert_eq!(
+            legacy.canonical_root_key,
+            r"c:\localdev\projects\legacyblog"
+        );
         assert_eq!(legacy.project_type, "laravel");
         assert_eq!(legacy.health_status, ProjectHealthStatus::Unknown);
         assert_eq!(legacy.updated_at, "2026-12-28T00:00:00Z");
@@ -1868,13 +1871,17 @@ mod tests {
             .unwrap();
         }
 
-        let err = MetadataDb::open(&db_path).err().expect("migration must fail");
+        let err = MetadataDb::open(&db_path)
+            .err()
+            .expect("migration must fail");
         assert!(matches!(err, CoreError::Conflict(_)));
 
         // Verify database remained completely intact at V4 with both legacy rows preserved.
         let conn = Connection::open(&db_path).unwrap();
         let version: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(version, 4);
         let count: i64 = conn
