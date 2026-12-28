@@ -5,6 +5,7 @@ members = [
     "crates/localdev-win",
     "crates/localdev-process",
     "crates/localdev-runtime",
+    "crates/localdev-php",
     "src-tauri",
 ]
 
