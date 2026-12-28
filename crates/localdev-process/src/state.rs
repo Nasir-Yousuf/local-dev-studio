@@ -48,8 +48,8 @@ impl ProcessState {
             (Healthy, Degraded) => true,
             (Degraded, Healthy) => true,
 
-            // Graceful stop requests and unexpected exits.
-            (Running | Healthy | Degraded, Stopping | Crashed | Failed) => true,
+            // Graceful stop requests, clean external exits (e.g. mysqladmin shutdown), and unexpected exits.
+            (Running | Healthy | Degraded, Stopping | Stopped | Crashed | Failed) => true,
 
             // Stopping resolves to Stopped, Failed (e.g. non-killable timeout), or Crashed.
             (Stopping, Stopped | Crashed | Failed) => true,
@@ -85,6 +85,7 @@ mod tests {
         assert!(Healthy.can_transition_to(Degraded));
         assert!(Degraded.can_transition_to(Healthy));
         assert!(Healthy.can_transition_to(Stopping));
+        assert!(Healthy.can_transition_to(Stopped));
         assert!(Stopping.can_transition_to(Stopped));
     }
 
