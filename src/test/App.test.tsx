@@ -12,6 +12,7 @@ import { MysqlManagerSection } from "../features/runtimes/MysqlManagerSection";
 import { DomainsPanel } from "../features/domains/DomainsPanel";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
+import { ALL_ERROR_CODES } from "../types/ipc";
 import type {
   ApacheOverview,
   ComposerOverview,
@@ -670,5 +671,23 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     );
     expect(screen.getByText(/External conflicts detected/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Apply via UAC" })).toBeDisabled();
+  });
+
+  it("synchronizes all 13 Rust ErrorCode variants in frontend IPC contract", () => {
+    expect(ALL_ERROR_CODES).toEqual([
+      "VALIDATION_FAILED",
+      "PATH_OUTSIDE_BOUNDARY",
+      "IO_ERROR",
+      "DATABASE_ERROR",
+      "CONFIG_ERROR",
+      "PORT_CONFLICT",
+      "PREREQUISITE_MISSING",
+      "NOT_FOUND",
+      "CANCELLED",
+      "PERMISSION_DENIED",
+      "ELEVATION_CANCELLED",
+      "CONFLICT",
+      "INTERNAL_ERROR",
+    ]);
   });
 });

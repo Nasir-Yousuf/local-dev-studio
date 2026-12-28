@@ -111,3 +111,32 @@ impl From<CoreError> for ApiError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_code_serde_matches_frontend_ipc_contract() {
+        let cases = [
+            (ErrorCode::ValidationFailed, "\"VALIDATION_FAILED\""),
+            (ErrorCode::PathOutsideBoundary, "\"PATH_OUTSIDE_BOUNDARY\""),
+            (ErrorCode::IoError, "\"IO_ERROR\""),
+            (ErrorCode::DatabaseError, "\"DATABASE_ERROR\""),
+            (ErrorCode::ConfigError, "\"CONFIG_ERROR\""),
+            (ErrorCode::PortConflict, "\"PORT_CONFLICT\""),
+            (ErrorCode::PrerequisiteMissing, "\"PREREQUISITE_MISSING\""),
+            (ErrorCode::NotFound, "\"NOT_FOUND\""),
+            (ErrorCode::Cancelled, "\"CANCELLED\""),
+            (ErrorCode::PermissionDenied, "\"PERMISSION_DENIED\""),
+            (ErrorCode::ElevationCancelled, "\"ELEVATION_CANCELLED\""),
+            (ErrorCode::Conflict, "\"CONFLICT\""),
+            (ErrorCode::InternalError, "\"INTERNAL_ERROR\""),
+        ];
+        for (code, expected_json) in cases {
+            assert_eq!(serde_json::to_string(&code).unwrap(), expected_json);
+            let parsed: ErrorCode = serde_json::from_str(expected_json).unwrap();
+            assert_eq!(parsed, code);
+        }
+    }
+}

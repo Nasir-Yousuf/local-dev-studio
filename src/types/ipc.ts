@@ -8,7 +8,26 @@ export type ErrorCode =
   | "PREREQUISITE_MISSING"
   | "NOT_FOUND"
   | "CANCELLED"
+  | "PERMISSION_DENIED"
+  | "ELEVATION_CANCELLED"
+  | "CONFLICT"
   | "INTERNAL_ERROR";
+
+export const ALL_ERROR_CODES: readonly ErrorCode[] = [
+  "VALIDATION_FAILED",
+  "PATH_OUTSIDE_BOUNDARY",
+  "IO_ERROR",
+  "DATABASE_ERROR",
+  "CONFIG_ERROR",
+  "PORT_CONFLICT",
+  "PREREQUISITE_MISSING",
+  "NOT_FOUND",
+  "CANCELLED",
+  "PERMISSION_DENIED",
+  "ELEVATION_CANCELLED",
+  "CONFLICT",
+  "INTERNAL_ERROR",
+] as const;
 
 export interface ApiError {
   code: ErrorCode;
