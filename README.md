@@ -2,34 +2,124 @@
 
 **A lightweight, reliable, data-safe Windows desktop environment for PHP and Laravel developers.**
 
-- **Current Phase:** **Phase 1 — Core Foundation & Safety Skeleton (Complete & Natively Verified — Ready for Phase 2 Approval)**
-- **Latest Report:** [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md)
-- **License:** MIT ([LICENSE](./LICENSE)); third-party runtime licenses listed separately in [THIRD-PARTY-LICENSES.md](./THIRD-PARTY-LICENSES.md).
+- **Version:** `0.1.0` *(pre-release / unsigned build — preparing for controlled beta)*
+- **Platform:** Windows 10 22H2 / Windows 11 (`x64`)
+- **Installer Format:** Per-user NSIS (`currentUser`, no Admin required to install)
+- **Status:** Phase 7 M0, M1, M4, and M7 (unsigned CI) implemented — see [PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md](./PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md)
+- **License:** MIT ([LICENSE](./LICENSE)); third-party runtime terms listed in [THIRD-PARTY-LICENSES.md](./THIRD-PARTY-LICENSES.md)
 
 ---
 
 ## Overview
 
-**LocalDev Studio** is a production-focused alternative to Laragon built with **Rust (Edition 2024)**, **Tauri 2**, **React**, **TypeScript**, **Vite**, **Tailwind CSS**, **Tokio**, **Serde**, **SQLite**, **Reqwest**, and **tracing**.
+**LocalDev Studio** is a Windows local development stack manager built with **Rust (Edition 2024)**, **Tauri 2.13**, **React 19**, **TypeScript**, **Vite 6**, and **Tailwind CSS 4**. It prioritizes data preservation, unelevated operation, honest readiness checks, and strict runtime isolation — without modifying your system `PATH` or bundling third-party server binaries.
 
-### Initial Scope (v1.x)
-- **In Scope:** PHP (multi-version NTS), MySQL Community Server (8.4 LTS default / 9.7 LTS optional), Apache 2.4 (`mod_fcgid`), Composer, Laravel 12/13 projects, local `.test` domains, logs & diagnostics.
-- **Out of Scope:** Python, Node.js, MongoDB, PostgreSQL, Redis, Nginx/Caddy, Docker/WSL2, and unrelated runtimes.
+### Implemented Features
+- **First-Launch Onboarding & Data Root Discovery:** Guided 4-step setup wizard with native folder browsing, `.localdev-root.json` ownership/discovery marker, *Use existing Data Root & rescan*, and a blocking recovery banner when a configured Data Root is missing or unplugged (never silently recreates an empty folder).
+- **System Doctor & Diagnostics:** Checks WebView2, Visual C++ Redistributable (`x64`), disk space, Data Root writability, path pitfalls, and non-destructive port conflicts (`80`/`3306`) with external process identification.
+- **Guided Runtime Import (Zero Bundling / Zero Auto-Download):** Imports user-provided official archives for **PHP (NTS x64)**, **Composer**, **Apache 2.4 + `mod_fcgid`**, **MySQL 8.4 LTS**, and Mozilla **`cacert.pem`** with staging, magic-byte validation, SHA-256/SHA-384 verification, and optional signature inspection. Existing Laragon/XAMPP/system installs are detected strictly read-only (including MariaDB flagged as unsupported in v1.0).
+- **Multi-PHP Apache Stack:** Apache 2.4 + `mod_fcgid` + NTS PHP (`php-cgi.exe`) with isolated per-project PHP selection, managed `php.ini` / `httpd.conf` / `my.ini` editing, backups, and config validation before apply.
+- **Laravel Project Manager:** Create/import Laravel projects inside safe directory boundaries, inspect health, edit `.env` with preview/backup, run Artisan commands, browse logs, and provision local MySQL databases/users with Windows Credential Manager secret storage.
+- **Local `.test` Domains & Isolated UAC Helper:** Manages Apache VirtualHosts and previews exact `hosts` diffs before launching a tiny, single-purpose, static-CRT helper (`localdev-helper.exe`) over authenticated Named Pipe IPC. Helper binary integrity and matching version are verified before elevation.
+- **Process Supervision & Redacted Logging:** Lifecycle state tracking, protocol-level readiness probes (`SELECT 1` + `@@datadir` for MySQL; HTTP loopback probe for Apache), graceful MySQL shutdown, crash re-attachment, and secret-redacted structured logs.
+
+### Out of Scope (v1.x)
+- Python, Node.js, MongoDB, PostgreSQL, Redis, Nginx/Caddy, Docker/WSL2
+- Bundling third-party runtime binaries (PHP, Apache, MySQL 8.4 LTS GPLv2, Composer)
+- Silent automatic runtime downloads or an in-app auto-updater
 
 ---
 
-## Host Environment Snapshot (2026-12-28)
+## Tech Stack
 
-Key observations from inspecting this workstation before planning:
-- **OS:** Windows 11 Pro 64-bit (Build 26300)
-- **Rust:** `1.100.0` (`stable-x86_64-pc-windows-gnu` is currently active; **must switch to `stable-x86_64-pc-windows-msvc` and verify VS Build Tools before Phase 1** — see [ADR-001](./TECHNICAL-DECISIONS.md#adr-001))
-- **Node / npm / Git:** `v24.21.0` / `11.19.0` / `2.55.0`
-- **WebView2 & VC++ Redist:** `159.0.4402.78` and `v14.51.36247.00` (covers VS16, VS17, and VS18 runtimes)
-- **Active Local Services Detected:**
-  - Port `80`: Laragon Apache (`httpd-2.4.71-261112-Win64-VS18`)
-  - Port `3306`: Laragon MySQL (`mysql-8.4.3-winx64`)
-  - Port `8000`: XAMPP PHP (`c:\xampp\php\php.exe`)
-  - This directly informs our port-conflict detection and non-interference design.
+- **Desktop & Backend:** Rust (Edition 2024), Tauri 2.13 (`plugin-dialog`, `plugin-opener`, `plugin-single-instance`), Tokio, Serde, SQLite (`rusqlite` bundled), `mysql_async` (`rustls-tls` + `ring`), `zip`, `sha2`, `uuid`, `chrono`, `thiserror`, `tracing`, `windows-sys`
+- **Frontend:** React 19, TypeScript 5.7, Vite 6, Tailwind CSS 4, `lucide-react`, Vitest + Testing Library
+
+---
+
+## Three-Root Windows Storage Architecture
+
+Application binaries, replaceable metadata, and user developer data are strictly separated:
+
+| Root | Default Path | Ownership | Upgrade / Uninstall Behavior |
+| :--- | :--- | :--- | :--- |
+| **1. App Binaries** | `%LOCALAPPDATA%\LocalDev Studio\` | Installer (NSIS) | Replaced on upgrade; deleted on uninstall (`localdev-studio.exe`, `localdev-helper.exe`, `uninstall.exe`) |
+| **2. App Metadata** | `%LOCALAPPDATA%\LocalDevStudio\` | App (replaceable) | `metadata.sqlite` + pre-migration backups + WebView2 cache; preserved on default uninstall |
+| **3. User Data Root** | `C:\LocalDev\` *(user-selectable)* | **User (sacred)** | Contains `.localdev-root.json`, `runtimes\`, `data\mysql\`, `config\`, `www\`, `projects\`, `backups\`, `logs\`, `cache\`. **Never overwritten or deleted by upgrades or uninstalls.** |
+
+Secrets (such as MySQL root/project passwords) are stored in **Windows Credential Manager**, never in SQLite or logs.
+
+---
+
+## Repository Layout
+
+| Path | Description |
+| :--- | :--- |
+| `crates/localdev-core` | Paths, `.localdev-root.json` marker, settings validation, SQLite metadata DB, error types, redacted logging |
+| `crates/localdev-win` | Windows prerequisites, port conflict inspection, Credential Manager, Job Objects/process identity, safe file helpers |
+| `crates/localdev-process` | Process supervisor, lifecycle state machine, health probes, output ring buffers, re-attachment |
+| `crates/localdev-runtime` | Guided archive import, staging, ZIP/PHAR verification, recovery, `.localdev-runtime.json` discovery |
+| `crates/localdev-php` | PHP discovery/validation (NTS x64), managed `php.ini` editing, extension toggles, `cacert.pem` bundle |
+| `crates/localdev-composer` | Composer PHAR import, config management, safe command execution |
+| `crates/localdev-apache` | Apache 2.4 + `mod_fcgid` discovery, config/vhost generation, `httpd -t` validation, lifecycle |
+| `crates/localdev-mysql` | MySQL 8.4 LTS discovery, instance init, `my.ini`, graceful shutdown, DB/user management, logical backups |
+| `crates/localdev-domains` | RFC 2606 `.test` validation, `hosts` parser/diff/backup, Named Pipe IPC, helper version verification & UAC launcher |
+| `crates/localdev-laravel` | Laravel project discovery/creation, `.env` editor/preview, Artisan runner, DB provisioning, log reader |
+| `crates/localdev-helper` | Minimal standalone elevated helper binary (zero Tauri/WebView2/Tokio/SQLite/network) |
+| `src-tauri/` | Tauri 2 desktop shell, IPC commands, task registry, stack orchestrator, onboarding, NSIS hooks |
+| `src/` | React + TypeScript + Tailwind frontend and Vitest tests |
+| `scripts/` | `prepare-helper.ps1` (static-CRT helper build + `dumpbin` gate) and `verify-release-artifacts.ps1` |
+| `.github/workflows/` | `ci.yml` (PR checks) and `build-windows.yml` (manual unsigned NSIS artifact build) |
+
+---
+
+## Building, Testing & Packaging (Windows x64)
+
+### Developer Prerequisites
+- Windows 10/11 `x64`
+- Node.js 20+ & `npm`
+- Rust stable (`x86_64-pc-windows-msvc` target)
+- Visual Studio C++ Build Tools (MSVC v143+ linker & Windows 10/11 SDK)
+
+### Development
+```powershell
+npm install
+npm run dev          # Vite frontend dev server only (preview mode, no Tauri bridge)
+npm run tauri dev    # Full desktop app in dev mode
+```
+
+### Checks & Tests
+```powershell
+# Frontend
+npm run typecheck
+npm test
+npm run build
+
+# Rust
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+```
+
+*(Note: `gated_real_windows_hosts_uac_smoke_test` (`OQ-4.4`) is `#[ignore]` and never runs automatically because it modifies the real Windows `hosts` file via interactive UAC.)*
+
+### Release NSIS Installer (Unsigned)
+```powershell
+npm run tauri build -- --bundles nsis
+```
+This runs `scripts/prepare-helper.ps1` (builds `localdev-helper.exe` with `+crt-static` and verifies zero `VCRUNTIME140.dll`/`MSVCP140.dll` imports via `dumpbin`), builds `dist/` with `sourcemap: false`, compiles `localdev-studio.exe` with thin LTO, and bundles:
+- `target\release\bundle\nsis\LocalDev Studio_0.1.0_x64-setup.exe`
+
+---
+
+## Current Beta Status & Known Limitations
+
+LocalDev Studio is **not yet production-ready or publicly code-signed**. Key open items before a broad public `v1.0` release:
+- **Unsigned binaries:** `localdev-studio.exe`, `localdev-helper.exe`, and the NSIS installer are currently `NotSigned` (SmartScreen/UAC will show *Unknown Publisher* until Phase 7 M6 code signing is configured).
+- **Pending Phase 7 milestones:** **M5** (safe uninstall active-service gate & managed `hosts` cleanup reminder) and **M8** (14-scenario clean Windows 10/11 VM test matrix, including bare-VM WebView2/VC++/Unicode/spaces/upgrade/uninstall).
+- **Pending security/verification carry-forwards:** Live `M2-SEC-3` (`OQ-4.4` same-user & cross-user Over-the-Shoulder UAC), `M2.1-R1` (ancestor/Authenticode helper hardening in M6), `HIGH-5` (helper transitive dependency decoupling), and remaining Phase 6 `HIGH` items tracked in [PHASE-7-M0-PACKAGING-BASELINE-AND-DECISIONS.md](./PHASE-7-M0-PACKAGING-BASELINE-AND-DECISIONS.md) and [PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md](./PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md).
+- **No auto-updater:** Deferred until post-v1.0.
+- **No guided cross-drive Data Root move yet:** Existing Data Roots can be located and reconnected via onboarding (*Use existing Data Root & rescan*), while moving files between drives remains manual.
 
 ---
 
@@ -37,29 +127,17 @@ Key observations from inspecting this workstation before planning:
 
 | Document | Purpose |
 | :--- | :--- |
-| [REQUIREMENTS.md](./REQUIREMENTS.md) | Product vision, strict scope boundaries, functional modules A–H, NFRs, host baseline, acceptance criteria |
-| [ARCHITECTURE.md](./ARCHITECTURE.md) | System diagram, Cargo workspace layout, storage separation, SQLite schema, dependencies, process lifecycle, IPC |
-| [SECURITY.md](./SECURITY.md) | Threat model, Tauri 2 ACLs, zero-shell policy, credential protection, UAC helper contract, download/zip safety |
-| [DATA-SAFETY.md](./DATA-SAFETY.md) | Mandatory safety invariants, MySQL protection, graceful shutdown, config rollback, hosts safety, upgrade/crash recovery |
-| [RUNTIME-DISTRIBUTIONS.md](./RUNTIME-DISTRIBUTIONS.md) | Verified sources, support/EOL dates, TS vs NTS, `mod_fcgid`, licensing & redistribution findings, signature verification |
-| [TESTING-STRATEGY.md](./TESTING-STRATEGY.md) | Unit, contract, process-fixture, real-binary integration, UAC/hosts, and upgrade/uninstall data-preservation QA |
-| [PHASE-1-VERIFICATION.md](./PHASE-1-VERIFICATION.md) | Phase 1 final verification report, npm audit remediation, and MSVC blocker status |
-| [ROADMAP.md](./ROADMAP.md) | Phased implementation plan (Phases 0–7) with exit gates and post-v1.0 backlog |
-| [TECHNICAL-DECISIONS.md](./TECHNICAL-DECISIONS.md) | Formal Architecture Decision Records (ADRs 001–012) and unresolved open questions |
-
----
-
-## Key Architectural Highlights
-
-- **Strict Data Separation:** App binaries (`%LOCALAPPDATA%\Programs\LocalDev Studio\`), replaceable metadata (`%LOCALAPPDATA%\LocalDevStudio\`), and **all user runtimes, MySQL data, configs, backups, logs, and projects** (`C:\LocalDev\`, user-selectable) are physically isolated — preventing data loss even on full uninstall.
-- **Multi-PHP Apache Stack:** Apache 2.4 + `mod_fcgid` + **NTS PHP** (`php-cgi.exe`) enables concurrent per-project PHP versions without `mod_php` lock-in.
-- **Unelevated by Default:** Main app, Apache, MySQL, PHP, and Composer run without Administrator rights; only a tiny, single-purpose `localdev-helper.exe` elevates on demand for user-confirmed `hosts` edits.
-- **Real Readiness Checks:** Services transition to `Healthy` only after protocol-level probes pass (`SELECT 1` + `@@datadir` for MySQL; HTTP loopback probe for Apache).
-- **Compliant Distribution:** Lean installer with verified download-on-demand and offline ZIP import — respects MySQL GPLv2 and Apache Lounge upstream terms.
-
----
-
-## Next Step (Pending Your Review)
-
-1. Review the architecture documents and resolve the key open questions in [TECHNICAL-DECISIONS.md](./TECHNICAL-DECISIONS.md#open-questions--unresolved-decisions) (especially **OQ-1** licensing, **OQ-2** MySQL/Apache Lounge download UX, and **OQ-8** MSVC Build Tools setup).
-2. Confirm approval to begin **Phase 1: Core Foundation & Safety Skeleton**.
+| [PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md](./PHASE-7-RELEASE-REQUIREMENTS-MATRIX.md) | Live status of packaging, helper, installer, onboarding, signing, CI/CD, and VM release gates |
+| [PHASE-7-WINDOWS-DIRECTORY-STRATEGY.md](./PHASE-7-WINDOWS-DIRECTORY-STRATEGY.md) | Three-root storage layout, ownership, upgrade/uninstall preservation, and recovery rules |
+| [PHASE-7-M1-WINDOWS-INSTALLER-IMPLEMENTATION-REPORT.md](./PHASE-7-M1-WINDOWS-INSTALLER-IMPLEMENTATION-REPORT.md) | NSIS `currentUser` packaging, static-CRT helper sidecar, and live install/uninstall verification |
+| [PHASE-7-M7-CICD-AND-RELEASE-VERIFICATION-REPORT.md](./PHASE-7-M7-CICD-AND-RELEASE-VERIFICATION-REPORT.md) | GitHub Actions PR CI, manual unsigned build workflow, and checksum/metadata script |
+| [PHASE-6-M0-HELPER-IPC-ADR.md](./PHASE-6-M0-HELPER-IPC-ADR.md) | Option B authenticated Named Pipe IPC architecture for `localdev-helper.exe` |
+| [REQUIREMENTS.md](./REQUIREMENTS.md) | Product vision, scope boundaries, modules, and NFRs |
+| [ARCHITECTURE.md](./ARCHITECTURE.md) | System architecture, workspace layout, SQLite schema, lifecycle, IPC |
+| [SECURITY.md](./SECURITY.md) | Threat model, ACLs, zero-shell policy, credential handling, archive safety |
+| [DATA-SAFETY.md](./DATA-SAFETY.md) | Safety invariants, MySQL protection, rollback, hosts safety, recovery |
+| [RUNTIME-DISTRIBUTIONS.md](./RUNTIME-DISTRIBUTIONS.md) | Official sources, TS vs NTS, `mod_fcgid`, licensing, and verification strategy |
+| [TESTING-STRATEGY.md](./TESTING-STRATEGY.md) | Automated, integration, UAC/hosts, and upgrade/uninstall test strategy |
+| [TECHNICAL-DECISIONS.md](./TECHNICAL-DECISIONS.md) | Architecture Decision Records (ADRs) and historical design rationale |
+| [ROADMAP.md](./ROADMAP.md) | Overall phased roadmap (Phases 0–7) |
+| [THIRD-PARTY-LICENSES.md](./THIRD-PARTY-LICENSES.md) | Third-party component and runtime licensing notes |
