@@ -661,6 +661,7 @@ const CLI_KNOWN_FLAG_NAMES: &[&str] = &[
     "-V",
     "-u",
     "--user",
+    "-p",
     "-P",
     "--port",
     "--host",
@@ -942,7 +943,8 @@ fn redact_object_values_forced(input: &str, auth_mode: bool, depth: usize, out: 
             if val_start >= bytes.len() {
                 break;
             }
-            // Preserve an already-emitted exact `[REDACTED]` marker BEFORE `[` array handling.
+            // Preserve an already-emitted exact `[REDACTED]` marker BEFORE `[` array handling,
+            // and consume concatenated spoofs like `[REDACTED]SECRET` as a single marker (`M036-LIVE-1`).
             if input[val_start..].starts_with(REDACTED_MARKER) {
                 let after_marker = val_start + REDACTED_MARKER.len();
                 if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
@@ -950,6 +952,13 @@ fn redact_object_values_forced(input: &str, auth_mode: bool, depth: usize, out: 
                     i = after_marker;
                     continue;
                 }
+                let mut end = after_marker;
+                while end < bytes.len() && !is_unquoted_value_stop(bytes[end]) {
+                    end += 1;
+                }
+                out.push_str(REDACTED_MARKER);
+                i = end;
+                continue;
             }
             if bytes[val_start] == b'[' {
                 out.push('[');
@@ -1002,14 +1011,7 @@ fn redact_object_values_forced(input: &str, auth_mode: bool, depth: usize, out: 
                 i = end;
                 continue;
             }
-            let mut end = val_start;
-            while end < bytes.len() && !is_unquoted_value_stop(bytes[end]) {
-                end += 1;
-            }
-            if end > val_start {
-                out.push_str(REDACTED_MARKER);
-            }
-            i = end;
+            i = redact_unquoted_value(input, val_start, auth_mode, out);
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1170,9 +1172,26 @@ fn find_matching_brace(input: &str, open_pos: usize) -> usize {
     bytes.len()
 }
 
-/// Matches a JSON-escaped whitespace sequence at `bytes[pos]` (single- or multi-backslash):
-/// `\t`, `\r`, `\n`, `\f`, `\v`, and case-insensitive `\u0009`/`\u000a`/`\u000b`/`\u000c`/`\u000d`/`\u0020`/`\u00a0`.
-/// Returns `Some(next_pos)` immediately after the escape.
+#[inline]
+fn is_unicode_ws_codepoint(code: u32) -> bool {
+    char::from_u32(code).is_some_and(|c| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+/// Matches raw UTF-8 Unicode whitespace / BOM sequences at `bytes[pos]` (`NEW-4`).
+#[inline]
+fn match_raw_unicode_ws(bytes: &[u8], pos: usize) -> Option<usize> {
+    match bytes.get(pos..) {
+        Some([0xC2, 0xA0 | 0x85, ..]) => Some(pos + 2),
+        Some([0xE2, 0x80, 0xA8 | 0xA9, ..]) => Some(pos + 3),
+        Some([0xE3, 0x80, 0x80, ..]) => Some(pos + 3),
+        Some([0xEF, 0xBB, 0xBF, ..]) => Some(pos + 3),
+        _ => None,
+    }
+}
+
+/// Matches a JSON- or Rust-escaped whitespace sequence at `bytes[pos]` (single- or multi-backslash):
+/// `\t`, `\r`, `\n`, `\f`, `\v`, case-insensitive `\uXXXX` Unicode whitespace/`\uFEFF`, and
+/// bounded `\u{HEX}` (1..=6 hex digits, `NEW-4`). Returns `Some(next_pos)` immediately after the escape.
 fn match_escaped_ws(bytes: &[u8], pos: usize) -> Option<usize> {
     if pos >= bytes.len() || bytes[pos] != b'\\' {
         return None;
@@ -1185,35 +1204,57 @@ fn match_escaped_ws(bytes: &[u8], pos: usize) -> Option<usize> {
     if matches!(bytes[next], b't' | b'r' | b'n' | b'f' | b'v') {
         return Some(next + 1);
     }
-    if next + 4 < bytes.len()
-        && matches!(bytes[next], b'u' | b'U')
-        && bytes[next + 1] == b'0'
-        && bytes[next + 2] == b'0'
-        && let (Some(hi), Some(lo)) = (hex_nibble(bytes[next + 3]), hex_nibble(bytes[next + 4]))
-    {
-        let code = (hi << 4) | lo;
-        if matches!(code, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0xA0) {
-            return Some(next + 5);
+    if matches!(bytes[next], b'u' | b'U') {
+        // 4-hex form: `\uXXXX` (covers `\u0020`, `\u00a0`, `\u2028`, `\u2029`, `\u3000`, `\ufeff`, etc.).
+        if next + 4 < bytes.len()
+            && let (Some(h0), Some(h1), Some(h2), Some(h3)) = (
+                hex_nibble(bytes[next + 1]),
+                hex_nibble(bytes[next + 2]),
+                hex_nibble(bytes[next + 3]),
+                hex_nibble(bytes[next + 4]),
+            )
+        {
+            let code = ((h0 as u32) << 12) | ((h1 as u32) << 8) | ((h2 as u32) << 4) | (h3 as u32);
+            if is_unicode_ws_codepoint(code) {
+                return Some(next + 5);
+            }
+        }
+        // Bounded Rust-style form: `\u{HEX}` (1..=6 hex digits, e.g. `\u{00A0}`, `\u{2028}`).
+        if next + 2 < bytes.len() && bytes[next + 1] == b'{' {
+            let mut p = next + 2;
+            let mut code = 0u32;
+            let mut digits = 0usize;
+            while p < bytes.len() && digits < 6 {
+                if let Some(d) = hex_nibble(bytes[p]) {
+                    code = (code << 4) | (d as u32);
+                    digits += 1;
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits > 0 && p < bytes.len() && bytes[p] == b'}' && is_unicode_ws_codepoint(code) {
+                return Some(p + 1);
+            }
         }
     }
     None
 }
 
-/// Skips horizontal whitespace, single- or multi-backslash JSON-escaped whitespace
-/// (`\t`/`\r`/`\n`/`\f`/`\v`/`\u0020`/`\u0009`/`\u000a`/`\u000d`/`\u00a0`), UTF-8 NBSP, and
-/// optional newlines after `=`/`:`.
+/// Skips horizontal whitespace, single- or multi-backslash JSON/Rust-escaped whitespace
+/// (`\t`/`\r`/`\n`/`\f`/`\v`/`\u0020`/`\u00a0`/`\u2028`/`\u2029`/`\u3000`/`\ufeff`/`\u{...}`),
+/// raw UTF-8 Unicode whitespace/BOM, and optional newlines after `=`/`:`.
 ///
 /// For unquoted keys (`quoted_key == false`), escaped whitespace is only skipped when it leads
-/// to a quote/escaped-quote (so `DB_PASSWORD=\\root` redacts the entire value instead of leaving `\\r`).
+/// to a quote/escaped-quote or additional whitespace (so `DB_PASSWORD=\\root` keeps `\\r` redacted).
 fn skip_post_separator_ws(bytes: &[u8], mut pos: usize, quoted_key: bool) -> usize {
     loop {
         if pos < bytes.len() && is_horiz_ws(bytes[pos]) {
             pos += 1;
             continue;
         }
-        // UTF-8 NBSP (U+00A0 = 0xC2 0xA0).
-        if pos + 1 < bytes.len() && bytes[pos] == 0xC2 && bytes[pos + 1] == 0xA0 {
-            pos += 2;
+        if let Some(after_raw) = match_raw_unicode_ws(bytes, pos) {
+            pos = after_raw;
             continue;
         }
         if let Some(after_esc) = match_escaped_ws(bytes, pos) {
@@ -1228,6 +1269,8 @@ fn skip_post_separator_ws(bytes: &[u8], mut pos: usize, quoted_key: bool) -> usi
             while look < bytes.len() {
                 if is_horiz_ws(bytes[look]) {
                     look += 1;
+                } else if let Some(next_raw) = match_raw_unicode_ws(bytes, look) {
+                    look = next_raw;
                 } else if let Some(next_esc) = match_escaped_ws(bytes, look) {
                     look = next_esc;
                 } else {
@@ -1247,13 +1290,22 @@ fn skip_post_separator_ws(bytes: &[u8], mut pos: usize, quoted_key: bool) -> usi
         }
         if pos < bytes.len() && matches!(bytes[pos], b'\r' | b'\n') {
             let mut look = pos;
-            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
-                look += 1;
+            let mut last_was_horiz = false;
+            while look < bytes.len() {
+                if bytes[look].is_ascii_whitespace() {
+                    last_was_horiz = is_horiz_ws(bytes[look]);
+                    look += 1;
+                } else if let Some(next_raw) = match_raw_unicode_ws(bytes, look) {
+                    last_was_horiz = true;
+                    look = next_raw;
+                } else if let Some(next_esc) = match_escaped_ws(bytes, look) {
+                    last_was_horiz = true;
+                    look = next_esc;
+                } else {
+                    break;
+                }
             }
-            let indented = look > pos
-                && bytes
-                    .get(look.saturating_sub(1))
-                    .is_some_and(|&b| is_horiz_ws(b));
+            let indented = look > pos && last_was_horiz;
             let starts_quote = look < bytes.len()
                 && (bytes[look] == b'"'
                     || bytes[look] == b'\''
@@ -1398,13 +1450,20 @@ fn process_candidate_key(
     out.push_str(&input[i..val_start]);
 
     // Preserve an already-emitted exact `[REDACTED]` marker BEFORE Value case 1 (`[` array)
-    // so earlier passes (e.g. CLI pass) never turn `[REDACTED]` into `[[REDACTED]]` (`S3-H10-CLI-DELIM`).
+    // so earlier passes (e.g. CLI pass) never turn `[REDACTED]` into `[[REDACTED]]` (`S3-H10-CLI-DELIM`),
+    // and consume concatenated spoofs like `password=[REDACTED]SECRET` as a single marker (`M036-LIVE-1`).
     if input[val_start..].starts_with(REDACTED_MARKER) {
         let after_marker = val_start + REDACTED_MARKER.len();
         if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
             out.push_str(REDACTED_MARKER);
             return (after_marker, true);
         }
+        let mut end = after_marker;
+        while end < bytes.len() && !is_unquoted_value_stop(bytes[end]) {
+            end += 1;
+        }
+        out.push_str(REDACTED_MARKER);
+        return (end, true);
     }
 
     // Value case 1: JSON array `[...]`.
@@ -1474,51 +1533,60 @@ fn process_candidate_key(
         return (obj_end, true);
     }
 
-    // Value case 5: Unquoted value (zero-alloc prefix check).
-    if auth_mode {
-        let mut end = val_start;
-        let mut matched_scheme = false;
-        for scheme in AUTH_SCHEMES {
-            if val_start + scheme.len() < bytes.len()
-                && bytes[val_start..val_start + scheme.len()]
-                    .eq_ignore_ascii_case(scheme.as_bytes())
-                && is_horiz_ws(bytes[val_start + scheme.len()])
-            {
-                let mut p = val_start + scheme.len();
-                while p < bytes.len() && is_horiz_ws(bytes[p]) {
-                    p += 1;
-                }
-                let tok_start = p;
-                if input[tok_start..].starts_with(REDACTED_MARKER) {
-                    let after_marker = tok_start + REDACTED_MARKER.len();
-                    if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
-                        out.push_str(&input[val_start..after_marker]);
-                        end = after_marker;
-                        matched_scheme = true;
-                        break;
-                    }
-                }
-                while p < bytes.len() && !is_unquoted_value_stop(bytes[p]) {
-                    p += 1;
-                }
-                if p > tok_start {
-                    out.push_str(&input[val_start..tok_start]);
-                    out.push_str(REDACTED_MARKER);
-                    end = p;
-                    matched_scheme = true;
-                    break;
-                }
-            }
+    // Value case 5: Unquoted value (zero-alloc prefix check; handles `token=Bearer SECRET` via
+    // `M036-LIVE-2` and concatenated `[REDACTED]SECRET` spoofs via `M036-LIVE-1`).
+    let end = redact_unquoted_value(input, val_start, auth_mode, out);
+    (end, true)
+}
+
+#[inline]
+fn starts_with_auth_scheme(bytes: &[u8], pos: usize) -> Option<usize> {
+    AUTH_SCHEMES.iter().find_map(|scheme| {
+        if pos + scheme.len() < bytes.len()
+            && bytes[pos..pos + scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
+            && is_horiz_ws(bytes[pos + scheme.len()])
+        {
+            Some(scheme.len())
+        } else {
+            None
         }
-        if !matched_scheme {
-            while end < bytes.len() && !is_unquoted_value_stop(bytes[end]) {
-                end += 1;
-            }
-            if end > val_start {
-                out.push_str(REDACTED_MARKER);
-            }
+    })
+}
+
+/// Redacts an unquoted value starting at `val_start`, preserving an optional auth scheme
+/// (`Authorization: Bearer ...` or `token=Bearer ...`, `M036-LIVE-2`) and consuming
+/// concatenated `[REDACTED]SECRET` spoofs (`M036-LIVE-1`) as a single `[REDACTED]`.
+fn redact_unquoted_value(
+    input: &str,
+    val_start: usize,
+    auth_mode: bool,
+    out: &mut String,
+) -> usize {
+    let bytes = input.as_bytes();
+    let effective_auth_mode = auth_mode || starts_with_auth_scheme(bytes, val_start).is_some();
+    if effective_auth_mode && let Some(scheme_len) = starts_with_auth_scheme(bytes, val_start) {
+        let mut p = val_start + scheme_len;
+        while p < bytes.len() && is_horiz_ws(bytes[p]) {
+            p += 1;
         }
-        return (end, true);
+        let tok_start = p;
+        if input[tok_start..].starts_with(REDACTED_MARKER) {
+            let after_marker = tok_start + REDACTED_MARKER.len();
+            if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
+                out.push_str(&input[val_start..after_marker]);
+                return after_marker;
+            }
+            // M036-LIVE-1: Concatenated spoof (`Bearer [REDACTED]SECRET`) — scan past `]`.
+            p = after_marker;
+        }
+        while p < bytes.len() && !is_unquoted_value_stop(bytes[p]) {
+            p += 1;
+        }
+        if p > tok_start {
+            out.push_str(&input[val_start..tok_start]);
+            out.push_str(REDACTED_MARKER);
+            return p;
+        }
     }
 
     let mut end = val_start;
@@ -1528,7 +1596,7 @@ fn process_candidate_key(
     if end > val_start {
         out.push_str(REDACTED_MARKER);
     }
-    (end, true)
+    end
 }
 
 /// Returns `true` if `tok` looks credential-like rather than an ordinary lowercase English word.
@@ -1564,7 +1632,8 @@ fn redact_bearer_and_basic_tokens(input: &str) -> String {
                         p += 1;
                     }
                     let tok_start = p;
-                    // Preserve an already-emitted exact `[REDACTED]` marker without leaving a stray `]`.
+                    // Preserve an already-emitted exact `[REDACTED]` marker without leaving a stray `]`,
+                    // and consume concatenated spoofs like `Bearer [REDACTED]SECRET` (`M036-LIVE-1`).
                     if input[tok_start..].starts_with(REDACTED_MARKER) {
                         let after_marker = tok_start + REDACTED_MARKER.len();
                         if after_marker >= bytes.len()
@@ -1579,6 +1648,7 @@ fn redact_bearer_and_basic_tokens(input: &str) -> String {
                             matched = true;
                             break;
                         }
+                        p = after_marker;
                     }
                     while p < bytes.len()
                         && !bytes[p].is_ascii_whitespace()
@@ -1638,14 +1708,44 @@ fn is_known_cli_flag_name(tok: &str) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CliStopCtx {
+    stop_rbracket: bool,
+    stop_rbrace: bool,
+    stop_dquote: bool,
+    stop_squote: bool,
+}
+
+impl CliStopCtx {
+    #[inline]
+    fn is_stop(self, b: u8) -> bool {
+        b.is_ascii_whitespace()
+            || (self.stop_dquote && b == b'"')
+            || (self.stop_squote && b == b'\'')
+            || (self.stop_rbrace && b == b'}')
+            || (self.stop_rbracket && b == b']')
+    }
+}
+
 /// Redacts CLI password/secret arguments (`--password=val`, `--password val`, `-pval`, `-p val`,
-/// `-p"val"`, `-p'val'`, `-p -secret`, JSON-escaped `--password=\"my secret\"`, and values with `,`/`;`/`)`).
+/// `-p"val"`, `-p'val'`, `-p -secret`, JSON-escaped `--password=\"my secret\"`, and values containing
+/// `,`/`;`/`)` or unmatched `]`/`'`/`"` (`NEW-5`)).
 fn redact_cli_sensitive_flags(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
+    let mut open_brackets = 0usize;
+    let mut open_braces = 0usize;
+    let mut in_dq = false;
+    let mut in_sq = false;
 
     while i < bytes.len() {
+        let stop_ctx = CliStopCtx {
+            stop_rbracket: open_brackets > 0 && !in_dq && !in_sq,
+            stop_rbrace: open_braces > 0 && !in_dq && !in_sq,
+            stop_dquote: in_dq,
+            stop_squote: in_sq,
+        };
         let boundary_ok = i == 0
             || bytes[i - 1].is_ascii_whitespace()
             || matches!(bytes[i - 1], b'"' | b'\'' | b'(' | b'[');
@@ -1659,7 +1759,7 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                     let after = i + flag.len();
                     if after < bytes.len() && bytes[after] == b'=' {
                         out.push_str(&input[i..after + 1]);
-                        let (end, esc_run) = consume_cli_arg_value(input, after + 1);
+                        let (end, esc_run) = consume_cli_arg_value(input, after + 1, stop_ctx);
                         if end > after + 1 {
                             write_redacted_cli_arg(&input[after + 1..end], esc_run, &mut out);
                         }
@@ -1673,7 +1773,7 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                         }
                         if p < bytes.len() && !bytes[p].is_ascii_whitespace() {
                             out.push_str(&input[i..p]);
-                            let (end, esc_run) = consume_cli_arg_value(input, p);
+                            let (end, esc_run) = consume_cli_arg_value(input, p, stop_ctx);
                             if end > p {
                                 write_redacted_cli_arg(&input[p..end], esc_run, &mut out);
                             }
@@ -1697,10 +1797,10 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                         p += 1;
                     }
                     if p < bytes.len() && !bytes[p].is_ascii_whitespace() {
-                        let (end, esc_run) = consume_cli_arg_value(input, p);
+                        let (end, esc_run) = consume_cli_arg_value(input, p, stop_ctx);
                         let tok = &input[p..end];
-                        // S2-H10-CLI: Skip known CLI flags (incl. `--password`, `--host=...`) so
-                        // `mysql -p --password SECRET` never consumes `--password` as `-p`'s value!
+                        // S2-H10-CLI / NEW-5: Skip known CLI flags (incl. `--password`, `-p`, `--host=...`)
+                        // so `mysql -p --password SECRET` and `mysql -p -p SECRET` never leak `SECRET`!
                         if !is_known_cli_flag_name(tok) && end > p {
                             out.push_str(&input[i..p]);
                             write_redacted_cli_arg(tok, esc_run, &mut out);
@@ -1717,7 +1817,7 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                         && bytes.get(after + 1) == Some(&b':');
                     if !is_json_key {
                         out.push_str("-p");
-                        let (end, esc_run) = consume_cli_arg_value(input, after);
+                        let (end, esc_run) = consume_cli_arg_value(input, after, stop_ctx);
                         if end > after {
                             write_redacted_cli_arg(&input[after..end], esc_run, &mut out);
                         }
@@ -1726,6 +1826,35 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                     }
                 }
             }
+        }
+
+        // Advance backslash runs in O(1) step and avoid mis-toggling quote state on `\"` / `\'`.
+        if bytes[i] == b'\\' {
+            let run = count_backslash_run(bytes, i);
+            if run % 2 == 1
+                && i + run < bytes.len()
+                && ((bytes[i + run] == b'"' && !in_sq) || (bytes[i + run] == b'\'' && in_sq))
+            {
+                let end = i + run + 1;
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(&input[i..i + run]);
+            i += run;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'\'' if !in_dq && (in_sq || i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) => {
+                in_sq = !in_sq;
+            }
+            b'[' if !in_dq && !in_sq => open_brackets = open_brackets.saturating_add(1),
+            b']' if !in_dq && !in_sq => open_brackets = open_brackets.saturating_sub(1),
+            b'{' if !in_dq && !in_sq => open_braces = open_braces.saturating_add(1),
+            b'}' if !in_dq && !in_sq => open_braces = open_braces.saturating_sub(1),
+            _ => {}
         }
 
         let ch = input[i..].chars().next().unwrap();
@@ -1737,7 +1866,7 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
 }
 
 /// Returns `(end_offset, json_escape_run)` where `json_escape_run > 0` indicates `\"` / `\\\"` quoting.
-fn consume_cli_arg_value(input: &str, start: usize) -> (usize, usize) {
+fn consume_cli_arg_value(input: &str, start: usize, ctx: CliStopCtx) -> (usize, usize) {
     let bytes = input.as_bytes();
     if start >= bytes.len() {
         return (start, 0);
@@ -1753,21 +1882,17 @@ fn consume_cli_arg_value(input: &str, start: usize) -> (usize, usize) {
         let (end, _) = scan_quoted_value_run(input, start + 1, bytes[start], 0);
         return (end, 0);
     }
-    // Keep exact `[REDACTED]` marker intact so repeated redaction passes never emit `[REDACTED]]`.
+    // Keep exact `[REDACTED]` marker intact so repeated redaction passes never emit `[REDACTED]]`,
+    // and consume concatenated spoofs like `mysql --password=[REDACTED]SECRET` (`M036-LIVE-1`).
+    let mut end = start;
     if input[start..].starts_with(REDACTED_MARKER) {
         let after_marker = start + REDACTED_MARKER.len();
-        if after_marker >= bytes.len()
-            || bytes[after_marker].is_ascii_whitespace()
-            || matches!(bytes[after_marker], b'"' | b'\'' | b'}' | b']')
-        {
+        if after_marker >= bytes.len() || ctx.is_stop(bytes[after_marker]) {
             return (after_marker, 0);
         }
+        end = after_marker;
     }
-    let mut end = start;
-    while end < bytes.len()
-        && !bytes[end].is_ascii_whitespace()
-        && !matches!(bytes[end], b'"' | b'\'' | b'}' | b']')
-    {
+    while end < bytes.len() && !ctx.is_stop(bytes[end]) {
         if bytes[end] == b'\\' {
             // S2-H10-DOS: Count full run once!
             let run = count_backslash_run(bytes, end);
@@ -2390,5 +2515,140 @@ mod tests {
         assert_eq!(enc_out, format!("x={REDACTED_MARKER}"));
         let raw_out = r_pct.redact(r"x=p%q+r\s");
         assert_eq!(raw_out, format!("x={REDACTED_MARKER}"));
+    }
+
+    #[test]
+    fn m036_medium_live1_live2_new4_new5() {
+        let r = SecretRedactor::new();
+
+        // M036-LIVE-1: `[REDACTED]SECRET` concatenation spoofing must emit a single `[REDACTED]`.
+        for (input, expected) in [
+            (
+                format!("password={REDACTED_MARKER}{S}"),
+                format!("password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("password={REDACTED_MARKER}baz"),
+                format!("password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("mysql --password={REDACTED_MARKER}{S}"),
+                format!("mysql --password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("Authorization: Bearer {REDACTED_MARKER}{S}"),
+                format!("Authorization: Bearer {REDACTED_MARKER}"),
+            ),
+            (
+                format!(r#"{{"password":{REDACTED_MARKER}{S}}}"#),
+                format!(r#"{{"password":{REDACTED_MARKER}}}"#),
+            ),
+            (
+                format!(r#"{{"wrapper":{{"password":{REDACTED_MARKER}{S}}}}}"#),
+                format!(r#"{{"wrapper":{{"password":{REDACTED_MARKER}}}}}"#),
+            ),
+            // Standalone marker remains idempotent and uncorrupted.
+            (
+                format!("password={REDACTED_MARKER}"),
+                format!("password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("Authorization: Bearer {REDACTED_MARKER}"),
+                format!("Authorization: Bearer {REDACTED_MARKER}"),
+            ),
+        ] {
+            let out = r.redact(&input);
+            assert_eq!(out, expected, "M036-LIVE-1 mismatch for {input:?}");
+            assert!(!out.contains(S), "M036-LIVE-1 leak: {out:?}");
+        }
+
+        // M036-LIVE-2: Auth schemes on non-Authorization sensitive keys (`token=Bearer SECRET`).
+        for (input, expected) in [
+            (
+                format!("token=Bearer {S}"),
+                format!("token=Bearer {REDACTED_MARKER}"),
+            ),
+            (
+                format!("api_key=Basic {S}"),
+                format!("api_key=Basic {REDACTED_MARKER}"),
+            ),
+            (
+                format!("token=Bearer {REDACTED_MARKER}{S}"),
+                format!("token=Bearer {REDACTED_MARKER}"),
+            ),
+            (
+                format!("token=Bearer {S};next=ok"),
+                format!("token=Bearer {REDACTED_MARKER};next=ok"),
+            ),
+            (
+                format!(r#"{{"wrapper":{{"token":Bearer {S}}}}}"#),
+                format!(r#"{{"wrapper":{{"token":Bearer {REDACTED_MARKER}}}}}"#),
+            ),
+        ] {
+            let out = r.redact(&input);
+            assert_eq!(out, expected, "M036-LIVE-2 mismatch for {input:?}");
+            assert!(!out.contains(S), "M036-LIVE-2 leak: {out:?}");
+        }
+
+        // NEW-4: Non-0x00XX Unicode whitespace escapes, raw Unicode ws, and `\n\u0020`.
+        for input in [
+            format!(r#"{{"password":\u2028"{S}"}}"#),
+            format!(r#"{{"password":\u2029"{S}"}}"#),
+            format!(r#"{{"password":\u3000"{S}"}}"#),
+            format!(r#"{{"password":\uFEFF"{S}"}}"#),
+            format!(r#"{{"password":\u{{00A0}}"{S}"}}"#),
+            format!(r#"{{"password":\u{{2028}}"{S}"}}"#),
+            format!("password:\n\\u0020\"{S}\""),
+            format!("{{\"password\":\u{2028}\"{S}\"}}"),
+            format!("{{\"password\":\u{3000}\"{S}\"}}"),
+        ] {
+            let out = r.redact(&input);
+            assert!(!out.contains(S), "NEW-4 leak: {input:?} -> {out:?}");
+            assert!(
+                out.contains(REDACTED_MARKER),
+                "NEW-4 missing marker: {out:?}"
+            );
+        }
+        // Bare newline without indentation or quotes still does not cross into unrelated text.
+        assert_eq!(r.redact("password:\nhello"), "password:\nhello");
+
+        // NEW-5: Duplicate `mysql -p -p SECRET` and unquoted `]`/`'`/`"` inside CLI password values.
+        for (input, expected) in [
+            (
+                format!("mysql -p -p {S}"),
+                format!("mysql -p -p {REDACTED_MARKER}"),
+            ),
+            (
+                format!("mysql --password=ab]cd{S}"),
+                format!("mysql --password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("[INFO] mysql --password=ab]cd{S}"),
+                format!("[INFO] mysql --password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("mysql --password=ab'cd{S}"),
+                format!("mysql --password={REDACTED_MARKER}"),
+            ),
+            (
+                format!("mysql --password=ab\"cd{S}"),
+                format!("mysql --password={REDACTED_MARKER}"),
+            ),
+            // JSON container boundaries are still preserved!
+            (
+                format!(r#"{{"cmd":"mysql --password={S}","user":"alice"}}"#),
+                format!(r#"{{"cmd":"mysql --password={REDACTED_MARKER}","user":"alice"}}"#),
+            ),
+            (
+                format!(r#"{{"cmd":"mysql --password=ab]cd{S}","user":"alice"}}"#),
+                format!(r#"{{"cmd":"mysql --password={REDACTED_MARKER}","user":"alice"}}"#),
+            ),
+        ] {
+            let out = r.redact(&input);
+            assert_eq!(out, expected, "NEW-5 mismatch for {input:?}");
+            assert!(!out.contains(S), "NEW-5 leak: {out:?}");
+        }
+        // `-P` (port) remains distinct from `-p` (password).
+        assert_eq!(r.redact("mysql -P 3306 -u root"), "mysql -P 3306 -u root");
     }
 }
