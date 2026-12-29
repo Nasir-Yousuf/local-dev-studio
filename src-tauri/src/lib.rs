@@ -466,12 +466,26 @@ async fn process_get_diagnostics(
         .map_err(ApiError::from)
 }
 
+/// Rejects new service start/restart/reload operations once shutdown has been authorized
+/// (`allow_exit == true`), closing the narrow window between releasing `stack_op_lock` and
+/// process teardown (M1.2-R1). Must be called while holding `stack_op_lock`.
+fn ensure_not_shutting_down(allow_exit: &AtomicBool, action: &str) -> Result<(), ApiError> {
+    if allow_exit.load(Ordering::SeqCst) {
+        return Err(ApiError::new(
+            ErrorCode::Cancelled,
+            format!("Cannot {action}: LocalDev Studio shutdown has already been authorized."),
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn process_start(
     state: State<'_, AppState>,
     process_id: String,
 ) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "start process")?;
     state
         .process_manager
         .start(&process_id)
@@ -498,6 +512,7 @@ async fn process_restart(
     process_id: String,
 ) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "restart process")?;
     state
         .process_manager
         .restart(&process_id)
@@ -1475,6 +1490,7 @@ fn preflight_apache_restart(httpd_exe: &Path, conf_path: &Path) -> Result<(), Ap
 #[tauri::command]
 async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "start Apache")?;
     apache_start_inner(&state).await
 }
 
@@ -1523,6 +1539,7 @@ async fn apache_stop(state: State<'_, AppState>) -> Result<ProcessSummary, ApiEr
 #[tauri::command]
 async fn apache_restart(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "restart Apache")?;
     // Validate Apache config BEFORE stopping an otherwise healthy instance (M1-R10).
     let (paths, db_path) = {
         let db = state
@@ -1553,6 +1570,7 @@ async fn apache_restart(state: State<'_, AppState>) -> Result<ProcessSummary, Ap
 #[tauri::command]
 async fn apache_reload(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "reload Apache")?;
     let (paths, db_path) = {
         let db = state
             .db
@@ -1815,6 +1833,7 @@ async fn mysql_start(
     instance_id: String,
 ) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "start MySQL")?;
     let (settings, paths, db_path) = {
         let db = state
             .db
@@ -2342,6 +2361,8 @@ async fn mysql_create_backup(
     database_name: Option<String>,
     notes: Option<String>,
 ) -> Result<BackupRecord, ApiError> {
+    // Serialize backups against MySQL stop, restore, and config updates (M1.2-R4).
+    let _op_guard = state.stack_op_lock.lock().await;
     let (paths, db_path, redactor) = {
         let db = state
             .db
@@ -2738,6 +2759,7 @@ async fn stack_recover_processes(
 #[tauri::command]
 async fn stack_start_all(state: State<'_, AppState>) -> Result<StackOperationReport, ApiError> {
     let _guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "start stack")?;
     let (paths, db_path, redactor) = {
         let db = state
             .db
@@ -4254,6 +4276,115 @@ mod m1_stack_tests {
         assert!(allow_ret.load(Ordering::SeqCst));
         racer.await.unwrap();
         assert!(entered_during_quit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ensure_not_shutting_down_rejects_after_exit_authorized_and_allows_normal_start() {
+        let allow_exit = AtomicBool::new(false);
+        for action in [
+            "start process",
+            "restart process",
+            "start Apache",
+            "restart Apache",
+            "reload Apache",
+            "start MySQL",
+            "start stack",
+        ] {
+            assert!(
+                ensure_not_shutting_down(&allow_exit, action).is_ok(),
+                "{action} must succeed when allow_exit is false"
+            );
+        }
+
+        allow_exit.store(true, Ordering::SeqCst);
+        for action in [
+            "start process",
+            "restart process",
+            "start Apache",
+            "restart Apache",
+            "reload Apache",
+            "start MySQL",
+            "start stack",
+        ] {
+            let err = ensure_not_shutting_down(&allow_exit, action).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Cancelled);
+            assert!(err.message.contains("shutdown has already been authorized"));
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_service_start_rejected_after_quit_authorizes_exit() {
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let mgr = ProcessManager::new(SecretRedactor::new());
+        let allow_exit = std::sync::Arc::new(AtomicBool::new(false));
+        let quit_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_quit = std::sync::Arc::new(tokio::sync::Notify::new());
+        let starter_queued = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let lock_q = lock.clone();
+        let allow_q = allow_exit.clone();
+        let quit_entered_c = quit_entered.clone();
+        let release_quit_c = release_quit.clone();
+        let mgr_q = mgr.clone();
+        let quit_task = tokio::spawn(async move {
+            execute_quit_stop_all_with_guard(&lock_q, &mgr_q, &allow_q, || async {
+                quit_entered_c.notify_one();
+                release_quit_c.notified().await;
+                Ok(StackOperationReport {
+                    operation: "stop_all".into(),
+                    succeeded: true,
+                    partial_failure: false,
+                    steps: vec![],
+                    message: "ok".into(),
+                })
+            })
+            .await
+        });
+
+        quit_entered.notified().await;
+
+        let lock_s = lock.clone();
+        let allow_s = allow_exit.clone();
+        let starter_queued_c = starter_queued.clone();
+        let queued_start = tokio::spawn(async move {
+            starter_queued_c.notify_one();
+            let _g = lock_s.lock().await;
+            ensure_not_shutting_down(&allow_s, "start Apache")
+        });
+
+        starter_queued.notified().await;
+        tokio::task::yield_now().await;
+        release_quit.notify_one();
+
+        let (_, should_exit) = quit_task.await.unwrap().unwrap();
+        assert!(should_exit);
+        assert!(allow_exit.load(Ordering::SeqCst));
+
+        // Queued start wakes after guard drop and MUST be rejected cleanly!
+        let start_err = queued_start.await.unwrap().unwrap_err();
+        assert_eq!(start_err.code, ErrorCode::Cancelled);
+
+        // Repeated quit request remains consistent and never clears `allow_exit`.
+        let (_, should_exit_2) =
+            execute_quit_stop_all_with_guard(&lock, &mgr, &allow_exit, || async {
+                Ok(StackOperationReport {
+                    operation: "stop_all".into(),
+                    succeeded: true,
+                    partial_failure: false,
+                    steps: vec![],
+                    message: "already stopped".into(),
+                })
+            })
+            .await
+            .unwrap();
+        assert!(should_exit_2);
+        assert!(allow_exit.load(Ordering::SeqCst));
+        assert_eq!(
+            ensure_not_shutting_down(&allow_exit, "start MySQL")
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
     }
 
     #[test]
