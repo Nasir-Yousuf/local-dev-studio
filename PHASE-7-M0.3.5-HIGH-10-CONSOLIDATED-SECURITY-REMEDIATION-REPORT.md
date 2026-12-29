@@ -88,9 +88,19 @@ Also completed during this milestone:
 | Real Windows `hosts` integrity | **PASS** | `880` bytes, SHA-256 `73EE88852E5E134A5A2B5836170F0BD244BDA6B48B011377A96575BE331E9F65` (untouched) |
 | Gated `OQ-4.4` & cross-user OTS UAC | **NOT RUN** | Strictly prohibited |
 
-*Notes on test-run flakiness observed (non-code):*
-- An initial parallel run (`task-570`) stalled inside `real_mysql_843_full_lifecycle_connection_admin_backup_and_restore` while `task-573` was compiling simultaneously; an isolated run passed in `11.01s`, and `cargo test -p localdev-mysql --test mysql_manager -- --test-threads=1` passed `9/9` in `10.25s`.
-- One run of `real_composer_detection_install_switching_and_execution` hit `Timeout(25000)` during live `composer diagnose` (outbound network check); the immediate retry passed `15/15` in `20.77s`.
+*Composer timeout & test-run investigation (exact evidence):*
+- **`real_composer_detection_install_switching_and_execution` (`composer_manager.rs:795`):** Failed once in `task-595` with `Timeout(25000)` inside `run_composer_action(..., &ComposerAction::Diagnose, None, Duration::from_secs(25), ...)`, which executes `composer diagnose` ([execution.rs:247-249](./crates/localdev-composer/src/execution.rs#L247-L249)). `composer diagnose` performs live outbound HTTP/TLS checks (connectivity/Packagist). The immediate retry (`task-607`) passed **`15/15` in `20.77s`**. **Classification:** external network timeout / environment-dependent flakiness — **not** a `HIGH-10` regression. No timeout was raised and no Composer code was changed.
+- **`real_mysql_843_full_lifecycle_connection_admin_backup_and_restore`:** Stalled once under concurrent CPU contention while `m034_probe` compiled (`task-570`); passed in `11.01s` isolated and **`9/9` in `10.25s`** with `--test-threads=1` (`task-621`).
+- **Workspace pass accounting:** All **246 tests passed (`0` failed, `1` ignored — `OQ-4.4`)** across the split verification (`task-607` pre-`mysql_manager` + `task-621` `mysql_manager --test-threads=1` + remaining crates). They are accurately reported as combined results rather than a single uninterrupted run.
+- **No lingering processes:** Verified zero stray `mysqld`, `httpd`, `php-cgi`, or `cargo` processes remain.
+
+### 5.1 Assessment of the 3 `m034_probe` Non-Defect Edge Cases
+
+| Probe Case | Input | Classification | Application Exposure |
+| :--- | :--- | :--- | :--- |
+| `cli_p_then_unknown` | `mysql -p --unknown-flag SECRET` | Ambiguous syntax tradeoff (indistinguishable from `-p -secret`, required by M0.3.1) | **None** — workspace grep confirms zero crates emit `-p` or `--password` CLI args (`localdev-mysql` uses owner-only option files). |
+| `cli_p_then_x` | `mysql -p -x SECRET` | Ambiguous syntax tradeoff (same as above; known flags incl. case-insensitive `--PASSWORD` are allowlisted) | **None** — no application path generates this syntax. |
+| `cli_pw_no_sep_dq` | `mysql --password"SECRET"` | Malformed non-standard CLI syntax (no `=` or space separator) | **None** — no application path generates this syntax. |
 
 ---
 
@@ -113,9 +123,28 @@ Also completed during this milestone:
 
 ## 8. Security Status & Next Step
 
+### 8.1 Per-Finding Status Breakdown (`HIGH-10` — All 12 Authorized Items)
+
+| Finding | Implemented | Regression-Tested | Adversarially Tested | Self-Reviewed | Independently Reviewed | Windows VM Verified |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `S3-H10-DOS-AMP` | Yes (`d46a55f`) | Yes | Yes (`16k+45k`, `100k &`) | Yes | Pending | N/A |
+| `S3-H10-CLI-CASE` | Yes (`d46a55f`) | Yes | Yes | Yes | Pending | N/A |
+| `S3-H10-CLI-COLON` | Yes (`d46a55f`) | Yes | Yes | Yes | Pending | N/A |
+| `S3-H10-CLI-DELIM` | Yes (`d46a55f`) | Yes | Yes (`m034_probe` + writer) | Yes | Pending | N/A |
+| `S3-H10-OBJ` | Yes (`d46a55f`) | Yes | Yes | Yes | Pending | N/A |
+| `S3-H10-WS-UNI` | Yes (`d46a55f`) | Yes | Yes (`m034_probe` PASS) | Yes | Pending | N/A |
+| `S3-H10-SPLIT-EQ` | Yes (`d46a55f`) | Yes | Yes (real writer) | Yes | Pending | N/A |
+| `S3-H10-ENC-BLACKOUT` | Yes (`d46a55f`) | Yes (`512` + dup + `#513`) | Yes (`m034_probe`: `None` @ 200) | Yes | Pending | N/A |
+| `S3-H10-ORDER` | Yes (`d46a55f`) | Yes | Yes | Yes | Pending | N/A |
+| `S3-H10-ENC-MIX` | Yes (`d46a55f`) | Yes | Yes (`m034_probe` PASS) | Yes | Pending | N/A |
+| `S3-H10-SPLIT-AMPLIFY` | Yes (`d46a55f`) | Yes (`500` secrets + overflow) | Yes | Yes | Pending | N/A |
+| `S3-H10-INIT-REPARSE` | Yes (`d46a55f`) | Yes (real NTFS junction) | Yes | Yes | Pending | **NO** *(exit-flush check)* |
+
+### 8.2 Overall Milestone Status
+
 | Finding | Implemented | Automated Tests Passed | Self-Reviewed | Independently Reviewed | Windows VM Verified | Public-Release Gate Satisfied |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`HIGH-10`** (all 12 `S3-H10-*` items) | **Yes** (`d46a55f`) | **Yes** (42/42 focused; 246/246 workspace) | **Yes** | **Pending independent reassessment** | **NO** *(exit-flush check)* | **NO** |
-| **`HIGH-8`** *(unchanged from M0.3.3)* | **Yes** (`f09e7b4`) | **Yes** (246/246 workspace) | **Yes** | **Stage 3: `PASS WITH TARGETED FOLLOW-UPS`** | **NO** *(dangling symlink + disk-full)* | **NO** |
+| **`HIGH-10`** (all 12 `S3-H10-*` items) | **Yes** (`d46a55f`) | **Yes** (42/42 focused; 246/246 combined workspace) | **Yes** | **Pending independent reassessment** | **NO** *(exit-flush check)* | **NO** |
+| **`HIGH-8`** *(unchanged from M0.3.3)* | **Yes** (`f09e7b4`) | **Yes** (246/246 combined workspace) | **Yes** | **Stage 3: `PASS WITH TARGETED FOLLOW-UPS`** | **NO** *(dangling symlink + disk-full)* | **NO** |
 
 **Ready for next milestone:** **Yes** — ready for a focused independent security reassessment of `d46a55f` before closing Batch 1 and starting Batch 2.
