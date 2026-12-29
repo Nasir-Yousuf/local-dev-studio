@@ -58,35 +58,12 @@ enum SplitQuoteState {
     JsonEscaped(usize),
 }
 
-/// Returns `true` if `prefix` ends inside a URL authority (after `://` with no path/query/
-/// fragment separator yet), so `&` inside `https://user:p&ss@host` is never treated as a split.
-fn is_inside_url_authority(prefix: &[u8]) -> bool {
-    let start = prefix
-        .iter()
-        .rposition(|&b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'"' | b'\'' | b'<' | b'>' | b',' | b';' | b')' | b'}' | b']'
-                )
-        })
-        .map_or(0, |p| p + 1);
-    let token = &prefix[start..];
-    if let Some(scheme_end) = token.windows(3).position(|w| w == b"://") {
-        let after_scheme = &token[scheme_end + 3..];
-        !after_scheme
-            .iter()
-            .any(|&b| matches!(b, b'/' | b'?' | b'#'))
-    } else {
-        false
-    }
-}
-
 /// Returns the latest unquoted delimiter inside `search_start..search_end` that is safe to split
 /// on without bisecting a quoted/JSON string, an active `key=` / `key:` value, an auth scheme
-/// (`Bearer`/`Basic`/`Digest`/`Token`, including `Authorization:Bearer`), a URL authority
-/// containing `&`, a sensitive CLI flag (`-p` or `CLI_SENSITIVE_LONG_FLAGS`), or any registered
-/// secret spanning the split boundary.
+/// (`Bearer`/`Basic`/`Digest`/`Token`, including `Authorization:Bearer` and `Authorization=Bearer`),
+/// a URL authority containing `&` (tracked incrementally in **O(n)** — `S3-H10-DOS-AMP`),
+/// a sensitive CLI flag (`-p` or `CLI_SENSITIVE_LONG_FLAGS`), or any registered secret spanning the
+/// split boundary (single `RwLock` acquisition + merged-interval binary search — `S3-H10-SPLIT-AMPLIFY`).
 fn find_safe_oversized_split(
     buf: &[u8],
     search_start: usize,
@@ -94,15 +71,51 @@ fn find_safe_oversized_split(
     redactor: &SecretRedactor,
 ) -> Option<usize> {
     let mut quote = SplitQuoteState::None;
+    let mut in_url_authority = false;
     let mut candidates: Vec<usize> = Vec::new();
     let mut i = 0;
 
     while i < search_end && i < buf.len() {
         match quote {
             SplitQuoteState::None => {
+                // Incremental O(1)-per-byte URL authority state tracking (eliminates O(n²) rescan).
+                if in_url_authority {
+                    let b = buf[i];
+                    if b.is_ascii_whitespace()
+                        || matches!(
+                            b,
+                            b'/' | b'?'
+                                | b'#'
+                                | b'"'
+                                | b'\''
+                                | b'<'
+                                | b'>'
+                                | b','
+                                | b';'
+                                | b')'
+                                | b'}'
+                                | b']'
+                        )
+                    {
+                        in_url_authority = false;
+                    }
+                } else if buf[i] == b':'
+                    && i > 0
+                    && i + 2 < buf.len()
+                    && buf[i + 1] == b'/'
+                    && buf[i + 2] == b'/'
+                    && (buf[i - 1].is_ascii_alphanumeric()
+                        || matches!(buf[i - 1], b'+' | b'.' | b'-'))
+                {
+                    in_url_authority = true;
+                    i += 3;
+                    continue;
+                }
+
                 if buf[i] == b'\\' {
                     let run = crate::redaction::count_backslash_run(buf, i);
                     if buf.get(i + run) == Some(&b'"') && matches!(run, 1 | 3 | 7 | 15) {
+                        in_url_authority = false;
                         quote = SplitQuoteState::JsonEscaped(run);
                         i += run + 1;
                         continue;
@@ -113,11 +126,13 @@ fn find_safe_oversized_split(
                     continue;
                 }
                 if buf[i] == b'"' {
+                    in_url_authority = false;
                     quote = SplitQuoteState::Double;
                     i += 1;
                     continue;
                 }
                 if buf[i] == b'\'' {
+                    in_url_authority = false;
                     quote = SplitQuoteState::Single;
                     i += 1;
                     continue;
@@ -126,7 +141,7 @@ fn find_safe_oversized_split(
                     && matches!(buf[i], b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&')
                 {
                     let prev_slice = buf[..i].trim_ascii_end();
-                    let url_authority_amp = buf[i] == b'&' && is_inside_url_authority(prev_slice);
+                    let url_authority_amp = buf[i] == b'&' && in_url_authority;
                     let prev_tok_start = prev_slice
                         .iter()
                         .rposition(|&b| {
@@ -135,8 +150,11 @@ fn find_safe_oversized_split(
                         })
                         .map_or(0, |p| p + 1);
                     let prev_tok = &prev_slice[prev_tok_start..];
-                    // Handle both `Authorization: Bearer` and `Authorization:Bearer` (no space).
-                    let auth_tok = prev_tok.rsplit(|&b| b == b':').next().unwrap_or(prev_tok);
+                    // Handle `Authorization: Bearer`, `Authorization:Bearer`, AND `Authorization=Bearer` (`S3-H10-SPLIT-EQ`).
+                    let auth_tok = prev_tok
+                        .rsplit(|&b| matches!(b, b':' | b'='))
+                        .next()
+                        .unwrap_or(prev_tok);
                     let unsafe_after_tok = url_authority_amp
                         || prev_slice.ends_with(b"=")
                         || prev_slice.ends_with(b":")
@@ -179,7 +197,7 @@ fn find_safe_oversized_split(
                     let run = crate::redaction::count_backslash_run(buf, i);
                     if buf.get(i + run) == Some(&b'"') {
                         let period = 2 * (esc_run + 1);
-                        if run % period == esc_run {
+                        if run >= esc_run && run % period == esc_run {
                             quote = SplitQuoteState::None;
                             i += run + 1;
                             continue;
@@ -202,11 +220,8 @@ fn find_safe_oversized_split(
         }
     }
 
-    // Walk backward so in the common case `split_bisects_registered_secret()` runs only once.
-    candidates
-        .into_iter()
-        .rev()
-        .find(|&idx| !redactor.split_bisects_registered_secret(buf, idx))
+    // Single lock acquisition + merged blocked-interval binary search (`S3-H10-SPLIT-AMPLIFY`).
+    redactor.pick_last_safe_split(&candidates, buf)
 }
 
 impl<W: Write> RedactingWriter<W> {
@@ -244,7 +259,7 @@ impl<W: Write> RedactingWriter<W> {
     }
 
     fn drain_oversized_if_needed(&mut self, force_at_cap: bool) -> io::Result<()> {
-        let max_secret = self.redactor.max_registered_secret_len();
+        let (fail_closed, max_secret) = self.redactor.streaming_state();
         let needs_drain = |len: usize| {
             if force_at_cap {
                 len >= REDACTING_WRITER_MAX_BUF
@@ -253,9 +268,9 @@ impl<W: Write> RedactingWriter<W> {
             }
         };
         while needs_drain(self.pending.len()) {
-            // If any registered secret exceeds half the buffer cap, we cannot safely keep enough
-            // overlap to guarantee it won't span the cut point — fail closed for the whole line.
-            if max_secret >= REDACTING_WRITER_MAX_BUF / 2 {
+            // Short-circuit immediately when the redactor is poisoned/overflowed or any
+            // registered secret exceeds half the buffer cap (`S3-H10-SPLIT-AMPLIFY`).
+            if fail_closed || max_secret >= REDACTING_WRITER_MAX_BUF / 2 {
                 self.enter_oversized_discard()?;
                 return Ok(());
             }
@@ -365,13 +380,87 @@ impl<'a> MakeWriter<'a> for RedactingMakeWriter {
     }
 }
 
+/// Walks every existing ancestor of `dir` using a single `symlink_metadata()` call per segment,
+/// propagating non-`NotFound` errors and rejecting symlinks/junctions or non-directory ancestors.
+fn ensure_no_reparse_in_logs_hierarchy(dir: &Path) -> Result<Option<std::fs::Metadata>, CoreError> {
+    let mut leaf_meta: Option<std::fs::Metadata> = None;
+    for (idx, ancestor) in dir.ancestors().enumerate() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(CoreError::Io {
+                    path: ancestor.display().to_string(),
+                    source,
+                });
+            }
+            Ok(meta) => {
+                if metadata_is_reparse_point(&meta) {
+                    return Err(CoreError::PathBoundary(format!(
+                        "Refused symlink or reparse point in logs directory hierarchy: {}",
+                        ancestor.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(CoreError::Validation(format!(
+                        "Logs directory ancestor is not a directory: {}",
+                        ancestor.display()
+                    )));
+                }
+                if idx == 0 {
+                    leaf_meta = Some(meta);
+                }
+            }
+        }
+    }
+    Ok(leaf_meta)
+}
+
+/// Validates `logs_dir` and its full ancestor hierarchy (including CWD for relative paths)
+/// before creating or writing log files; re-walks after `create_dir_all()` (`S3-H10-INIT-REPARSE`).
+fn ensure_logs_dir_safe(logs_dir: &Path) -> Result<(), CoreError> {
+    let raw = logs_dir.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(CoreError::Validation(
+            "Logs directory path is empty or contains invalid characters.".into(),
+        ));
+    }
+    let resolved = if logs_dir.is_absolute() {
+        logs_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| CoreError::Io {
+                path: ".".into(),
+                source,
+            })?
+            .join(logs_dir)
+    };
+    let leaf = ensure_no_reparse_in_logs_hierarchy(&resolved)?;
+    if leaf.is_none() {
+        std::fs::create_dir_all(logs_dir).map_err(|source| CoreError::Io {
+            path: logs_dir.display().to_string(),
+            source,
+        })?;
+        let post_leaf = ensure_no_reparse_in_logs_hierarchy(&resolved)?;
+        if post_leaf.is_none() {
+            return Err(CoreError::Io {
+                path: logs_dir.display().to_string(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Logs directory disappeared immediately after creation.",
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Initializes structured daily rolling JSONL logging inside `logs_dir`.
 /// Secrets matching `redactor` patterns or registered values are scrubbed before writing.
 pub fn init_logging(logs_dir: &Path, redactor: SecretRedactor) -> Result<LoggingGuard, CoreError> {
-    std::fs::create_dir_all(logs_dir).map_err(|source| CoreError::Io {
-        path: logs_dir.display().to_string(),
-        source,
-    })?;
+    ensure_logs_dir_safe(logs_dir)?;
 
     let file_appender = rolling::daily(logs_dir, APP_LOG_PREFIX);
     let (non_blocking, worker_guard) = tracing_appender::non_blocking(file_appender);
@@ -562,10 +651,12 @@ fn read_file_tail(
     }
 
     let mut raw = Vec::new();
-    file.read_to_end(&mut raw).map_err(|source| CoreError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    file.take(MAX_TAIL_BYTES)
+        .read_to_end(&mut raw)
+        .map_err(|source| CoreError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
 
     let text = String::from_utf8_lossy(&raw);
     let mut all_lines: Vec<&str> = text.lines().collect();
@@ -1101,5 +1192,154 @@ mod tests {
             read_latest_app_log_tail(&junc_dir, 10, &SecretRedactor::new()),
             Err(CoreError::PathBoundary(_))
         ));
+    }
+
+    #[test]
+    fn s3_h10_dos_amp_linear_and_split_eq_authorization() {
+        let redactor = SecretRedactor::new();
+        // S3-H10-DOS-AMP: Adversarial `"a".repeat(16_384) + "&".repeat(45_000)` + 100k input.
+        let t0 = std::time::Instant::now();
+        let adv = format!("{}{}", "a".repeat(16_384), "&".repeat(45_000));
+        let _ = find_safe_oversized_split(
+            adv.as_bytes(),
+            adv.len() / 4,
+            adv.len().saturating_sub(4096),
+            &redactor,
+        );
+        let adv2 = format!("https://u:{}@host/ok", "&".repeat(100_000));
+        let _ = find_safe_oversized_split(
+            adv2.as_bytes(),
+            adv2.len() / 4,
+            adv2.len().saturating_sub(4096),
+            &redactor,
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "URL authority scanning took {:?}",
+            t0.elapsed()
+        );
+
+        // S3-H10-SPLIT-EQ: `Authorization=Bearer SECRET`, `authorization=bearer`, `AUTHORIZATION=Basic`, `token=Bearer`.
+        for header in [
+            "Authorization=Bearer",
+            "authorization=bearer",
+            "AUTHORIZATION=Basic",
+            "token=Bearer",
+        ] {
+            let s = format!("{} {header} {}", "x ".repeat(100), "y ".repeat(100));
+            let after_hdr = s.find(header).unwrap() + header.len();
+            assert_ne!(
+                find_safe_oversized_split(s.as_bytes(), after_hdr - 2, after_hdr + 1, &redactor),
+                Some(after_hdr),
+                "split immediately after {header}"
+            );
+        }
+
+        // Cross-component real RedactingWriter test across multi-write splits.
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        let mut sink = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink, redactor);
+            let combined = format!(
+                "mysql --password=ab;cd{secret} {{\"password\":{{\"b\":\"{secret}\"}}}} {{\"password\":\\u0020\"{secret}\"}} Authorization=Bearer {secret}\n"
+            );
+            for chunk in combined.as_bytes().chunks(7) {
+                writer.write_all(chunk).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!text.contains(secret), "writer leaked secret: {text}");
+        assert!(!text.contains("[REDACTED]]"), "stray bracket in: {text}");
+    }
+
+    #[test]
+    fn s3_h10_split_amplify_overflow_and_large_registry() {
+        // 1. Overflowed registry immediately fails closed on oversized write without lock storm.
+        let r_ov = SecretRedactor::new();
+        for i in 0..520 {
+            r_ov.register_secret(&format!("OVERFLOW_SECRET_{i:04}"));
+        }
+        let mut sink = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink, r_ov);
+            let line = format!("{} ", "entry=ok ".repeat(10_000));
+            writer.write_all(line.as_bytes()).unwrap();
+            assert!(writer.discarding_oversized_line);
+            writer.write_all(b"TAIL_SECRET\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(sink).unwrap();
+        assert!(text.contains(REDACTED_OVERSIZED_SEGMENT));
+        assert!(!text.contains("TAIL_SECRET"));
+
+        // 2. 500 unique secrets + 64 KiB line with many delimiters runs quickly and stays safe.
+        let r_big = SecretRedactor::new();
+        for i in 0..499 {
+            r_big.register_secret(&format!("REG_SEC_{i:04}"));
+        }
+        let delim_sec = "PART_A PART_B,PART_C&PART_D";
+        r_big.register_secret(delim_sec);
+        let buf = format!("{}{delim_sec} {}", "k=v ".repeat(15_500), "z ".repeat(2500));
+        let t0 = std::time::Instant::now();
+        let split = find_safe_oversized_split(
+            buf.as_bytes(),
+            buf.len() / 4,
+            buf.len().saturating_sub(4096),
+            &r_big,
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "large registry split took {:?}",
+            t0.elapsed()
+        );
+        if let Some(idx) = split {
+            let left = &buf[..=idx];
+            assert!(!left.contains("PART_A") || left.contains(delim_sec));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s3_h10_init_reparse_refuses_junction_file_and_invalid_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real_init_logs");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let junc_dir = tmp.path().join("junc_init_logs");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        assert!(matches!(
+            ensure_logs_dir_safe(&junc_dir),
+            Err(CoreError::PathBoundary(_))
+        ));
+        assert!(matches!(
+            ensure_logs_dir_safe(&junc_dir.join("nested")),
+            Err(CoreError::PathBoundary(_))
+        ));
+
+        let file_path = tmp.path().join("not_a_dir");
+        std::fs::write(&file_path, b"x").unwrap();
+        assert!(matches!(
+            ensure_logs_dir_safe(&file_path),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            ensure_logs_dir_safe(Path::new("")),
+            Err(CoreError::Validation(_))
+        ));
+
+        let nested = tmp.path().join("safe_nested").join("logs");
+        ensure_logs_dir_safe(&nested).unwrap();
+        assert!(nested.is_dir());
     }
 }

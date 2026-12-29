@@ -5,12 +5,15 @@ pub const POISONED_LOCK_REDACTED_MARKER: &str = "[REDACTED: redactor lock poison
 pub const REGISTRY_LIMIT_REDACTED_MARKER: &str = "[REDACTED: redactor registry limit exceeded]";
 const MAX_JSON_NESTING_DEPTH: usize = 32;
 const REDACTED_DEPTH_LIMIT_MARKER: &str = "[REDACTED_DEPTH_LIMIT]";
-/// Bounds registered-secret memory while failing closed rather than silently dropping secrets.
+/// Bounds unique logical registered secrets (1 slot per logical secret — zero variant inflation!).
+/// Encoded variants (JSON escapes, PHP `\/`, mixed-case percent/form encoding, `\u00XX`) are
+/// matched directly without consuming extra registry slots.
 const MAX_REGISTERED_SECRETS: usize = 512;
 const MAX_REGISTERED_SECRET_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default)]
 struct SecretRegistry {
+    /// Deduplicated raw logical secrets sorted longest-first.
     entries: Vec<String>,
     total_bytes: usize,
     overflowed: bool,
@@ -20,54 +23,43 @@ struct SecretRegistry {
 /// IPC error details, and diagnostic export bundles.
 ///
 /// Fails closed if the internal `RwLock` is ever poisoned or if the bounded
-/// secret registry exceeds `MAX_REGISTERED_SECRETS` / `MAX_REGISTERED_SECRET_BYTES`.
+/// secret registry exceeds `MAX_REGISTERED_SECRETS` (unique logical secrets) or
+/// `MAX_REGISTERED_SECRET_BYTES`.
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
     registered: Arc<RwLock<SecretRegistry>>,
 }
 
-fn percent_encode_secret(s: &str, uppercase: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            if uppercase {
-                let _ = write!(&mut out, "%{b:02X}");
-            } else {
-                let _ = write!(&mut out, "%{b:02x}");
-            }
-        }
-    }
-    out
+/// Returns `true` if `b` is an unreserved RFC 3986 byte (never percent-encoded).
+#[inline]
+fn is_unreserved_url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
 }
 
-fn form_encode_secret(s: &str, uppercase: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b == b' ' {
-            out.push('+');
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            if uppercase {
-                let _ = write!(&mut out, "%{b:02X}");
-            } else {
-                let _ = write!(&mut out, "%{b:02x}");
-            }
-        }
+/// Returns the worst-case byte length a secret can expand to under single/double JSON escaping,
+/// PHP `\/` escaping, `\u00XX` escaping, or percent/form encoding.
+fn secret_max_encoded_len(secret: &str) -> usize {
+    let mut len = 0usize;
+    for b in secret.bytes() {
+        let expansion = match b {
+            b'\\' | b'"' => 4, // double JSON escape `\\\\` / `\\\"`
+            b'\n' | b'\r' | b'\t' => 4,
+            b'/' => 4,
+            b if !is_unreserved_url_byte(b) => 6, // `\u00XX` or `%XX`
+            _ => 1,
+        };
+        len = len.saturating_add(expansion);
     }
-    out
+    len
 }
 
-fn json_escape_secret(s: &str) -> String {
+fn json_escape_secret(s: &str, escape_slash: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '/' if escape_slash => out.push_str("\\/"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
@@ -77,104 +69,379 @@ fn json_escape_secret(s: &str) -> String {
     out
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Attempts to match a single logical secret byte `sb` starting at `hay[pos]`, accepting:
+/// - the literal byte `sb`
+/// - case-insensitive percent-encoding `%XX` (when `allow_percent` is true)
+/// - form-encoded `+` for ASCII space `0x20` (when `allow_percent` is true)
+/// - JSON Unicode escape `\u00XX` (1+ leading backslashes, case-insensitive hex, when `allow_json_u`)
+/// - PHP escaped slash `\/` (when `sb == b'/'` and `allow_json_u`)
+///
+/// Returns `Some(bytes_consumed)` on match.
+#[inline]
+fn match_encoded_secret_byte(
+    hay: &[u8],
+    pos: usize,
+    sb: u8,
+    allow_percent: bool,
+    allow_json_u: bool,
+) -> Option<usize> {
+    if pos >= hay.len() {
+        return None;
+    }
+    if hay[pos] == sb {
+        return Some(1);
+    }
+    if allow_percent && sb == b' ' && hay[pos] == b'+' {
+        return Some(1);
+    }
+    if allow_percent
+        && hay[pos] == b'%'
+        && pos + 2 < hay.len()
+        && let (Some(hi), Some(lo)) = (hex_nibble(hay[pos + 1]), hex_nibble(hay[pos + 2]))
+        && (hi << 4 | lo) == sb
+    {
+        return Some(3);
+    }
+    if allow_json_u && hay[pos] == b'\\' {
+        let run = count_backslash_run(hay, pos);
+        if sb == b'/' && pos + run < hay.len() && hay[pos + run] == b'/' && run % 2 == 1 {
+            return Some(run + 1);
+        }
+        if pos + run + 4 < hay.len()
+            && matches!(hay[pos + run], b'u' | b'U')
+            && hay[pos + run + 1] == b'0'
+            && hay[pos + run + 2] == b'0'
+            && let (Some(hi), Some(lo)) = (
+                hex_nibble(hay[pos + run + 3]),
+                hex_nibble(hay[pos + run + 4]),
+            )
+            && (hi << 4 | lo) == sb
+        {
+            return Some(run + 5);
+        }
+    }
+    None
+}
+
+/// Checks whether `secret` matches starting at `hay[start]` under mixed-case percent/form/unicode
+/// encoding. Returns `Some(end_offset)` if the entire secret matches.
+fn match_encoded_secret_at(
+    hay: &[u8],
+    start: usize,
+    secret: &[u8],
+    allow_percent: bool,
+    allow_json_u: bool,
+) -> Option<usize> {
+    let mut h = start;
+    for &sb in secret {
+        let step = match_encoded_secret_byte(hay, h, sb, allow_percent, allow_json_u)?;
+        h += step;
+    }
+    Some(h)
+}
+
+/// Replaces occurrences of `secret` allowing mixed-case `%XX`, `+` spaces, PHP `\/`, and `\u00XX`.
+/// Fast-skips completely when the input cannot contain an encoded form of `secret`.
+fn replace_encoded_secret(
+    input: &str,
+    secret: &str,
+    allow_percent: bool,
+    allow_json_u: bool,
+) -> Option<String> {
+    if (!allow_percent && !allow_json_u) || secret.is_empty() {
+        return None;
+    }
+    let hay = input.as_bytes();
+    let sb = secret.as_bytes();
+    let first = sb[0];
+    let mut out: Option<String> = None;
+    let mut last_copy = 0usize;
+    let mut i = 0usize;
+
+    while i < hay.len() {
+        let can_start = hay[i] == first
+            || (allow_percent && first == b' ' && hay[i] == b'+')
+            || (allow_percent && hay[i] == b'%')
+            || (allow_json_u && hay[i] == b'\\');
+        if can_start
+            && let Some(end) = match_encoded_secret_at(hay, i, sb, allow_percent, allow_json_u)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last_copy..i]);
+            buf.push_str(REDACTED_MARKER);
+            last_copy = end;
+            i = end;
+            continue;
+        }
+        // Advance past non-matching backslash runs cleanly in O(n) to prevent DoS.
+        if hay[i] == b'\\' {
+            let run = count_backslash_run(hay, i);
+            i += run;
+            continue;
+        }
+        i += 1;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&input[last_copy..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Collects blocked byte spans `[start, end)` inside `buf[scan_start..scan_end]` where splitting
+/// would bisect `secret` (raw, JSON-escaped, PHP `\/`, or mixed-case `%XX`/`+`/`\u00XX`).
+fn collect_secret_blocked_spans(
+    buf: &[u8],
+    scan_start: usize,
+    scan_end: usize,
+    secret: &str,
+    has_pct_or_plus: bool,
+    has_backslash: bool,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    let slice = &buf[scan_start..scan_end];
+    let sb = secret.as_bytes();
+
+    // 1. Raw + JSON-escaped literal matches via linear byte scan.
+    let mut literal_variants: Vec<String> = Vec::with_capacity(4);
+    literal_variants.push(secret.to_string());
+    if has_backslash {
+        let esc1 = json_escape_secret(secret, false);
+        if esc1 != secret {
+            let esc2 = json_escape_secret(&esc1, false);
+            literal_variants.push(esc1);
+            if esc2 != *literal_variants.last().unwrap() {
+                literal_variants.push(esc2);
+            }
+        }
+        if secret.contains('/') {
+            let slash = json_escape_secret(secret, true);
+            if !literal_variants.contains(&slash) {
+                literal_variants.push(slash);
+            }
+        }
+    }
+    for pat in &literal_variants {
+        let pb = pat.as_bytes();
+        if pb.len() < 2 || pb.len() > slice.len() {
+            continue;
+        }
+        let first = pb[0];
+        let mut pos = 0usize;
+        while pos + pb.len() <= slice.len() {
+            let Some(rel) = slice[pos..].iter().position(|&b| b == first) else {
+                break;
+            };
+            let abs = pos + rel;
+            if abs + pb.len() > slice.len() {
+                break;
+            }
+            if &slice[abs..abs + pb.len()] == pb {
+                spans.push((scan_start + abs, scan_start + abs + pb.len()));
+                pos = abs + 1;
+            } else {
+                pos = abs + 1;
+            }
+        }
+    }
+
+    // 2. Mixed-case percent/form/unicode encoded match only when indicator bytes exist.
+    let need_pct = has_pct_or_plus && sb.iter().any(|&b| !is_unreserved_url_byte(b));
+    let need_u =
+        has_backslash && (sb.contains(&b'/') || sb.iter().any(|&b| !is_unreserved_url_byte(b)));
+    if need_pct || need_u {
+        let first = sb[0];
+        let mut i = 0usize;
+        while i < slice.len() {
+            let can_start = slice[i] == first
+                || (need_pct && first == b' ' && slice[i] == b'+')
+                || (need_pct && slice[i] == b'%')
+                || (need_u && slice[i] == b'\\');
+            if can_start
+                && let Some(end) = match_encoded_secret_at(slice, i, sb, need_pct, need_u)
+                && end > i + 1
+            {
+                spans.push((scan_start + i, scan_start + end));
+                i = end;
+                continue;
+            }
+            if slice[i] == b'\\' {
+                i += count_backslash_run(slice, i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
 impl SecretRedactor {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Registers a concrete secret value plus single/double JSON-escaped, uppercase/lowercase
-    /// percent-encoded, and form-encoded (`+` space) variants when distinct.
+    /// Registers a concrete logical secret value (1 registry slot per unique logical secret).
     ///
-    /// Duplicate entries do not consume extra slots. Exceeding `MAX_REGISTERED_SECRETS` or
-    /// `MAX_REGISTERED_SECRET_BYTES` marks the registry overflowed so `redact()` fails closed
-    /// instead of silently dropping previously registered secrets.
+    /// Single/double JSON-escaped, PHP `\/`, mixed-case percent-encoded, form-encoded (`+` space),
+    /// and `\u00XX` variants are matched dynamically during `redact()` without inflating registry
+    /// slot counts. Duplicates do not consume extra slots.
+    ///
+    /// Exceeding `MAX_REGISTERED_SECRETS` or `MAX_REGISTERED_SECRET_BYTES` marks the registry
+    /// overflowed so `redact()` fails closed instead of silently dropping previously registered secrets.
     pub fn register_secret(&self, secret: &str) {
         if secret.len() < 3 {
             return;
         }
         // Do NOT clear lock poisoning on write error so subsequent `redact()` calls fail closed.
         if let Ok(mut reg) = self.registered.write() {
-            if reg.overflowed {
+            if reg.overflowed || reg.entries.iter().any(|s| s == secret) {
                 return;
             }
-            let esc1 = json_escape_secret(secret);
-            let esc2 = json_escape_secret(&esc1);
-            let candidates = [
-                secret.to_string(),
-                esc1,
-                esc2,
-                percent_encode_secret(secret, true),
-                percent_encode_secret(secret, false),
-                form_encode_secret(secret, true),
-                form_encode_secret(secret, false),
-            ];
-            let mut added = false;
-            for cand in candidates {
-                if cand.len() < 3 || reg.entries.iter().any(|s| s == &cand) {
-                    continue;
-                }
-                if reg.entries.len() >= MAX_REGISTERED_SECRETS
-                    || reg.total_bytes.saturating_add(cand.len()) > MAX_REGISTERED_SECRET_BYTES
-                {
-                    reg.overflowed = true;
-                    return;
-                }
-                reg.total_bytes = reg.total_bytes.saturating_add(cand.len());
-                reg.entries.push(cand);
-                added = true;
+            if reg.entries.len() >= MAX_REGISTERED_SECRETS
+                || reg.total_bytes.saturating_add(secret.len()) > MAX_REGISTERED_SECRET_BYTES
+            {
+                reg.overflowed = true;
+                return;
             }
-            if added {
-                // Keep longest first so partial overlaps don't leave fragments behind.
-                reg.entries.sort_by_key(|s| std::cmp::Reverse(s.len()));
-            }
+            reg.total_bytes = reg.total_bytes.saturating_add(secret.len());
+            reg.entries.push(secret.to_string());
+            // Keep longest first so partial overlaps don't leave fragments behind.
+            reg.entries.sort_by_key(|s| std::cmp::Reverse(s.len()));
         }
     }
 
-    /// Returns the byte length of the longest registered secret (0 if none, overflowed, or poisoned).
-    pub(crate) fn max_registered_secret_len(&self) -> usize {
+    /// Returns `(is_fail_closed, max_encoded_secret_len)` under a **single** read lock acquisition
+    /// (`S3-H10-SPLIT-AMPLIFY`).
+    pub(crate) fn streaming_state(&self) -> (bool, usize) {
         match self.registered.read() {
-            Ok(reg) if !reg.overflowed => reg.entries.first().map_or(0, String::len),
-            _ => 0,
+            Ok(reg) if !reg.overflowed => {
+                let max_len = reg
+                    .entries
+                    .iter()
+                    .map(|s| secret_max_encoded_len(s))
+                    .max()
+                    .unwrap_or(0);
+                (false, max_len)
+            }
+            _ => (true, 0),
         }
     }
 
-    /// Returns `true` if `split_idx` (splitting `buf` into `..=split_idx` and `split_idx+1..`)
-    /// would bisect any registered secret (including secrets containing spaces/delimiters).
-    pub(crate) fn split_bisects_registered_secret(&self, buf: &[u8], split_idx: usize) -> bool {
-        let reg = match self.registered.read() {
-            Ok(guard) => guard,
-            Err(_) => return true,
-        };
+    /// Picks the latest candidate split index in `candidates` (sorted ascending, all `< buf.len()`)
+    /// that does NOT bisect any registered secret (raw or encoded).
+    ///
+    /// Acquires the registry `RwLock` **once**, returns immediately on fail-closed/empty registry,
+    /// computes merged blocked intervals once over the candidate window, and checks candidates in
+    /// `O(log K)` via binary search (`S3-H10-SPLIT-AMPLIFY`).
+    pub(crate) fn pick_last_safe_split(&self, candidates: &[usize], buf: &[u8]) -> Option<usize> {
+        let reg = self.registered.read().ok()?;
         if reg.overflowed {
-            return true;
+            return None;
         }
-        let split_after = split_idx.saturating_add(1);
+        if candidates.is_empty() {
+            return None;
+        }
+        if reg.entries.is_empty() {
+            return candidates.last().copied();
+        }
+        let max_enc_len = reg
+            .entries
+            .iter()
+            .map(|s| secret_max_encoded_len(s))
+            .max()
+            .unwrap_or(0);
+        let min_cand = *candidates.first().unwrap_or(&0);
+        let max_cand = *candidates.last().unwrap_or(&0);
+        let scan_start = min_cand.saturating_sub(max_enc_len);
+        let scan_end = max_cand.saturating_add(max_enc_len).min(buf.len());
+        if scan_start >= scan_end {
+            return candidates.last().copied();
+        }
+        let slice = &buf[scan_start..scan_end];
+        let has_pct_or_plus = slice.iter().any(|&b| b == b'%' || b == b'+');
+        let has_backslash = slice.contains(&b'\\');
+
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         for secret in &reg.entries {
-            let sb = secret.as_bytes();
-            let slen = sb.len();
-            if slen < 2 {
-                continue;
-            }
-            let win_start = split_after.saturating_sub(slen - 1);
-            let win_end = split_after.saturating_add(slen - 1).min(buf.len());
-            if win_end < slen || win_start >= split_after {
-                continue;
-            }
-            if buf[win_start..win_end].windows(slen).any(|w| w == sb) {
-                return true;
-            }
+            collect_secret_blocked_spans(
+                buf,
+                scan_start,
+                scan_end,
+                secret,
+                has_pct_or_plus,
+                has_backslash,
+                &mut spans,
+            );
         }
-        false
+        if spans.is_empty() {
+            return candidates.last().copied();
+        }
+        // Convert each secret occurrence `[s, e)` into blocked split-index range `[s, e - 1)`
+        // (splitting after `idx` bisects `[s, e)` iff `s <= idx && idx + 1 < e`).
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (s, e) in spans {
+            let block_end = e.saturating_sub(1);
+            if s >= block_end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(block_end);
+                continue;
+            }
+            merged.push((s, block_end));
+        }
+
+        candidates.iter().rev().copied().find(|&idx| {
+            let pos = merged.partition_point(|&(s, _)| s <= idx);
+            pos == 0 || idx >= merged[pos - 1].1
+        })
     }
 
-    /// Scrubs registered secrets and supported credential formats (URLs, JSON / double-encoded /
-    /// triple-encoded / quadruple-encoded JSON, `.env` / key-value pairs, `Authorization` headers,
-    /// and CLI flags).
+    /// Scrubs supported credential formats FIRST (URLs -> CLI flags -> KV/JSON -> Bearer/Basic),
+    /// then scrubs registered secrets (raw, JSON-escaped, PHP `\/`, mixed-case percent/form/`\u00XX`).
+    ///
+    /// Running structural redaction BEFORE registered-secret replacement prevents short common
+    /// passwords (e.g. `"password"`, `"token"`, `"bearer"`) from destroying structural keys/flags
+    /// and leaking other unregistered secrets on the same line (`S3-H10-ORDER`).
     ///
     /// Fails closed on poisoned lock or overflowed registry rather than risking unredacted output.
     pub fn redact(&self, input: &str) -> String {
-        let mut out = input.to_string();
+        // Check lock health & overflow FIRST so fail-closed state never processes or leaks input.
+        let reg_guard = match self.registered.read() {
+            Ok(guard) => guard,
+            Err(_) => return POISONED_LOCK_REDACTED_MARKER.to_string(),
+        };
+        if reg_guard.overflowed {
+            return REGISTRY_LIMIT_REDACTED_MARKER.to_string();
+        }
+        let has_registered = !reg_guard.entries.is_empty();
+        drop(reg_guard);
 
+        // Pass 1..4: structural redaction (CLI runs before KV so `;`/`,` inside `--password=ab;cd`
+        // cannot be split by KV pass — S3-H10-CLI-DELIM).
+        let mut out = redact_url_userinfo(input);
+        out = redact_cli_sensitive_flags(&out);
+        out = redact_key_value_and_json_depth(&out, 0);
+        out = redact_bearer_and_basic_tokens(&out);
+
+        if !has_registered {
+            return out;
+        }
+
+        // Pass 5: registered-secret replacement (re-check lock health defensively).
         let reg = match self.registered.read() {
             Ok(guard) => guard,
             Err(_) => return POISONED_LOCK_REDACTED_MARKER.to_string(),
@@ -182,17 +449,38 @@ impl SecretRedactor {
         if reg.overflowed {
             return REGISTRY_LIMIT_REDACTED_MARKER.to_string();
         }
-        for secret in reg.entries.iter() {
+        let has_backslash_in = out.contains('\\');
+        let has_pct_or_plus_in = out.contains('%') || out.contains('+');
+        for secret in &reg.entries {
             if out.contains(secret.as_str()) {
                 out = out.replace(secret.as_str(), REDACTED_MARKER);
             }
+            if has_backslash_in || out.contains('\\') {
+                let esc1 = json_escape_secret(secret, false);
+                if esc1 != *secret {
+                    let esc2 = json_escape_secret(&esc1, false);
+                    if out.contains(esc2.as_str()) {
+                        out = out.replace(esc2.as_str(), REDACTED_MARKER);
+                    }
+                    if out.contains(esc1.as_str()) {
+                        out = out.replace(esc1.as_str(), REDACTED_MARKER);
+                    }
+                }
+                if secret.contains('/') {
+                    let slash = json_escape_secret(secret, true);
+                    if out.contains(slash.as_str()) {
+                        out = out.replace(slash.as_str(), REDACTED_MARKER);
+                    }
+                }
+            }
+            let allow_pct = (has_pct_or_plus_in || out.contains('%') || out.contains('+'))
+                && secret.bytes().any(|b| !is_unreserved_url_byte(b));
+            let allow_u = (has_backslash_in || out.contains('\\'))
+                && (secret.contains('/') || secret.bytes().any(|b| !is_unreserved_url_byte(b)));
+            if let Some(replaced) = replace_encoded_secret(&out, secret, allow_pct, allow_u) {
+                out = replaced;
+            }
         }
-        drop(reg);
-
-        out = redact_url_userinfo(&out);
-        out = redact_key_value_and_json_depth(&out, 0);
-        out = redact_bearer_and_basic_tokens(&out);
-        out = redact_cli_sensitive_flags(&out);
         out
     }
 }
@@ -561,7 +849,8 @@ fn redact_auth_value(val: &str, out: &mut String) {
 }
 
 /// Redacts **all** values inside a JSON object that lives inside a sensitive parent key's value
-/// (e.g. `{"password":[{"b":"SECRET"}]}` or `{"Authorization":[{"header":"Digest SECRET"}]}`).
+/// (e.g. `{"password":{"b":"SECRET"}}`, `{"password":[{"b":"SECRET"}]}`, or
+/// `{"Authorization":[{"header":"Digest SECRET"}]}`).
 fn redact_object_values_forced(input: &str, auth_mode: bool, depth: usize, out: &mut String) {
     if depth > MAX_JSON_NESTING_DEPTH {
         out.push_str(REDACTED_DEPTH_LIMIT_MARKER);
@@ -571,11 +860,42 @@ fn redact_object_values_forced(input: &str, auth_mode: bool, depth: usize, out: 
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
+        // Skip quoted object keys verbatim so keys containing `:` or `=` (e.g. `{"a:b":"SECRET"}`)
+        // cannot trigger a premature separator match inside the key name.
+        if bytes[i] == b'\\' {
+            let run = count_backslash_run(bytes, i);
+            if let Some(esc_run) = escaped_quote_from_run(bytes, i, run) {
+                let open_len = esc_run + 1;
+                let (end, _) = scan_quoted_value_run(input, i + open_len, b'"', esc_run);
+                out.push_str(&input[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(&input[i..i + run]);
+            i += run;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let (end, _) = scan_quoted_value_run(input, i + 1, q, 0);
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
         if bytes[i] == b':' || bytes[i] == b'=' {
             let val_start = skip_post_separator_ws(bytes, i + 1, true);
             out.push_str(&input[i..val_start]);
             if val_start >= bytes.len() {
                 break;
+            }
+            // Preserve an already-emitted exact `[REDACTED]` marker BEFORE `[` array handling.
+            if input[val_start..].starts_with(REDACTED_MARKER) {
+                let after_marker = val_start + REDACTED_MARKER.len();
+                if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
+                    out.push_str(REDACTED_MARKER);
+                    i = after_marker;
+                    continue;
+                }
             }
             if bytes[val_start] == b'[' {
                 out.push('[');
@@ -796,20 +1116,80 @@ fn find_matching_brace(input: &str, open_pos: usize) -> usize {
     bytes.len()
 }
 
-/// Skips horizontal whitespace, single- or multi-backslash JSON-escaped `\t`/`\r`/`\n`
-/// (e.g. `\t`, `\\r\\n`, `\\\\t`), and optional newlines after `=`/`:`.
+/// Matches a JSON-escaped whitespace sequence at `bytes[pos]` (single- or multi-backslash):
+/// `\t`, `\r`, `\n`, `\f`, `\v`, and case-insensitive `\u0009`/`\u000a`/`\u000b`/`\u000c`/`\u000d`/`\u0020`/`\u00a0`.
+/// Returns `Some(next_pos)` immediately after the escape.
+fn match_escaped_ws(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos >= bytes.len() || bytes[pos] != b'\\' {
+        return None;
+    }
+    let run = count_backslash_run(bytes, pos);
+    let next = pos + run;
+    if next >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[next], b't' | b'r' | b'n' | b'f' | b'v') {
+        return Some(next + 1);
+    }
+    if next + 4 < bytes.len()
+        && matches!(bytes[next], b'u' | b'U')
+        && bytes[next + 1] == b'0'
+        && bytes[next + 2] == b'0'
+        && let (Some(hi), Some(lo)) = (hex_nibble(bytes[next + 3]), hex_nibble(bytes[next + 4]))
+    {
+        let code = (hi << 4) | lo;
+        if matches!(code, 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0xA0) {
+            return Some(next + 5);
+        }
+    }
+    None
+}
+
+/// Skips horizontal whitespace, single- or multi-backslash JSON-escaped whitespace
+/// (`\t`/`\r`/`\n`/`\f`/`\v`/`\u0020`/`\u0009`/`\u000a`/`\u000d`/`\u00a0`), UTF-8 NBSP, and
+/// optional newlines after `=`/`:`.
+///
+/// For unquoted keys (`quoted_key == false`), escaped whitespace is only skipped when it leads
+/// to a quote/escaped-quote (so `DB_PASSWORD=\\root` redacts the entire value instead of leaving `\\r`).
 fn skip_post_separator_ws(bytes: &[u8], mut pos: usize, quoted_key: bool) -> usize {
     loop {
         if pos < bytes.len() && is_horiz_ws(bytes[pos]) {
             pos += 1;
             continue;
         }
-        if pos < bytes.len() && bytes[pos] == b'\\' {
-            let run = count_backslash_run(bytes, pos);
-            if pos + run < bytes.len() && matches!(bytes[pos + run], b't' | b'r' | b'n') {
-                pos += run + 1;
+        // UTF-8 NBSP (U+00A0 = 0xC2 0xA0).
+        if pos + 1 < bytes.len() && bytes[pos] == 0xC2 && bytes[pos + 1] == 0xA0 {
+            pos += 2;
+            continue;
+        }
+        if let Some(after_esc) = match_escaped_ws(bytes, pos) {
+            if quoted_key {
+                pos = after_esc;
                 continue;
             }
+            // Look ahead past any consecutive escaped/raw ws to see if a quote or whitespace follows
+            // (so `DB_PASSWORD=\t SECRET` and `password:\n  SECRET` still redact the secret, while
+            // `DB_PASSWORD=\\root` keeps `\\r` inside the redacted value!).
+            let mut look = after_esc;
+            while look < bytes.len() {
+                if is_horiz_ws(bytes[look]) {
+                    look += 1;
+                } else if let Some(next_esc) = match_escaped_ws(bytes, look) {
+                    look = next_esc;
+                } else {
+                    break;
+                }
+            }
+            let ws_follows = look > after_esc;
+            let starts_quote = look < bytes.len()
+                && (bytes[look] == b'"'
+                    || bytes[look] == b'\''
+                    || match_escaped_quote(bytes, look).is_some());
+            if starts_quote || ws_follows {
+                pos = after_esc;
+                continue;
+            }
+            break;
         }
         if pos < bytes.len() && matches!(bytes[pos], b'\r' | b'\n') {
             let mut look = pos;
@@ -963,6 +1343,16 @@ fn process_candidate_key(
     let auth_mode = is_auth_key(key_str);
     out.push_str(&input[i..val_start]);
 
+    // Preserve an already-emitted exact `[REDACTED]` marker BEFORE Value case 1 (`[` array)
+    // so earlier passes (e.g. CLI pass) never turn `[REDACTED]` into `[[REDACTED]]` (`S3-H10-CLI-DELIM`).
+    if input[val_start..].starts_with(REDACTED_MARKER) {
+        let after_marker = val_start + REDACTED_MARKER.len();
+        if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
+            out.push_str(REDACTED_MARKER);
+            return (after_marker, true);
+        }
+    }
+
     // Value case 1: JSON array `[...]`.
     if bytes[val_start] == b'[' {
         out.push('[');
@@ -1022,13 +1412,11 @@ fn process_candidate_key(
         return (end, true);
     }
 
-    // Value case 4: Nested JSON object `{ ... }` — continue scanning inner keys with depth bound.
+    // Value case 4: Nested JSON object `{ ... }` under a sensitive parent key — force-redact
+    // ALL descendant values with depth bound (`S3-H10-OBJ`).
     if bytes[val_start] == b'{' {
         let obj_end = find_matching_brace(input, val_start);
-        out.push_str(&redact_key_value_and_json_depth(
-            &input[val_start..obj_end],
-            depth + 1,
-        ));
+        redact_object_values_forced(&input[val_start..obj_end], auth_mode, depth + 1, out);
         return (obj_end, true);
     }
 
@@ -1047,6 +1435,15 @@ fn process_candidate_key(
                     p += 1;
                 }
                 let tok_start = p;
+                if input[tok_start..].starts_with(REDACTED_MARKER) {
+                    let after_marker = tok_start + REDACTED_MARKER.len();
+                    if after_marker >= bytes.len() || is_unquoted_value_stop(bytes[after_marker]) {
+                        out.push_str(&input[val_start..after_marker]);
+                        end = after_marker;
+                        matched_scheme = true;
+                        break;
+                    }
+                }
                 while p < bytes.len() && !is_unquoted_value_stop(bytes[p]) {
                     p += 1;
                 }
@@ -1113,6 +1510,22 @@ fn redact_bearer_and_basic_tokens(input: &str) -> String {
                         p += 1;
                     }
                     let tok_start = p;
+                    // Preserve an already-emitted exact `[REDACTED]` marker without leaving a stray `]`.
+                    if input[tok_start..].starts_with(REDACTED_MARKER) {
+                        let after_marker = tok_start + REDACTED_MARKER.len();
+                        if after_marker >= bytes.len()
+                            || bytes[after_marker].is_ascii_whitespace()
+                            || matches!(
+                                bytes[after_marker],
+                                b'"' | b'\'' | b',' | b';' | b'}' | b']'
+                            )
+                        {
+                            out.push_str(&input[i..after_marker]);
+                            i = after_marker;
+                            matched = true;
+                            break;
+                        }
+                    }
                     while p < bytes.len()
                         && !bytes[p].is_ascii_whitespace()
                         && !matches!(bytes[p], b'"' | b'\'' | b',' | b';' | b'}' | b']')
@@ -1156,7 +1569,19 @@ fn redact_bearer_and_basic_tokens(input: &str) -> String {
 
 fn is_known_cli_flag_name(tok: &str) -> bool {
     let base = tok.split_once('=').map_or(tok, |(k, _)| k);
-    CLI_KNOWN_FLAG_NAMES.contains(&base)
+    // S3-H10-CLI-CASE: Case-insensitive matching for long `--` flags across both non-sensitive
+    // and sensitive lists so `mysql -p --PASSWORD SECRET` never consumes `--PASSWORD` as `-p`'s value.
+    // Short single-dash flags remain case-sensitive (e.g. `-P` port vs `-p` password).
+    if base.starts_with("--") {
+        CLI_KNOWN_FLAG_NAMES
+            .iter()
+            .any(|f| f.starts_with("--") && f.eq_ignore_ascii_case(base))
+            || CLI_SENSITIVE_LONG_FLAGS
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(base))
+    } else {
+        CLI_KNOWN_FLAG_NAMES.contains(&base)
+    }
 }
 
 /// Redacts CLI password/secret arguments (`--password=val`, `--password val`, `-pval`, `-p val`,
@@ -1230,8 +1655,11 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
                         }
                     }
                 } else if after < bytes.len() && !bytes[after].is_ascii_whitespace() {
-                    // S2-H10-CLI: Guard JSON key `"-p":` while redacting attached `-p"SECRET"` and `-p'SECRET'`!
-                    let is_json_key = (bytes[after] == b'"' || bytes[after] == b'\'')
+                    // S3-H10-CLI-COLON: Require matching opening quote BEFORE `-p` so `mysql -p":SECRET"`
+                    // and `mysql -p':SECRET'` are redacted instead of misclassified as JSON keys!
+                    let is_json_key = i > 0
+                        && (bytes[after] == b'"' || bytes[after] == b'\'')
+                        && bytes[i - 1] == bytes[after]
                         && bytes.get(after + 1) == Some(&b':');
                     if !is_json_key {
                         out.push_str("-p");
@@ -1271,6 +1699,16 @@ fn consume_cli_arg_value(input: &str, start: usize) -> (usize, usize) {
         let (end, _) = scan_quoted_value_run(input, start + 1, bytes[start], 0);
         return (end, 0);
     }
+    // Keep exact `[REDACTED]` marker intact so repeated redaction passes never emit `[REDACTED]]`.
+    if input[start..].starts_with(REDACTED_MARKER) {
+        let after_marker = start + REDACTED_MARKER.len();
+        if after_marker >= bytes.len()
+            || bytes[after_marker].is_ascii_whitespace()
+            || matches!(bytes[after_marker], b'"' | b'\'' | b'}' | b']')
+        {
+            return (after_marker, 0);
+        }
+    }
     let mut end = start;
     while end < bytes.len()
         && !bytes[end].is_ascii_whitespace()
@@ -1293,6 +1731,10 @@ fn consume_cli_arg_value(input: &str, start: usize) -> (usize, usize) {
 /// S2-H10-PANIC: Compare raw byte slices instead of slicing `raw_arg` at `bytes.len() - wrap_len`
 /// (which panicked on unclosed JSON-escaped UTF-8 values like `mysql --password=\"€` or `\"🔒`).
 fn write_redacted_cli_arg(raw_arg: &str, esc_run: usize, out: &mut String) {
+    if raw_arg == REDACTED_MARKER {
+        out.push_str(REDACTED_MARKER);
+        return;
+    }
     let bytes = raw_arg.as_bytes();
     if esc_run > 0 {
         let wrap_len = esc_run + 1;
@@ -1439,11 +1881,11 @@ mod tests {
         r.register_secret(raw_pw);
         // Duplicate registration is a no-op.
         r.register_secret(raw_pw);
-        let pct_lower = percent_encode_secret(raw_pw, false);
-        let pct_upper = percent_encode_secret(raw_pw, true);
-        let form_plus = form_encode_secret(raw_pw, false);
-        let esc2 = json_escape_secret(&json_escape_secret(raw_pw));
-        for encoded in [pct_lower, pct_upper, form_plus, esc2] {
+        let pct_lower = "my%20p%40ss%3a123%2fa%22b%5cc";
+        let pct_upper = "my%20p%40ss%3A123%2Fa%22b%5Cc";
+        let form_plus = "my+p%40ss%3a123%2fa%22b%5cc";
+        let esc2 = json_escape_secret(&json_escape_secret(raw_pw, false), false);
+        for encoded in [pct_lower, pct_upper, form_plus, esc2.as_str()] {
             let out = r.redact(&format!("log={encoded}"));
             assert!(!out.contains("123"), "leaked encoded secret: {out}");
         }
@@ -1464,11 +1906,11 @@ mod tests {
         let r = SecretRedactor::new();
         let raw_pw = r#"p@ss"w\ord:123"#;
         r.register_secret(raw_pw);
-        assert!(!r.redact(&json_escape_secret(raw_pw)).contains("ord:123"));
         assert!(
-            !r.redact(&percent_encode_secret(raw_pw, true))
-                .contains("p%40ss")
+            !r.redact(&json_escape_secret(raw_pw, false))
+                .contains("ord:123")
         );
+        assert!(!r.redact("p%40ss%22w%5Cord%3A123").contains("p%40ss"));
 
         for s in [
             format!("passphrase={S}"),
@@ -1694,5 +2136,166 @@ mod tests {
         assert!(!out.contains("BEFORE_PANIC_SECRET"));
         assert!(!out.contains(S));
         assert!(!out.contains("normal text"));
+    }
+
+    #[test]
+    fn s3_h10_cli_case_colon_and_delim_no_leak_or_stray_bracket() {
+        let r = SecretRedactor::new();
+        // S3-H10-CLI-CASE: mixed/upper case long flags after `-p`.
+        for case in [
+            format!("mysql -p --PASSWORD {S}"),
+            format!("mysql -p --Password {S}"),
+            format!("mysql -p --PASSWD {S}"),
+            format!("mysql -p --TOKEN {S}"),
+            format!("mysql -p --API-KEY {S}"),
+            format!("mysql -p --HOST=127.0.0.1 --password={S}"),
+            // S3-H10-CLI-COLON: attached quoted passwords starting with `:`.
+            format!("mysql -p\":{S}\""),
+            format!("mysql -p':{S}'"),
+            // S3-H10-CLI-DELIM: `;`, `,`, `&`, `:`, `=` inside unquoted CLI password values.
+            format!("mysql --password=ab;cd{S}"),
+            format!("mysql --password=ab,cd{S}"),
+            format!("mysql --password=a&b:c=d{S}"),
+        ] {
+            let out = r.redact(&case);
+            assert!(!out.contains(S), "leaked CLI secret in {case:?} -> {out:?}");
+            assert!(
+                !out.contains("[REDACTED]]"),
+                "stray bracket in {case:?} -> {out:?}"
+            );
+            // Redaction must stay idempotent without duplicating brackets.
+            let out2 = r.redact(&out);
+            assert!(
+                !out2.contains("[REDACTED]]"),
+                "double redact corrupted marker in {case:?} -> {out2:?}"
+            );
+        }
+        // Valid JSON keys resembling `-p` stay intact.
+        assert_eq!(r.redact(r#"{"-p":"PUBLIC_VAL"}"#), r#"{"-p":"PUBLIC_VAL"}"#);
+        assert_eq!(r.redact("{'-p':'PUBLIC_VAL'}"), "{'-p':'PUBLIC_VAL'}");
+        // Double-redact of `Authorization: Bearer` stays idempotent without `[REDACTED]]`.
+        let auth_once = r.redact(&format!("Authorization: Bearer {S}"));
+        assert_eq!(r.redact(&auth_once), auth_once);
+        assert!(!auth_once.contains("[REDACTED]]"));
+    }
+
+    #[test]
+    fn s3_h10_obj_force_redacts_direct_nested_object_and_preserves_siblings() {
+        let r = SecretRedactor::new();
+        for case in [
+            format!(r#"{{"password":{{"b":"{S}"}}}}"#),
+            format!(r#"{{"Authorization":{{"header":"Digest {S}"}}}}"#),
+            format!(r#"{{"password":{{"a:b":"{S}","nested":[{{"c":"{S}"}}]}},"user":"alice"}}"#),
+            format!(r#"{{\"password\":{{\"b\":\"{S}\"}}}}"#),
+            format!(r#"{{"password":{{"deep":{{"deeper":["{S}"]}}}}}}"#),
+        ] {
+            let out = r.redact(&case);
+            assert!(
+                !out.contains(S),
+                "leaked nested object secret: {case} -> {out}"
+            );
+        }
+        let with_sibling = r.redact(&format!(r#"{{"password":{{"b":"{S}"}},"user":"alice"}}"#));
+        assert!(with_sibling.contains("alice"));
+        assert!(!with_sibling.contains(S));
+        // Empty nested object & deep nesting beyond limit stay safe.
+        assert_eq!(r.redact(r#"{"password":{}}"#), r#"{"password":{}}"#);
+        let deep = format!(
+            "{{\"password\":{}{{\"b\":\"{S}\"}}{}}}",
+            "{".repeat(40),
+            "}".repeat(40)
+        );
+        assert!(!r.redact(&deep).contains(S));
+    }
+
+    #[test]
+    fn s3_h10_ws_uni_redacts_unicode_and_control_escaped_whitespace() {
+        let r = SecretRedactor::new();
+        for case in [
+            format!(r#"{{"password":\u0020"{S}"}}"#),
+            format!(r#"{{"password":\u0009"{S}"}}"#),
+            format!(r#"{{"password":\u000a"{S}"}}"#),
+            format!(r#"{{"password":\u000A"{S}"}}"#),
+            format!(r#"{{"password":\u000d"{S}"}}"#),
+            format!(r#"{{"password":\u000D"{S}"}}"#),
+            format!(r#"{{"password":\u000b"{S}"}}"#),
+            format!(r#"{{"password":\u000c"{S}"}}"#),
+            format!(r#"{{"password":\u00a0"{S}"}}"#),
+            format!(r#"{{"password":\f\v"{S}"}}"#),
+            format!(r#"{{"msg":"{{\"password\":\\u0020\"{S}\"}}"}}"#),
+            format!(r#"{{"password":\u000d\u000a  "{S}"}}"#),
+            format!("{{\"password\":\u{00A0}\"{S}\"}}"),
+        ] {
+            let out = r.redact(&case);
+            assert!(
+                !out.contains(S),
+                "leaked ws-uni secret: {case:?} -> {out:?}"
+            );
+        }
+        // Unquoted backslash password must NOT leak `\\r` prefix.
+        let unquoted = r.redact(r"DB_PASSWORD=\\root");
+        assert!(
+            !unquoted.contains(r"\\r"),
+            "leaked \\\\r prefix: {unquoted}"
+        );
+        assert!(unquoted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn s3_h10_enc_blackout_order_and_mixed_encodings() {
+        // 1. S3-H10-ENC-BLACKOUT: 512 distinct symbol-bearing secrets fit cleanly (1 slot each!).
+        let r_cap = SecretRedactor::new();
+        for i in 0..MAX_REGISTERED_SECRETS {
+            r_cap.register_secret(&format!("sec:{i}/val test"));
+        }
+        // Duplicates at exact capacity MUST NOT overflow.
+        r_cap.register_secret("sec:0/val test");
+        assert_eq!(r_cap.redact("ordinary log line ok"), "ordinary log line ok");
+        assert!(!r_cap.redact("x=sec:0/val test").contains("sec:0"));
+        assert!(!r_cap.redact("x=sec:511/val test").contains("sec:511"));
+        // Secret #513 overflows and fails closed.
+        r_cap.register_secret("sec:overflow/val test");
+        assert_eq!(
+            r_cap.redact("ordinary log line ok"),
+            REGISTRY_LIMIT_REDACTED_MARKER
+        );
+
+        // 2. S3-H10-ORDER: Common-word registered secrets cannot break structural redaction.
+        let r_ord = SecretRedactor::new();
+        for word in ["password", "token", "bearer", "secret"] {
+            r_ord.register_secret(word);
+        }
+        for line in [
+            format!(r#"{{"password":"{S}"}}"#),
+            format!("Authorization: Bearer {S}"),
+            format!("mysql --password={S}"),
+        ] {
+            let out = r_ord.redact(&line);
+            assert!(!out.contains(S), "ordering leak in {line} -> {out}");
+        }
+
+        // 3. S3-H10-ENC-MIX: Mixed-case percent/form, PHP `\/`, and JSON `\u00XX`.
+        let r_mix = SecretRedactor::new();
+        r_mix.register_secret("a:b/c d");
+        for encoded in [
+            "val=a%3ab%2Fc%20d",
+            "val=a%3Ab%2fc+d",
+            r"val=a:b\/c d",
+            r"val=a\u003ab\u002fc\u0020d",
+            r"val=a\\u003Ab\\u002Fc d",
+        ] {
+            let out = r_mix.redact(encoded);
+            assert!(
+                !out.contains("b%2F")
+                    && !out.contains("b%2f")
+                    && !out.contains(r"b\/")
+                    && !out.contains(r"\u003"),
+                "mixed encoding leak: {encoded} -> {out}"
+            );
+            assert!(
+                out.contains(REDACTED_MARKER),
+                "expected redacted marker: {out}"
+            );
+        }
     }
 }
