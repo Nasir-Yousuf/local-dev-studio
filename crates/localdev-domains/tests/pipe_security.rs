@@ -397,3 +397,300 @@ fn validate_helper_response_consistency_checks_all_invariants() {
     };
     assert!(validate_helper_response_consistency(&req, 1, &real_fail).is_ok());
 }
+
+// ============================================================================
+// Phase 6 M2-SEC-6 — C1 & C2 Regression Tests
+// ============================================================================
+
+#[test]
+fn c1_pipe_binary_dacl_and_kernel_access_check_deny_non_creator_non_admin_token() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, AccessCheck, CreateRestrictedToken, DACL_SECURITY_INFORMATION,
+        DuplicateToken, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, GetAce,
+        GetKernelObjectSecurity, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+        OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+        SecurityImpersonation, TOKEN_ALL_ACCESS,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    fn sid_to_string(sid: *mut c_void) -> String {
+        let mut ptr: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(sid, &mut ptr) };
+        assert_ne!(ok, 0, "ConvertSidToStringSidW failed");
+        unsafe {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            LocalFree(ptr.cast());
+            s
+        }
+    }
+
+    let creator_sid = current_user_sid_string().unwrap();
+    let pipe_name = generate_pipe_name();
+    let server = PipeServer::create(&pipe_name).unwrap();
+
+    let sec_info =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    unsafe {
+        GetKernelObjectSecurity(
+            server.raw_handle(),
+            sec_info,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    assert!(needed > 0, "GetKernelObjectSecurity size failed");
+    let mut sd_buf = vec![0u8; needed as usize];
+    let ok_sd = unsafe {
+        GetKernelObjectSecurity(
+            server.raw_handle(),
+            sec_info,
+            sd_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    assert_ne!(ok_sd, 0, "GetKernelObjectSecurity failed");
+    let sd = sd_buf.as_mut_ptr().cast::<c_void>();
+
+    // 1. Verify SE_DACL_PROTECTED bit is genuinely set in the kernel security descriptor.
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    assert_ne!(
+        unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) },
+        0
+    );
+    assert_ne!(
+        control & SE_DACL_PROTECTED,
+        0,
+        "Pipe SD must have SE_DACL_PROTECTED set (inheritance stripped)"
+    );
+
+    // 2. Parse actual binary ACEs: MUST contain strictly 2 allow ACEs (creator + BA), zero others.
+    let mut dacl_present = 0i32;
+    let mut dacl_defaulted = 0i32;
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    assert_ne!(
+        unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted)
+        },
+        0
+    );
+    assert_ne!(dacl_present, 0);
+    assert!(!p_dacl.is_null());
+    let ace_count = unsafe { (*p_dacl).AceCount } as usize;
+    assert_eq!(ace_count, 2, "Pipe DACL must contain strictly 2 ACEs");
+
+    const PIPE_FILE_ALL_ACCESS: u32 = 0x001F_01FF; // Kernel-mapped GENERIC_ALL for Named Pipes
+    const PIPE_FILE_GENERIC_RW: u32 = 0x0012_019F; // Kernel-mapped GENERIC_READ | GENERIC_WRITE (no DELETE/WRITE_DAC/WRITE_OWNER)
+    const WRITE_DAC_MASK: u32 = 0x0004_0000;
+    const WRITE_OWNER_MASK: u32 = 0x0008_0000;
+    const DELETE_MASK: u32 = 0x0001_0000;
+
+    let mut seen_creator = false;
+    let mut seen_ba = false;
+    for i in 0..ace_count {
+        let mut p_ace: *mut c_void = std::ptr::null_mut();
+        assert_ne!(unsafe { GetAce(p_dacl, i as u32, &mut p_ace) }, 0);
+        let ace = unsafe { &*(p_ace as *const ACCESS_ALLOWED_ACE) };
+        assert_eq!(
+            ace.Header.AceType, ACCESS_ALLOWED_ACE_TYPE,
+            "Unexpected ACE type at index {i}"
+        );
+        let sid_ptr = (&ace.SidStart as *const u32) as *mut c_void;
+        let sid_str = sid_to_string(sid_ptr);
+        if sid_str == creator_sid {
+            assert!(
+                ace.Mask == GENERIC_ALL || ace.Mask == PIPE_FILE_ALL_ACCESS,
+                "Creator ACE must grant full pipe access (0x{PIPE_FILE_ALL_ACCESS:x}), got 0x{:x}",
+                ace.Mask
+            );
+            seen_creator = true;
+        } else if sid_str == "S-1-5-32-544" {
+            // BUILTIN\Administrators: GR|GW only (no WRITE_DAC/WRITE_OWNER/DELETE).
+            assert!(
+                ace.Mask == (GENERIC_READ | GENERIC_WRITE) || ace.Mask == PIPE_FILE_GENERIC_RW,
+                "BA ACE must grant strictly GR|GW (0x{PIPE_FILE_GENERIC_RW:x}), got 0x{:x}",
+                ace.Mask
+            );
+            assert_eq!(
+                ace.Mask & (WRITE_DAC_MASK | WRITE_OWNER_MASK | DELETE_MASK),
+                0,
+                "BA ACE must NOT grant WRITE_DAC, WRITE_OWNER, or DELETE"
+            );
+            seen_ba = true;
+        } else {
+            panic!("Unexpected SID granted access in pipe DACL: {sid_str}");
+        }
+    }
+    assert!(seen_creator, "Creator SID ACE missing");
+    assert!(seen_ba, "BUILTIN\\Administrators ACE missing");
+
+    // 3. Kernel AccessCheck using a restricted impersonation token with creator SID AND
+    //    BUILTIN\Administrators disabled (simulates an unrelated non-admin local User B).
+    let mut proc_token = std::ptr::null_mut();
+    assert_ne!(
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut proc_token) },
+        0,
+        "OpenProcessToken failed"
+    );
+
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let mut creator_sid_raw: *mut c_void = std::ptr::null_mut();
+    let mut ba_sid_raw: *mut c_void = std::ptr::null_mut();
+    assert_ne!(
+        unsafe { ConvertStringSidToSidW(to_wide(&creator_sid).as_ptr(), &mut creator_sid_raw) },
+        0
+    );
+    assert_ne!(
+        unsafe { ConvertStringSidToSidW(to_wide("S-1-5-32-544").as_ptr(), &mut ba_sid_raw) },
+        0
+    );
+
+    let deny_only = [
+        SID_AND_ATTRIBUTES {
+            Sid: creator_sid_raw,
+            Attributes: 0,
+        },
+        SID_AND_ATTRIBUTES {
+            Sid: ba_sid_raw,
+            Attributes: 0,
+        },
+    ];
+    let mut restricted_tok = std::ptr::null_mut();
+    let ok_rt = unsafe {
+        CreateRestrictedToken(
+            proc_token,
+            0,
+            deny_only.len() as u32,
+            deny_only.as_ptr(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            &mut restricted_tok,
+        )
+    };
+    unsafe {
+        LocalFree(creator_sid_raw);
+        LocalFree(ba_sid_raw);
+        CloseHandle(proc_token);
+    }
+    assert_ne!(ok_rt, 0, "CreateRestrictedToken failed");
+
+    let mut imp_tok = std::ptr::null_mut();
+    let ok_dup = unsafe { DuplicateToken(restricted_tok, SecurityImpersonation, &mut imp_tok) };
+    unsafe { CloseHandle(restricted_tok) };
+    assert_ne!(ok_dup, 0, "DuplicateToken failed");
+
+    // Standard Windows Named Pipe generic mapping (FILE_GENERIC_* rights).
+    let gm = GENERIC_MAPPING {
+        GenericRead: 0x0012_0089,
+        GenericWrite: 0x0012_0116,
+        GenericExecute: 0x0012_00A0,
+        GenericAll: 0x001F_01FF,
+    };
+    let desired_access = 0x0012_0089u32 | 0x0012_0116u32; // FILE_GENERIC_READ | FILE_GENERIC_WRITE
+    let mut priv_buf = [0u8; 256];
+    let mut priv_len = priv_buf.len() as u32;
+    let mut granted = 0u32;
+    let mut access_status = 1i32;
+    let ok_ac = unsafe {
+        AccessCheck(
+            sd,
+            imp_tok,
+            desired_access,
+            &gm,
+            priv_buf.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut priv_len,
+            &mut granted,
+            &mut access_status,
+        )
+    };
+    unsafe { CloseHandle(imp_tok) };
+    assert_ne!(
+        ok_ac,
+        0,
+        "AccessCheck API call failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(
+        access_status, 0,
+        "Non-creator, non-BA token MUST be denied access to live pipe SD (granted=0x{granted:x})"
+    );
+}
+
+#[test]
+fn c2_pipe_server_configures_and_enforces_reject_remote_clients() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    };
+    use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+
+    let pipe_name = generate_pipe_name();
+    let short_name = pipe_name.strip_prefix(r"\\.\pipe\").unwrap().to_string();
+    let mut server = PipeServer::create(&pipe_name).unwrap();
+
+    // 1. Verify the exact dwPipeMode passed into CreateNamedPipeW includes PIPE_REJECT_REMOTE_CLIENTS.
+    assert_ne!(
+        server.pipe_mode() & PIPE_REJECT_REMOTE_CLIENTS,
+        0,
+        "PipeServer must pass PIPE_REJECT_REMOTE_CLIENTS to CreateNamedPipeW"
+    );
+
+    // 2. Dynamically attempt opening the live pipe over SMB loopback (\\127.0.0.1 and \\<COMPUTERNAME>).
+    //    `PIPE_REJECT_REMOTE_CLIENTS` MUST prevent remote/network-path connections.
+    let srv_thread = thread::spawn(move || {
+        let _ = server.accept_client_with_abort(Duration::from_millis(800), || None);
+    });
+
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+    for remote_path in [
+        format!(r"\\127.0.0.1\pipe\{short_name}"),
+        format!(r"\\{computer}\pipe\{short_name}"),
+    ] {
+        let wide: Vec<u16> = remote_path
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                std::ptr::null_mut(),
+            )
+        };
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+            panic!(
+                "Remote/network pipe open MUST be rejected when PIPE_REJECT_REMOTE_CLIENTS is set: {remote_path}"
+            );
+        }
+        let os_err = std::io::Error::last_os_error();
+        eprintln!(
+            "[C2] Remote pipe open rejected as expected: {remote_path} -> os_err={:?} ({os_err})",
+            os_err.raw_os_error()
+        );
+    }
+
+    srv_thread.join().unwrap();
+}

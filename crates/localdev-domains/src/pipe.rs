@@ -447,6 +447,7 @@ pub struct PipeServer {
     pipe_name: String,
     handle: HANDLE,
     event: HANDLE,
+    pipe_mode: u32,
     connected: bool,
 }
 
@@ -483,11 +484,13 @@ impl PipeServer {
             bInheritHandle: 0,
         };
         let wide_name = to_wide_null(pipe_name);
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
         let handle = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                pipe_mode,
                 1,
                 PIPE_BUFFER_BYTES,
                 PIPE_BUFFER_BYTES,
@@ -516,12 +519,18 @@ impl PipeServer {
             pipe_name: pipe_name.to_string(),
             handle,
             event,
+            pipe_mode,
             connected: false,
         })
     }
 
     pub fn pipe_name(&self) -> &str {
         &self.pipe_name
+    }
+
+    /// Returns the exact `dwPipeMode` flags passed to `CreateNamedPipeW`.
+    pub fn pipe_mode(&self) -> u32 {
+        self.pipe_mode
     }
 
     pub fn dacl_sddl(&self) -> Result<String, DomainError> {

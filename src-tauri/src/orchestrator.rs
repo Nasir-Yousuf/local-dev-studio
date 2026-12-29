@@ -611,14 +611,16 @@ pub async fn execute_stack_start_all(
     let db_p2 = db_path.to_path_buf();
     let mysql_exe = PathBuf::from(&mysql_info.mysqld_exe);
     let apache_exe = PathBuf::from(&apache_info.httpd_exe);
-    // Tracks whether MySQL was spawned before a subsequent persistence failure so
-    // `partial_failure` accurately reflects a live running MySQL process (M1.2-R2).
-    let mysql_spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mysql_spawned_c = mysql_spawned.clone();
-
-    let mut report = run_ordered_start(
+    run_mysql_spawn_and_persist_flow(
+        &inst_id,
+        &mysql_bind,
+        mysql_port,
+        &data_dir,
+        &mysql_exe,
+        &my_ini,
+        &db_p1,
         || async {
-            let summary = start_managed_mysql(
+            start_managed_mysql(
                 manager,
                 paths,
                 MysqlStartParams {
@@ -631,41 +633,7 @@ pub async fn execute_stack_start_all(
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
-            mysql_spawned_c.store(true, std::sync::atomic::Ordering::SeqCst);
-            let pid = summary.identity.as_ref().map(|i| i.pid);
-            if let Some(pid) = pid {
-                let id_c = inst_id.clone();
-                let bind_c = mysql_bind.clone();
-                let dd_c = data_dir.clone();
-                let exe_c = mysql_exe.clone();
-                let ini_c = my_ini.clone();
-                let persist_res = tokio::task::spawn_blocking(move || {
-                    let mut db = MetadataDb::open(&db_p1).map_err(|e| {
-                        format!("Metadata DB could not be opened: {e}")
-                    })?;
-                    persist_service_identity(
-                        &mut db,
-                        "mysql",
-                        &id_c,
-                        &bind_c,
-                        mysql_port,
-                        pid,
-                        &exe_c,
-                        &ini_c,
-                        Some(&dd_c),
-                    )
-                })
-                .await
-                .map_err(|e| format!("Identity persistence task failed: {e}"))?;
-                if let Err(e) = persist_res {
-                    tracing::warn!(instance_id = %inst_id, error = %e, "MySQL started but identity persistence failed");
-                    return Err(format!(
-                        "MySQL '{inst_id}' started (PID {pid}) and remains running, but persisting crash-recovery identity failed: {e}"
-                    ));
-                }
-            }
-            Ok(format!("Started MySQL '{inst_id}' (PID {pid:?})."))
+            .map_err(|e| e.to_string())
         },
         || async {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -760,6 +728,83 @@ pub async fn execute_stack_start_all(
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
         },
+    )
+    .await
+}
+
+/// Core spawn-and-persist orchestration for `execute_stack_start_all`, parameterized only over
+/// the service-step futures so MySQL post-spawn identity persistence failure can be tested
+/// end-to-end with a real benign child process and isolated metadata DB path (M2-SEC-6 C3).
+#[allow(clippy::too_many_arguments)]
+async fn run_mysql_spawn_and_persist_flow<SM, SMFut, VM, VMFut, SA, SAFut, VA, VAFut>(
+    inst_id: &str,
+    mysql_bind: &str,
+    mysql_port: u16,
+    data_dir: &Path,
+    mysql_exe: &Path,
+    my_ini: &Path,
+    db_path: &Path,
+    mysql_spawn: SM,
+    mysql_verify: VM,
+    apache_start: SA,
+    apache_verify: VA,
+) -> StackOperationReport
+where
+    SM: FnOnce() -> SMFut,
+    SMFut: std::future::Future<Output = Result<localdev_process::ProcessSummary, String>>,
+    VM: FnOnce() -> VMFut,
+    VMFut: std::future::Future<Output = Result<String, String>>,
+    SA: FnOnce() -> SAFut,
+    SAFut: std::future::Future<Output = Result<String, String>>,
+    VA: FnOnce() -> VAFut,
+    VAFut: std::future::Future<Output = Result<String, String>>,
+{
+    // Tracks whether MySQL was spawned before a subsequent persistence failure so
+    // `partial_failure` accurately reflects a live running MySQL process (M1.2-R2).
+    let mysql_spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mysql_spawned_c = mysql_spawned.clone();
+    let db_p1 = db_path.to_path_buf();
+    let exe_c = mysql_exe.to_path_buf();
+    let ini_c = my_ini.to_path_buf();
+    let dd_c = data_dir.to_path_buf();
+    let id_c = inst_id.to_string();
+    let bind_c = mysql_bind.to_string();
+
+    let mut report = run_ordered_start(
+        || async move {
+            let summary = mysql_spawn().await?;
+            mysql_spawned_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            let pid = summary.identity.as_ref().map(|i| i.pid);
+            if let Some(pid) = pid {
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    let mut db = MetadataDb::open(&db_p1)
+                        .map_err(|e| format!("Metadata DB could not be opened: {e}"))?;
+                    persist_service_identity(
+                        &mut db,
+                        "mysql",
+                        &id_c,
+                        &bind_c,
+                        mysql_port,
+                        pid,
+                        &exe_c,
+                        &ini_c,
+                        Some(&dd_c),
+                    )
+                })
+                .await
+                .map_err(|e| format!("Identity persistence task failed: {e}"))?;
+                if let Err(e) = persist_res {
+                    tracing::warn!(instance_id = %inst_id, error = %e, "MySQL started but identity persistence failed");
+                    return Err(format!(
+                        "MySQL '{inst_id}' started (PID {pid}) and remains running, but persisting crash-recovery identity failed: {e}"
+                    ));
+                }
+            }
+            Ok(format!("Started MySQL '{inst_id}' (PID {pid:?})."))
+        },
+        mysql_verify,
+        apache_start,
+        apache_verify,
     )
     .await;
     finalize_start_all_report(
@@ -1026,6 +1071,113 @@ mod tests {
         };
         finalize_start_all_report(&mut post_spawn_persist_err, true);
         assert!(post_spawn_persist_err.partial_failure);
+    }
+
+    #[tokio::test]
+    async fn c3_mysql_post_spawn_identity_persistence_failure_reports_partial_and_preserves_process()
+     {
+        use localdev_process::{ProcessSpec, RestartPolicy, ShutdownStrategy};
+        use localdev_win::windows_system32_dir;
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Existing directory passed as `db_path` forces real `MetadataDb::open` failure post-spawn!
+        let bad_db_path = tmp.path().join("db_is_a_directory");
+        std::fs::create_dir_all(&bad_db_path).unwrap();
+        let fake_data_dir = tmp.path().join("isolated_mysql_data");
+        std::fs::create_dir_all(&fake_data_dir).unwrap();
+        let fake_ini = tmp.path().join("my.ini");
+        std::fs::write(&fake_ini, "[mysqld]\n").unwrap();
+
+        let sys32 = windows_system32_dir().unwrap();
+        let ping_exe = sys32.join("PING.EXE");
+        let proc_id = "mysql-c3-test".to_string();
+        let mgr = ProcessManager::new(SecretRedactor::new());
+
+        let mut spec = ProcessSpec::new(&proc_id, "C3 Benign Test Process", ping_exe.clone());
+        spec.args = vec!["-n".into(), "15".into(), "127.0.0.1".into()];
+        spec.restart_policy = RestartPolicy::Never;
+        spec.shutdown_strategy = ShutdownStrategy::StandardClose;
+        // Mirror MySQL's exact safety flags: never force-kill or kill on job close!
+        spec.kill_on_job_close = false;
+        spec.allow_force_kill_on_timeout = false;
+        mgr.register(spec, None).await.unwrap();
+
+        let apache_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let apache_called_c = apache_called.clone();
+        let spawned_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let spawned_pid_c = spawned_pid.clone();
+
+        let report = run_mysql_spawn_and_persist_flow(
+            "c3-test",
+            "127.0.0.1",
+            3399,
+            &fake_data_dir,
+            &ping_exe,
+            &fake_ini,
+            &bad_db_path,
+            || async {
+                let summary = mgr.start(&proc_id).await.map_err(|e| e.to_string())?;
+                if let Some(ref ident) = summary.identity {
+                    spawned_pid_c.store(ident.pid, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(summary)
+            },
+            || async { Err("mysql_verify must not run".into()) },
+            || async move {
+                apache_called_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("apache_start must not run".into())
+            },
+            || async { Err("apache_verify must not run".into()) },
+        )
+        .await;
+
+        let pid = spawned_pid.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            pid > 0,
+            "controlled test process must have spawned with real PID"
+        );
+        assert!(
+            !report.succeeded,
+            "must not report full success on persistence failure"
+        );
+        assert!(
+            report.partial_failure,
+            "partial_failure MUST be true when process spawned before persistence failed"
+        );
+        assert!(
+            report.message.contains(&pid.to_string())
+                && report.message.contains("remains running")
+                && report
+                    .message
+                    .contains("persisting crash-recovery identity failed"),
+            "unexpected report message: {}",
+            report.message
+        );
+        assert!(
+            !apache_called.load(std::sync::atomic::Ordering::SeqCst),
+            "Apache must NOT start after MySQL persistence failure"
+        );
+        assert_eq!(report.steps.len(), 1);
+        assert_eq!(report.steps[0].step, "mysql_start");
+        assert!(!report.steps[0].succeeded);
+
+        // Process MUST remain tracked & alive in ProcessManager (never silently force-killed).
+        let diag = mgr.diagnostics(&proc_id).await.unwrap();
+        assert!(
+            diag.summary.state.is_active(),
+            "spawned process must remain active (not force-killed), got {:?}",
+            diag.summary.state
+        );
+        assert!(
+            bad_db_path.is_dir() && std::fs::read_dir(&bad_db_path).unwrap().count() == 0,
+            "no database file or identity may be falsely persisted in bad_db_path"
+        );
+
+        // Safe test-only cleanup of the benign PING.EXE child process (never touches MySQL).
+        let _ = std::process::Command::new(sys32.join("taskkill.exe"))
+            .args(["/PID", &pid.to_string(), "/F"])
+            .status();
+        let _ = mgr.unregister(&proc_id).await;
     }
 
     #[tokio::test]

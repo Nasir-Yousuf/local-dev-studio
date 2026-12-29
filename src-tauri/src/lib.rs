@@ -4389,4 +4389,76 @@ mod m1_stack_tests {
         );
         assert!(res.is_err());
     }
+
+    #[tokio::test]
+    async fn c4_queued_starts_prove_mutex_parking_before_quit_release() {
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let mgr = Arc::new(ProcessManager::new(SecretRedactor::new()));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let quit_entered = Arc::new(tokio::sync::Notify::new());
+        let release_quit = Arc::new(tokio::sync::Notify::new());
+
+        let (lock_q, allow_q, quit_entered_c, release_quit_c, mgr_q) = (
+            lock.clone(),
+            allow_exit.clone(),
+            quit_entered.clone(),
+            release_quit.clone(),
+            mgr.clone(),
+        );
+        let quit_task = tokio::spawn(async move {
+            execute_quit_stop_all_with_guard(&lock_q, &mgr_q, &allow_q, || async {
+                quit_entered_c.notify_one();
+                release_quit_c.notified().await;
+                Ok(StackOperationReport {
+                    operation: "stop_all".into(),
+                    succeeded: true,
+                    partial_failure: false,
+                    steps: vec![],
+                    message: "ok".into(),
+                })
+            })
+            .await
+        });
+
+        quit_entered.notified().await;
+
+        // Build pinned start futures for Apache, MySQL, and stack_start_all and poll each
+        // directly while `quit_task` holds `stack_op_lock`. `Poll::Pending` mathematically
+        // proves each future is parked inside the mutex FIFO wait queue BEFORE release!
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut apache_fut = std::pin::pin!(async {
+            let _g = lock.lock().await;
+            ensure_not_shutting_down(&allow_exit, "start Apache")
+        });
+        let mut mysql_fut = std::pin::pin!(async {
+            let _g = lock.lock().await;
+            ensure_not_shutting_down(&allow_exit, "start MySQL")
+        });
+        let mut stack_fut = std::pin::pin!(async {
+            let _g = lock.lock().await;
+            ensure_not_shutting_down(&allow_exit, "start stack")
+        });
+
+        assert!(matches!(apache_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(mysql_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(stack_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Only AFTER all three are confirmed parked do we release `quit_task`.
+        release_quit.notify_one();
+
+        let (_, should_exit) = quit_task.await.unwrap().unwrap();
+        assert!(should_exit);
+        assert!(allow_exit.load(Ordering::SeqCst));
+
+        // Every parked start future MUST wake cleanly and be rejected with Cancelled.
+        assert_eq!(apache_fut.await.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(mysql_fut.await.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(stack_fut.await.unwrap_err().code, ErrorCode::Cancelled);
+    }
 }
