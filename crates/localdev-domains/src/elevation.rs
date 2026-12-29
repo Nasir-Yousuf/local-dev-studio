@@ -1,28 +1,33 @@
 use std::ffi::OsStr;
-use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use localdev_core::StoragePaths;
-use localdev_win::{SecureTempFile, ensure_not_reparse_point};
+use localdev_win::ensure_not_reparse_point;
 use uuid::Uuid;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessId, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
-use crate::apply::{EXIT_OK, secure_unlink_file};
+use crate::apply::MAX_HELPER_RESPONSE_BYTES;
 use crate::error::DomainError;
 use crate::hosts_parser::compute_bytes_sha256;
 use crate::model::{
     HELPER_REQUEST_SCHEMA_VERSION, HELPER_REQUEST_TTL_SECS, HelperOperation, HelperRequest,
-    HelperResponse, HostsEntry,
+    HelperResponse, HostsEntry, MAX_HELPER_REQUEST_BYTES,
 };
+use crate::pipe::{PipeServer, generate_pipe_name};
 use crate::validate::validate_helper_request;
 
 pub const HELPER_EXE_NAME: &str = "localdev-helper.exe";
-pub const HELPER_IPC_PREFIX: &str = "localdev-hosts-";
-const HELPER_WAIT_TIMEOUT_MS: u32 = 60_000;
+const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const HELPER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HELPER_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const HELPER_EXIT_WAIT_MS: u32 = 10_000;
 const SW_HIDE: i32 = 0;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -53,28 +58,6 @@ pub fn resolve_helper_executable() -> Result<PathBuf, DomainError> {
     Ok(candidate)
 }
 
-/// Sweeps stale `localdev-hosts-*.json` / `.resp` IPC files left behind in `<DataRoot>\cache\ipc\`.
-pub fn cleanup_stale_helper_ipc(ipc_dir: &Path) -> usize {
-    if !ipc_dir.is_dir() || ensure_not_reparse_point(ipc_dir).is_err() {
-        return 0;
-    }
-    let mut cleaned = 0usize;
-    if let Ok(entries) = fs::read_dir(ipc_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with(HELPER_IPC_PREFIX) && (n.ends_with(".json") || n.ends_with(".resp"))
-            }) && ensure_not_reparse_point(&p).is_ok()
-                && p.is_file()
-                && fs::remove_file(&p).is_ok()
-            {
-                cleaned += 1;
-            }
-        }
-    }
-    cleaned
-}
-
 pub fn build_helper_request(
     operation: HelperOperation,
     expected_hosts_sha256: String,
@@ -92,10 +75,11 @@ pub fn build_helper_request(
     }
 }
 
-/// Launches `localdev-helper.exe` via Windows UAC `ShellExecuteExW("runas")` **only** after
-/// explicit user confirmation. Zero automatic elevation; never passes domains on argv.
+/// Launches `localdev-helper.exe` via Windows UAC `ShellExecuteExW("runas")` using **Option B:
+/// Authenticated Local Named Pipe IPC** — zero request files, zero response files, zero
+/// filesystem paths or domain names on command-line arguments!
 pub fn invoke_elevated_helper(
-    paths: &StoragePaths,
+    _paths: &StoragePaths,
     request: &HelperRequest,
     helper_exe: &Path,
 ) -> Result<HelperResponse, DomainError> {
@@ -110,27 +94,22 @@ pub fn invoke_elevated_helper(
 
     let req_bytes = serde_json::to_vec(request)
         .map_err(|e| DomainError::InvalidRequest(format!("Failed to serialize request: {e}")))?;
+    if req_bytes.len() > MAX_HELPER_REQUEST_BYTES {
+        return Err(DomainError::InvalidRequest(format!(
+            "Request payload exceeds maximum size ({MAX_HELPER_REQUEST_BYTES} bytes)."
+        )));
+    }
     let req_sha = compute_bytes_sha256(&req_bytes);
 
-    let secure_req = SecureTempFile::create(
-        &paths.cache_ipc_dir(),
-        HELPER_IPC_PREFIX,
-        "json",
-        &req_bytes,
-    )
-    .map_err(|e| DomainError::Io {
-        path: paths.cache_ipc_dir().display().to_string(),
-        source: std::io::Error::other(e.to_string()),
-    })?;
-
-    let req_path = secure_req.path().to_path_buf();
-    let mut resp_os = req_path.as_os_str().to_os_string();
-    resp_os.push(".resp");
-    let resp_path = PathBuf::from(resp_os);
+    let pipe_name = generate_pipe_name();
+    let mut server = PipeServer::create(&pipe_name)?;
 
     let verb = to_wide_null("runas");
     let file = to_wide_null(&helper_exe.to_string_lossy());
-    let params = format!("--request \"{}\" --sha256 {}", req_path.display(), req_sha);
+    let params = format!(
+        "--pipe {} --nonce {} --sha256 {}",
+        pipe_name, request.nonce, req_sha
+    );
     let wide_params = to_wide_null(&params);
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -153,47 +132,64 @@ pub fn invoke_elevated_helper(
         )));
     }
 
-    let mut os_exit_code: Option<i32> = None;
-    if !sei.hProcess.is_null() {
-        let wait = unsafe { WaitForSingleObject(sei.hProcess, HELPER_WAIT_TIMEOUT_MS) };
-        if wait != WAIT_TIMEOUT {
-            let mut code: u32 = 0;
-            if unsafe { GetExitCodeProcess(sei.hProcess, &mut code) } != 0 {
-                os_exit_code = Some(code as i32);
+    let h_proc = sei.hProcess;
+    let launched_pid = if !h_proc.is_null() {
+        unsafe { GetProcessId(h_proc) }
+    } else {
+        0
+    };
+
+    let io_result = (|| -> Result<HelperResponse, DomainError> {
+        // Wait for the elevated helper to connect, aborting immediately if it exits/crashes first.
+        server.accept_client_with_abort(HELPER_CONNECT_TIMEOUT, || {
+            if h_proc.is_null() {
+                return None;
+            }
+            let wait = unsafe { WaitForSingleObject(h_proc, 0) };
+            if wait == WAIT_OBJECT_0 {
+                let mut code: u32 = 0;
+                unsafe { GetExitCodeProcess(h_proc, &mut code) };
+                return Some(format!(
+                    "Elevated helper exited before connecting to named pipe (exit code {code})."
+                ));
+            }
+            None
+        })?;
+
+        // Defense-in-depth: confirm connected client PID matches the helper launched by UAC.
+        if launched_pid != 0 {
+            let client_pid = server.client_process_id()?;
+            if client_pid != launched_pid {
+                return Err(DomainError::PermissionDenied(format!(
+                    "Refused unexpected named pipe client PID {client_pid} (expected launched helper PID {launched_pid})."
+                )));
             }
         }
-        unsafe { CloseHandle(sei.hProcess) };
-        if wait == WAIT_TIMEOUT {
+
+        server.write_frame(&req_bytes, MAX_HELPER_REQUEST_BYTES, HELPER_WRITE_TIMEOUT)?;
+        let resp_bytes = server.read_frame(MAX_HELPER_RESPONSE_BYTES, HELPER_RESPONSE_TIMEOUT)?;
+        let resp: HelperResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
+            DomainError::InvalidRequest(format!("Malformed response from elevated helper: {e}"))
+        })?;
+        Ok(resp)
+    })();
+
+    // Always close the pipe before waiting for final helper exit.
+    drop(server);
+
+    if !h_proc.is_null() {
+        let wait = unsafe { WaitForSingleObject(h_proc, HELPER_EXIT_WAIT_MS) };
+        unsafe { CloseHandle(h_proc) };
+        if wait == WAIT_TIMEOUT && io_result.is_ok() {
             return Err(DomainError::Io {
                 path: helper_exe.display().to_string(),
                 source: std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "Timed out waiting for elevated helper to finish (do not kill mid-write).",
+                    "Elevated helper responded but did not exit within timeout.",
                 ),
             });
         }
     }
 
-    let response = fs::read(&resp_path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<HelperResponse>(&bytes).ok());
-    secure_unlink_file(&resp_path);
-
-    match response {
-        Some(r) => Ok(r),
-        None => {
-            let code = os_exit_code.unwrap_or(EXIT_OK.max(15));
-            Ok(HelperResponse {
-                ok: false,
-                exit_code: if code == EXIT_OK { 15 } else { code },
-                previous_hosts_sha256: None,
-                new_hosts_sha256: None,
-                entry_count: 0,
-                dns_flushed: false,
-                message: format!(
-                    "Elevated helper exited without writing a response file (exit code {code})."
-                ),
-            })
-        }
-    }
+    io_result
 }

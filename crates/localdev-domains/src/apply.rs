@@ -1,21 +1,18 @@
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Component, Path, PathBuf};
+use std::os::windows::io::FromRawHandle;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use localdev_core::paths::{is_protected_system_path, is_reparse_point};
-use localdev_win::ensure_not_reparse_point;
+use localdev_win::{ensure_not_reparse_point, windows_system32_dir};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_OPEN_REPARSE_POINT,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
@@ -23,6 +20,7 @@ use crate::error::DomainError;
 use crate::hosts_diff::detect_external_conflicts;
 use crate::hosts_parser::{compute_bytes_sha256, parse_hosts_bytes, render_hosts_bytes};
 use crate::model::{HelperOperation, HelperRequest, HelperResponse, MAX_HELPER_REQUEST_BYTES};
+use crate::pipe::validate_nonce_uuid_v4;
 use crate::validate::{validate_helper_request, validate_sha256_hex};
 
 /// Deterministic exit codes returned by `localdev-helper.exe`.
@@ -35,10 +33,10 @@ pub const EXIT_REPARSE_POINT: i32 = 14;
 pub const EXIT_IO_ERROR: i32 = 15;
 pub const EXIT_DNS_FLUSH_WARN: i32 = 16;
 pub const EXIT_CONFLICT: i32 = 17;
+pub const EXIT_UNAUTHORIZED_SERVER: i32 = 18;
 
 pub const SIBLING_BACKUP_NAME: &str = "hosts.localdev.last.bak";
 pub const MAX_HELPER_RESPONSE_BYTES: usize = 16 * 1024;
-const HELPER_REQ_PREFIX: &str = "localdev-hosts-";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -47,262 +45,17 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Strictly validates the `--request <path>` passed to the elevated `localdev-helper.exe`.
-///
-/// Ensures an unprivileged caller cannot use the elevated helper to probe, overwrite (`.resp`),
-/// or delete arbitrary files outside LocalDev Studio's `<DataRoot>\cache\ipc\` boundary.
-pub fn validate_helper_request_path(req_path: &Path) -> Result<(), DomainError> {
-    let raw = req_path.to_string_lossy();
-    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
-        return Err(DomainError::InvalidRequest(
-            "Request path is empty or contains invalid characters.".into(),
-        ));
-    }
-    if !req_path.is_absolute() {
-        return Err(DomainError::InvalidRequest(
-            "Request path must be absolute.".into(),
-        ));
-    }
-    if req_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
-        return Err(DomainError::InvalidRequest(
-            "Request path must not contain parent traversal ('..').".into(),
-        ));
-    }
-
-    let file_name = req_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| {
-            DomainError::InvalidRequest("Request file name must be valid UTF-8.".into())
-        })?;
-    let stem = file_name.strip_suffix(".json").ok_or_else(|| {
-        DomainError::InvalidRequest("Request file name must end with '.json'.".into())
-    })?;
-    // SecureTempFile::create formats `{prefix}-{uuid}.{ext}`; accept `localdev-hosts--<uuid>`
-    // (current caller) and `localdev-hosts-<uuid>` (normalized), strictly requiring UUID v4.
-    let uuid_part = stem
-        .strip_prefix("localdev-hosts--")
-        .or_else(|| stem.strip_prefix(HELPER_REQ_PREFIX))
-        .ok_or_else(|| {
-            DomainError::InvalidRequest(format!(
-                "Request file name must match '{HELPER_REQ_PREFIX}[-]<uuid-v4>.json' (got '{file_name}')."
-            ))
-        })?;
-    let parsed_uuid = Uuid::parse_str(uuid_part).map_err(|_| {
-        DomainError::InvalidRequest(format!(
-            "Request file name must contain a valid UUID v4 (got '{file_name}')."
-        ))
-    })?;
-    if parsed_uuid.get_version_num() != 4 || uuid_part != parsed_uuid.hyphenated().to_string() {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request file name must use lowercase hyphenated UUID v4 (got '{file_name}')."
-        )));
-    }
-
-    let ipc_dir = req_path.parent().ok_or_else(|| {
-        DomainError::InvalidRequest("Request path has no parent directory.".into())
-    })?;
-    let ipc_name = ipc_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    let cache_dir = ipc_dir.parent().ok_or_else(|| {
-        DomainError::InvalidRequest(
-            "Request path must reside inside a cache\\ipc directory.".into(),
-        )
-    })?;
-    let cache_name = cache_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
-    if !ipc_name.eq_ignore_ascii_case("ipc") || !cache_name.eq_ignore_ascii_case("cache") {
-        return Err(DomainError::InvalidRequest(
-            "Request file must reside directly inside <DataRoot>\\cache\\ipc\\.".into(),
-        ));
-    }
-
-    // Check every existing ancestor up to root for symlinks / junctions / reparse points.
-    let mut anc = Some(ipc_dir);
-    while let Some(dir) = anc {
-        if dir.symlink_metadata().is_ok() && is_reparse_point(dir).unwrap_or(true) {
-            return Err(DomainError::ReparsePoint(format!(
-                "Refused symlink/reparse point in request path: {}",
-                dir.display()
-            )));
-        }
-        anc = dir.parent();
-    }
-
-    if !ipc_dir.is_dir() {
-        return Err(DomainError::InvalidRequest(
-            "Request IPC directory does not exist.".into(),
-        ));
-    }
-
-    let canon_ipc = ipc_dir.canonicalize().map_err(|source| DomainError::Io {
-        path: ipc_dir.display().to_string(),
-        source,
-    })?;
-    if is_protected_system_path(&canon_ipc) {
-        return Err(DomainError::InvalidRequest(format!(
-            "Refused helper request inside protected OS directory: {}",
-            canon_ipc.display()
-        )));
-    }
-
-    if req_path.symlink_metadata().is_ok() {
-        check_no_reparse(req_path)?;
-        let meta = fs::symlink_metadata(req_path).map_err(|source| DomainError::Io {
-            path: req_path.display().to_string(),
-            source,
-        })?;
-        if !meta.is_file() {
-            return Err(DomainError::InvalidRequest(
-                "Request path is not a regular file.".into(),
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Safely creates a brand-new `<req_path>.resp` file using `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`.
-/// Never overwrites an existing file and never follows symlinks or reparse points.
-pub fn write_response_no_reparse(
-    req_path: &Path,
-    resp: &HelperResponse,
-) -> Result<(), DomainError> {
-    let ipc_dir = req_path.parent().ok_or_else(|| {
-        DomainError::InvalidRequest("Request path has no parent directory.".into())
-    })?;
-    check_no_reparse(ipc_dir)?;
-
-    let mut name = req_path.as_os_str().to_os_string();
-    name.push(".resp");
-    let resp_path = PathBuf::from(name);
-
-    let json = serde_json::to_vec(resp)
-        .map_err(|e| DomainError::InvalidRequest(format!("Failed to serialize response: {e}")))?;
-    if json.len() > MAX_HELPER_RESPONSE_BYTES {
-        return Err(DomainError::InvalidRequest(
-            "Helper response exceeded maximum allowed size.".into(),
-        ));
-    }
-    write_temp_no_reparse(&resp_path, &json)
-}
-
-/// Resolves the canonical Windows `hosts` path (`%SystemRoot%\System32\drivers\etc\hosts`).
+/// Resolves the authoritative Windows `hosts` path via `GetSystemDirectoryW`
+/// (`<System32>\drivers\etc\hosts`), eliminating `%SystemRoot%` / `%WINDIR%` env-var trust.
 pub fn system_hosts_path() -> Result<PathBuf, DomainError> {
-    let win_dir = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            DomainError::InvalidRequest("SystemRoot/WINDIR environment variable is not set.".into())
-        })?;
-    Ok(win_dir
-        .join("System32")
-        .join("drivers")
-        .join("etc")
-        .join("hosts"))
+    let sys32 = windows_system32_dir().map_err(|e| {
+        DomainError::InvalidRequest(format!("Failed to resolve Windows System32 directory: {e}"))
+    })?;
+    Ok(sys32.join("drivers").join("etc").join("hosts"))
 }
 
 fn check_no_reparse(path: &Path) -> Result<(), DomainError> {
     ensure_not_reparse_point(path).map_err(|e| DomainError::ReparsePoint(e.to_string()))
-}
-
-fn read_capped_no_reparse(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DomainError> {
-    if !path.is_absolute() {
-        return Err(DomainError::InvalidRequest(
-            "Request path must be absolute.".into(),
-        ));
-    }
-    let meta = fs::symlink_metadata(path).map_err(|source| DomainError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(DomainError::ReparsePoint(format!(
-            "Refused symlink/reparse point: {}",
-            path.display()
-        )));
-    }
-    if !meta.is_file() {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request file exceeds maximum size ({max_bytes} bytes)."
-        )));
-    }
-
-    // Open with FILE_FLAG_OPEN_REPARSE_POINT and verify attributes on the open handle
-    // so a symlink swap between stat and open cannot redirect the read.
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        .map_err(|source| DomainError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    let handle_meta = file.metadata().map_err(|source| DomainError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    if handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(DomainError::ReparsePoint(format!(
-            "Refused symlink/reparse point: {}",
-            path.display()
-        )));
-    }
-    if !handle_meta.is_file() {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request path is not a regular file: {}",
-            path.display()
-        )));
-    }
-    if handle_meta.len() > max_bytes as u64 {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request file exceeds maximum size ({max_bytes} bytes)."
-        )));
-    }
-    // Reject NTFS hardlinks (nNumberOfLinks != 1) so a request filename cannot alias another file.
-    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let got_info =
-        unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut file_info) };
-    if got_info == 0 {
-        return Err(DomainError::Io {
-            path: path.display().to_string(),
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    if file_info.nNumberOfLinks != 1 {
-        return Err(DomainError::ReparsePoint(format!(
-            "Refused hardlinked request file (link count {}): {}",
-            file_info.nNumberOfLinks,
-            path.display()
-        )));
-    }
-    let mut buf = Vec::with_capacity(handle_meta.len() as usize);
-    (&mut file)
-        .take((max_bytes as u64) + 1)
-        .read_to_end(&mut buf)
-        .map_err(|source| DomainError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-    if buf.len() > max_bytes {
-        return Err(DomainError::InvalidRequest(format!(
-            "Request file exceeds maximum size ({max_bytes} bytes)."
-        )));
-    }
-    Ok(buf)
 }
 
 fn write_temp_no_reparse(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
@@ -354,7 +107,6 @@ fn move_replace_with_retry(src: &Path, dst: &Path) -> Result<(), DomainError> {
         let err = std::io::Error::last_os_error();
         let code = err.raw_os_error().unwrap_or_default();
         last_err = Some(err);
-        // Retry briefly on sharing violation (32) or transient lock (5).
         if matches!(code, 5 | 32) && attempt < 4 {
             thread::sleep(Duration::from_millis(150));
             continue;
@@ -377,52 +129,69 @@ pub fn error_to_exit_code(err: &DomainError) -> i32 {
         DomainError::MalformedMarkers(_) => EXIT_MALFORMED_MARKERS,
         DomainError::ReparsePoint(_) => EXIT_REPARSE_POINT,
         DomainError::HostsConflict { .. } => EXIT_CONFLICT,
-        DomainError::PermissionDenied(_) | DomainError::Io { .. } => EXIT_IO_ERROR,
+        DomainError::PermissionDenied(_) => EXIT_UNAUTHORIZED_SERVER,
+        DomainError::Io { .. } => EXIT_IO_ERROR,
         DomainError::ElevationCancelled => EXIT_VALIDATION,
     }
 }
 
-/// Verifies a helper request file (reparse/hardlink/size checks, SHA-256 integrity, JSON parse,
-/// schema, TTL, `*.test`-only domains, and loopback-only IPs) **without** touching `hosts` or
-/// writing any response file. Used by `localdev-helper.exe` to gate `.resp` creation.
-pub fn verify_helper_request_file(
-    req_path: &Path,
+/// Independently verifies raw `HelperRequest` bytes received over Named Pipe IPC:
+/// size bound, SHA-256 integrity, strict JSON parse (`deny_unknown_fields`), nonce match,
+/// schema version, expiry, `*.test`-only domains, and loopback-only IPs.
+pub fn verify_helper_request_bytes(
+    raw_req: &[u8],
     expected_req_sha256: &str,
+    expected_nonce: &str,
     now: DateTime<Utc>,
-) -> Result<HelperRequest, (i32, String)> {
+) -> Result<(HelperRequest, Vec<crate::model::HostsEntry>), (i32, String)> {
+    if raw_req.is_empty() || raw_req.len() > MAX_HELPER_REQUEST_BYTES {
+        return Err((
+            EXIT_VALIDATION,
+            format!(
+                "Request payload length {} out of bounds (1..={MAX_HELPER_REQUEST_BYTES}).",
+                raw_req.len()
+            ),
+        ));
+    }
     let norm_expected_req = validate_sha256_hex(expected_req_sha256, "request sha256")
         .map_err(|e| (EXIT_VALIDATION, e.to_string()))?;
+    validate_nonce_uuid_v4(expected_nonce).map_err(|e| (EXIT_VALIDATION, e.to_string()))?;
 
-    let raw_req = read_capped_no_reparse(req_path, MAX_HELPER_REQUEST_BYTES)
-        .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
-    let actual_req_sha = compute_bytes_sha256(&raw_req);
+    let actual_req_sha = compute_bytes_sha256(raw_req);
     if actual_req_sha != norm_expected_req {
         return Err((
             EXIT_REQUEST_HASH,
-            "Request file SHA-256 mismatch (file changed after approval).".into(),
+            "Request payload SHA-256 mismatch (payload changed after approval).".into(),
         ));
     }
 
-    let req: HelperRequest = serde_json::from_slice(&raw_req)
+    let req: HelperRequest = serde_json::from_slice(raw_req)
         .map_err(|e| (EXIT_VALIDATION, format!("Invalid helper request JSON: {e}")))?;
-    validate_helper_request(&req, now).map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
-    Ok(req)
+    if req.nonce != expected_nonce {
+        return Err((
+            EXIT_VALIDATION,
+            "Request nonce mismatch (possible replay or mismatched session).".into(),
+        ));
+    }
+    let normalized_entries =
+        validate_helper_request(&req, now).map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
+    Ok((req, normalized_entries))
 }
 
-/// Core validated atomic hosts-update pipeline shared by `localdev-helper.exe` (targeting
-/// `%SystemRoot%\System32\drivers\etc\hosts`) and temp-file automated tests.
+/// Core validated atomic hosts-update pipeline executed from in-memory Named Pipe bytes
+/// (zero disk request/response files!).
 ///
 /// Guarantees:
-/// - Verifies request file has no reparse point, size <= 64 KiB, and exact SHA-256 match
-/// - Independently validates schema, expiry, `*.test`-only, and loopback-only IPs
+/// - Validates size, SHA-256, strict JSON, nonce, schema, expiry, `*.test`-only, loopback-only
 /// - Verifies target `hosts` & parent dir are not reparse points and not read-only
 /// - Enforces TOCTOU hash match against `expected_hosts_sha256`
 /// - Preserves prefix/suffix bytes outside marker block verbatim
 /// - Saves sibling `hosts.localdev.last.bak`, writes same-dir `.tmp` + `sync_all()` + `MoveFileExW`
 /// - Re-reads target and verifies post-write SHA-256 (rolls back from sibling backup on mismatch)
-pub fn apply_hosts_request_to_target<F>(
-    req_path: &Path,
+pub fn apply_hosts_bytes_to_target<F>(
+    raw_req: &[u8],
     expected_req_sha256: &str,
+    expected_nonce: &str,
     hosts_path: &Path,
     now: DateTime<Utc>,
     flush_dns: F,
@@ -431,23 +200,8 @@ where
     F: FnOnce() -> Result<(), String>,
 {
     let inner = || -> Result<HelperResponse, (i32, String)> {
-        let norm_expected_req = validate_sha256_hex(expected_req_sha256, "request sha256")
-            .map_err(|e| (EXIT_VALIDATION, e.to_string()))?;
-
-        let raw_req = read_capped_no_reparse(req_path, MAX_HELPER_REQUEST_BYTES)
-            .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
-        let actual_req_sha = compute_bytes_sha256(&raw_req);
-        if actual_req_sha != norm_expected_req {
-            return Err((
-                EXIT_REQUEST_HASH,
-                "Request file SHA-256 mismatch (file changed after approval).".into(),
-            ));
-        }
-
-        let req: HelperRequest = serde_json::from_slice(&raw_req)
-            .map_err(|e| (EXIT_VALIDATION, format!("Invalid helper request JSON: {e}")))?;
-        let normalized_entries = validate_helper_request(&req, now)
-            .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
+        let (req, normalized_entries) =
+            verify_helper_request_bytes(raw_req, expected_req_sha256, expected_nonce, now)?;
 
         let etc_dir = hosts_path.parent().ok_or_else(|| {
             (
@@ -507,8 +261,6 @@ where
             .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
         let candidate_sha = compute_bytes_sha256(&candidate_bytes);
 
-        // Self-check: re-parse candidate and assert bytes outside the marker block are untouched
-        // (allowing only the single blank separator line added before a brand-new marker block).
         let reparsed = parse_hosts_bytes(&candidate_bytes)
             .map_err(|e| (EXIT_MALFORMED_MARKERS, e.to_string()))?;
         let prefix_ok = if parsed.has_managed_block {
@@ -533,7 +285,6 @@ where
             ));
         }
 
-        // Write sibling backup (fixed name inside target dir — never caller-supplied!).
         let sibling_bak = etc_dir.join(SIBLING_BACKUP_NAME);
         if sibling_bak.exists() {
             check_no_reparse(&sibling_bak).map_err(|e| (EXIT_REPARSE_POINT, e.to_string()))?;
@@ -548,7 +299,6 @@ where
             )
         })?;
 
-        // Write same-directory temp file and replace atomically.
         let tmp_path = etc_dir.join(format!("hosts.localdev.{}.tmp", Uuid::new_v4()));
         write_temp_no_reparse(&tmp_path, &candidate_bytes)
             .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
@@ -557,7 +307,6 @@ where
             return Err((EXIT_IO_ERROR, e.to_string()));
         }
 
-        // Post-write integrity verification with automatic rollback from sibling backup.
         let verify_bytes = fs::read(hosts_path).unwrap_or_default();
         if compute_bytes_sha256(&verify_bytes) != candidate_sha {
             let _ = fs::copy(&sibling_bak, hosts_path);
@@ -610,24 +359,4 @@ where
             message: msg,
         },
     }
-}
-
-/// Best-effort zero-overwrite and removal of a helper IPC request file.
-pub fn secure_unlink_file(path: &Path) {
-    if !path.is_file() || check_no_reparse(path).is_err() {
-        return;
-    }
-    if let Ok(mut f) = OpenOptions::new()
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-        && let Ok(meta) = f.metadata()
-        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-        && meta.is_file()
-    {
-        let zeros = vec![0u8; meta.len().min(MAX_HELPER_REQUEST_BYTES as u64) as usize];
-        let _ = f.write_all(&zeros);
-        let _ = f.sync_all();
-    }
-    let _ = fs::remove_file(path);
 }

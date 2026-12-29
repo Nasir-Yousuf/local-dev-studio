@@ -5,23 +5,22 @@ pub mod error;
 pub mod hosts_diff;
 pub mod hosts_parser;
 pub mod model;
+pub mod pipe;
 pub mod resolve;
 pub mod validate;
 
 pub use apply::{
     EXIT_CONCURRENT_MOD, EXIT_CONFLICT, EXIT_DNS_FLUSH_WARN, EXIT_IO_ERROR, EXIT_MALFORMED_MARKERS,
-    EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_VALIDATION, MAX_HELPER_RESPONSE_BYTES,
-    SIBLING_BACKUP_NAME, apply_hosts_request_to_target, error_to_exit_code, secure_unlink_file,
-    system_hosts_path, validate_helper_request_path, verify_helper_request_file,
-    write_response_no_reparse,
+    EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_UNAUTHORIZED_SERVER, EXIT_VALIDATION,
+    MAX_HELPER_RESPONSE_BYTES, SIBLING_BACKUP_NAME, apply_hosts_bytes_to_target,
+    error_to_exit_code, system_hosts_path, verify_helper_request_bytes,
 };
 pub use backup::{
     HOSTS_BACKUP_KIND, HOSTS_BACKUP_TARGET_ID, backup_hosts_snapshot, list_hosts_backups,
     load_backup_managed_entries,
 };
 pub use elevation::{
-    HELPER_EXE_NAME, HELPER_IPC_PREFIX, build_helper_request, cleanup_stale_helper_ipc,
-    invoke_elevated_helper, resolve_helper_executable,
+    HELPER_EXE_NAME, build_helper_request, invoke_elevated_helper, resolve_helper_executable,
 };
 pub use error::DomainError;
 pub use hosts_diff::{build_hosts_diff_preview, detect_external_conflicts};
@@ -31,6 +30,12 @@ pub use model::{
     HELPER_REQUEST_TTL_SECS, HelperOperation, HelperRequest, HelperResponse, HostsConflict,
     HostsDiffLine, HostsDiffPreview, HostsEntry, MANAGED_BLOCK_END, MANAGED_BLOCK_START,
     MAX_HELPER_REQUEST_BYTES, MAX_MANAGED_ENTRIES,
+};
+pub use pipe::{
+    DEFAULT_STUDIO_EXE_NAME, PIPE_BUFFER_BYTES, PIPE_ID_HEX_LEN, PIPE_NAME_PREFIX, PipeClient,
+    PipeServer, build_pipe_sddl, expected_studio_executable, generate_pipe_name,
+    normalize_exe_path, query_pipe_dacl_sddl, validate_nonce_uuid_v4, validate_pipe_name,
+    verify_pipe_server_identity,
 };
 pub use resolve::{DomainCheckResult, check_domain_resolution};
 pub use validate::{

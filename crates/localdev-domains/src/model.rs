@@ -109,6 +109,7 @@ pub struct HelperRequest {
 
 /// Structured response produced by `localdev-helper.exe`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HelperResponse {
     pub ok: bool,
     pub exit_code: i32,

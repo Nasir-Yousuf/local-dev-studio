@@ -2,9 +2,8 @@ use std::fs;
 
 use localdev_core::{MetadataDb, StoragePaths};
 use localdev_domains::{
-    HELPER_IPC_PREFIX, HostsEntry, MANAGED_BLOCK_END, MANAGED_BLOCK_START, backup_hosts_snapshot,
-    check_domain_resolution, cleanup_stale_helper_ipc, list_hosts_backups,
-    load_backup_managed_entries,
+    HostsEntry, MANAGED_BLOCK_END, MANAGED_BLOCK_START, backup_hosts_snapshot,
+    check_domain_resolution, list_hosts_backups, load_backup_managed_entries,
 };
 
 #[test]
@@ -33,22 +32,6 @@ fn backup_snapshot_records_sha256_and_restores_managed_entries_safely() {
     // Tampered backup MUST fail SHA-256 check.
     fs::write(&row.file_path, b"corrupted").unwrap();
     assert!(load_backup_managed_entries(&paths, &db, &row.id).is_err());
-}
-
-#[test]
-fn cleanup_stale_helper_ipc_removes_only_matching_files() {
-    let tmp = tempfile::tempdir().unwrap();
-    let stale_req = tmp.path().join(format!("{HELPER_IPC_PREFIX}abc.json"));
-    let stale_resp = tmp.path().join(format!("{HELPER_IPC_PREFIX}abc.json.resp"));
-    let unrelated = tmp.path().join("keep-me.json");
-    fs::write(&stale_req, b"{}").unwrap();
-    fs::write(&stale_resp, b"{}").unwrap();
-    fs::write(&unrelated, b"{}").unwrap();
-
-    assert_eq!(cleanup_stale_helper_ipc(tmp.path()), 2);
-    assert!(!stale_req.exists());
-    assert!(!stale_resp.exists());
-    assert!(unrelated.exists());
 }
 
 #[test]

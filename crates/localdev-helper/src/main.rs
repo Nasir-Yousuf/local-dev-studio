@@ -1,30 +1,33 @@
-//! Standalone minimal elevated helper for LocalDev Studio.
+//! Standalone minimal elevated helper for LocalDev Studio (Option B: Named Pipe IPC).
 //!
 //! Security boundary:
 //! - NO Tauri, NO WebView2, NO Tokio, NO SQLite, NO network, NO unrestricted shell execution.
-//! - Accepts ONLY `--version` or `--request <abs-json-path> --sha256 <64-hex>`.
-//! - Target hosts path is ALWAYS dynamically resolved `%SystemRoot%\System32\drivers\etc\hosts`.
-//! - Sibling backup is ALWAYS fixed `hosts.localdev.last.bak`.
-//! - Flushes DNS exclusively via official `%SystemRoot%\System32\ipconfig.exe /flushdns`.
+//! - NO request files, NO response files, NO elevated arbitrary file deletion.
+//! - Accepts ONLY `--version` or `--pipe \\.\pipe\localdev-hosts-<32hex> --nonce <uuid-v4> --sha256 <64-hex>`.
+//! - Connects with `SECURITY_IDENTIFICATION` (prevents elevated token impersonation).
+//! - Authenticates pipe server via `GetNamedPipeServerProcessId` + sibling `localdev-studio.exe`.
+//! - Resolves `hosts` and `ipconfig.exe` strictly via `GetSystemDirectoryW`.
 
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use chrono::Utc;
 use localdev_domains::{
-    EXIT_VALIDATION, apply_hosts_request_to_target, error_to_exit_code, system_hosts_path,
-    validate_helper_request_path, validate_sha256_hex, verify_helper_request_file,
-    write_response_no_reparse,
+    EXIT_IO_ERROR, EXIT_UNAUTHORIZED_SERVER, EXIT_VALIDATION, MAX_HELPER_REQUEST_BYTES,
+    MAX_HELPER_RESPONSE_BYTES, PipeClient, apply_hosts_bytes_to_target, error_to_exit_code,
+    expected_studio_executable, system_hosts_path, validate_nonce_uuid_v4, validate_pipe_name,
+    validate_sha256_hex,
 };
-use localdev_win::CREATE_NO_WINDOW;
+use localdev_win::{CREATE_NO_WINDOW, windows_system32_dir};
+
+const PIPE_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn flush_dns_ipconfig() -> Result<(), String> {
-    let win_dir = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .ok_or_else(|| "SystemRoot not set.".to_string())?;
-    let ipconfig = win_dir.join("System32").join("ipconfig.exe");
+    let sys32 =
+        windows_system32_dir().map_err(|e| format!("Failed to resolve System32 directory: {e}"))?;
+    let ipconfig = sys32.join("ipconfig.exe");
     let output = Command::new(&ipconfig)
         .arg("/flushdns")
         .creation_flags(CREATE_NO_WINDOW)
@@ -50,32 +53,54 @@ fn run() -> i32 {
         return 0;
     }
 
-    if args.len() != 5 || args[1] != "--request" || args[3] != "--sha256" {
-        eprintln!("Usage: localdev-helper --request <abs-json-path> --sha256 <64-hex>");
+    if args.len() != 7 || args[1] != "--pipe" || args[3] != "--nonce" || args[5] != "--sha256" {
+        eprintln!(
+            "Usage: localdev-helper --pipe <\\\\.\\pipe\\localdev-hosts-32hex> --nonce <uuid-v4> --sha256 <64-hex>"
+        );
         return EXIT_VALIDATION;
     }
 
-    let req_path = PathBuf::from(&args[2]);
-    let expected_sha = &args[4];
+    let pipe_name = &args[2];
+    let expected_nonce = &args[4];
+    let expected_sha = &args[6];
 
-    // CRITICAL: The elevated helper NEVER deletes or wipes any request file.
-    // Cleanup is owned exclusively by the unelevated caller's RAII `SecureTempFile::drop`.
-    // Furthermore, `.resp` is ONLY written after path, SHA-256, open-handle reparse/hardlink,
-    // JSON schema, TTL, `*.test`, and loopback IP validations ALL pass.
-    if let Err(e) = validate_helper_request_path(&req_path) {
-        eprintln!("Refused request path: {e}");
-        return error_to_exit_code(&e);
+    if let Err(e) = validate_pipe_name(pipe_name) {
+        eprintln!("Refused pipe name: {e}");
+        return EXIT_VALIDATION;
+    }
+    if let Err(e) = validate_nonce_uuid_v4(expected_nonce) {
+        eprintln!("Refused nonce: {e}");
+        return EXIT_VALIDATION;
     }
     if let Err(e) = validate_sha256_hex(expected_sha, "request sha256") {
         eprintln!("Refused request sha256: {e}");
         return EXIT_VALIDATION;
     }
 
-    let now = Utc::now();
-    if let Err((code, msg)) = verify_helper_request_file(&req_path, expected_sha, now) {
-        eprintln!("Refused helper request ({code}): {msg}");
-        return code;
-    }
+    let expected_studio = match expected_studio_executable() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Failed to resolve expected sibling Studio binary: {e}");
+            return EXIT_UNAUTHORIZED_SERVER;
+        }
+    };
+
+    let (client, _server_identity) =
+        match PipeClient::connect_and_verify(pipe_name, &expected_studio, PIPE_CONNECT_TIMEOUT) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Refused named pipe connection: {e}");
+                return error_to_exit_code(&e);
+            }
+        };
+
+    let raw_req = match client.read_frame(MAX_HELPER_REQUEST_BYTES, PIPE_IO_TIMEOUT) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("Failed to read helper request frame: {e}");
+            return error_to_exit_code(&e);
+        }
+    };
 
     let hosts_path = match system_hosts_path() {
         Ok(p) => p,
@@ -85,14 +110,29 @@ fn run() -> i32 {
         }
     };
 
-    let resp = apply_hosts_request_to_target(
-        &req_path,
+    let resp = apply_hosts_bytes_to_target(
+        &raw_req,
         expected_sha,
+        expected_nonce,
         &hosts_path,
-        now,
+        Utc::now(),
         flush_dns_ipconfig,
     );
-    let _ = write_response_no_reparse(&req_path, &resp);
+
+    if let Ok(resp_bytes) = serde_json::to_vec(&resp) {
+        if resp_bytes.len() <= MAX_HELPER_RESPONSE_BYTES {
+            if let Err(e) =
+                client.write_frame(&resp_bytes, MAX_HELPER_RESPONSE_BYTES, PIPE_IO_TIMEOUT)
+            {
+                eprintln!("Failed to send helper response frame: {e}");
+                return EXIT_IO_ERROR;
+            }
+        } else {
+            eprintln!("Serialized response exceeded maximum allowed size.");
+            return EXIT_IO_ERROR;
+        }
+    }
+
     resp.exit_code
 }
 
