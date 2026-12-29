@@ -34,10 +34,143 @@ pub struct LogTailResult {
 /// Wraps a `Write` sink with bounded line buffering so secrets split across `write()`
 /// boundaries cannot leak. Complete lines (ending in `\n`) are redacted immediately;
 /// partial lines are held across `flush()` and finalized on `finish()` / `Drop`.
+///
+/// If an unbroken line exceeds `REDACTING_WRITER_MAX_BUF` with no safe unquoted split point
+/// (or when a registered secret exceeds `REDACTING_WRITER_MAX_BUF / 2`), the writer fails
+/// closed by emitting `REDACTED_OVERSIZED_SEGMENT` once and discarding all subsequent bytes
+/// until the next `\n` (`discarding_oversized_line`).
 struct RedactingWriter<W: Write> {
     inner: W,
     redactor: SecretRedactor,
     pending: Vec<u8>,
+    discarding_oversized_line: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitQuoteState {
+    None,
+    Single,
+    Double,
+    JsonEscaped,
+}
+
+/// Returns the latest unquoted delimiter inside `search_start..search_end` that is safe to split
+/// on without bisecting a quoted/JSON string, an active `key=` / `key:` value, an auth scheme
+/// (`Bearer`/`Basic`/`Digest`/`Token`), or a sensitive CLI flag (`-p`, `--password`, etc.).
+fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize) -> Option<usize> {
+    let mut quote = SplitQuoteState::None;
+    let mut last_safe: Option<usize> = None;
+    let mut i = 0;
+
+    while i < search_end && i < buf.len() {
+        match quote {
+            SplitQuoteState::None => {
+                if buf[i] == b'\\' && i + 1 < buf.len() && buf[i + 1] == b'"' {
+                    quote = SplitQuoteState::JsonEscaped;
+                    i += 2;
+                    continue;
+                }
+                if buf[i] == b'"' {
+                    quote = SplitQuoteState::Double;
+                    i += 1;
+                    continue;
+                }
+                if buf[i] == b'\'' {
+                    quote = SplitQuoteState::Single;
+                    i += 1;
+                    continue;
+                }
+                if i >= search_start
+                    && matches!(buf[i], b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&')
+                {
+                    // Never split immediately after `=`, `:`, an auth scheme, or a sensitive CLI flag.
+                    let prev_slice = buf[..i].trim_ascii_end();
+                    let prev_tok_start = prev_slice
+                        .iter()
+                        .rposition(|&b| {
+                            b.is_ascii_whitespace()
+                                || matches!(b, b',' | b';' | b'{' | b'[' | b'(' | b'&')
+                        })
+                        .map_or(0, |p| p + 1);
+                    let prev_tok = &prev_slice[prev_tok_start..];
+                    let unsafe_after_tok = prev_slice.ends_with(b"=")
+                        || prev_slice.ends_with(b":")
+                        || prev_tok == b"-p"
+                        || prev_tok.eq_ignore_ascii_case(b"bearer")
+                        || prev_tok.eq_ignore_ascii_case(b"basic")
+                        || prev_tok.eq_ignore_ascii_case(b"digest")
+                        || prev_tok.eq_ignore_ascii_case(b"token")
+                        || prev_tok.eq_ignore_ascii_case(b"--password")
+                        || prev_tok.eq_ignore_ascii_case(b"--passwd")
+                        || prev_tok.eq_ignore_ascii_case(b"--pwd")
+                        || prev_tok.eq_ignore_ascii_case(b"--pass")
+                        || prev_tok.eq_ignore_ascii_case(b"--token")
+                        || prev_tok.eq_ignore_ascii_case(b"--api-key")
+                        || prev_tok.eq_ignore_ascii_case(b"--secret")
+                        || prev_tok.eq_ignore_ascii_case(b"--client-secret")
+                        || prev_tok.eq_ignore_ascii_case(b"--access-token")
+                        || prev_tok.eq_ignore_ascii_case(b"--refresh-token")
+                        || prev_tok.eq_ignore_ascii_case(b"--auth-token")
+                        || prev_tok.eq_ignore_ascii_case(b"--private-key")
+                        || prev_tok.eq_ignore_ascii_case(b"--mysql-pwd")
+                        || prev_tok.eq_ignore_ascii_case(b"--db-password")
+                        || prev_tok.eq_ignore_ascii_case(b"--db-pass")
+                        || prev_tok.eq_ignore_ascii_case(b"--root-password");
+                    if !unsafe_after_tok {
+                        last_safe = Some(i);
+                    }
+                }
+                i += 1;
+            }
+            SplitQuoteState::Single => {
+                if buf[i] == b'\\' && i + 1 < buf.len() {
+                    i += 2;
+                    continue;
+                }
+                if buf[i] == b'\'' {
+                    quote = SplitQuoteState::None;
+                }
+                i += 1;
+            }
+            SplitQuoteState::Double => {
+                if buf[i] == b'\\' && i + 1 < buf.len() {
+                    i += 2;
+                    continue;
+                }
+                if buf[i] == b'"' {
+                    quote = SplitQuoteState::None;
+                }
+                i += 1;
+            }
+            SplitQuoteState::JsonEscaped => {
+                if buf[i] == b'\\' {
+                    let mut run = 0;
+                    while i + run < buf.len() && buf[i + run] == b'\\' {
+                        run += 1;
+                    }
+                    if i + run < buf.len() && buf[i + run] == b'"' {
+                        if run % 4 == 1 {
+                            quote = SplitQuoteState::None;
+                        } else if run % 2 == 0 {
+                            quote = SplitQuoteState::None;
+                            i += run;
+                            continue;
+                        }
+                        i += run + 1;
+                        continue;
+                    }
+                    i += run;
+                    continue;
+                }
+                if buf[i] == b'"' {
+                    quote = SplitQuoteState::None;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    last_safe
 }
 
 impl<W: Write> RedactingWriter<W> {
@@ -46,6 +179,7 @@ impl<W: Write> RedactingWriter<W> {
             inner,
             redactor,
             pending: Vec::new(),
+            discarding_oversized_line: false,
         }
     }
 
@@ -58,6 +192,14 @@ impl<W: Write> RedactingWriter<W> {
         self.inner.write_all(scrubbed.as_bytes())
     }
 
+    fn enter_oversized_discard(&mut self) -> io::Result<()> {
+        // Transition state BEFORE writing so an inner I/O error can never expose buffered bytes.
+        self.pending.clear();
+        self.discarding_oversized_line = true;
+        self.inner
+            .write_all(REDACTED_OVERSIZED_SEGMENT.as_bytes())
+    }
+
     fn drain_complete_lines(&mut self) -> io::Result<()> {
         while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=pos).collect();
@@ -67,34 +209,39 @@ impl<W: Write> RedactingWriter<W> {
     }
 
     fn drain_oversized_if_needed(&mut self) -> io::Result<()> {
+        let max_secret = self.redactor.max_registered_secret_len();
         while self.pending.len() > REDACTING_WRITER_MAX_BUF {
+            // If any registered secret exceeds half the buffer cap, we cannot safely keep enough
+            // overlap to guarantee it won't span the cut point — fail closed for the whole line.
+            if max_secret >= REDACTING_WRITER_MAX_BUF / 2 {
+                self.enter_oversized_discard()?;
+                return Ok(());
+            }
             let overlap = REDACTING_WRITER_MIN_OVERLAP
-                .max(self.redactor.max_registered_secret_len())
+                .max(max_secret)
                 .min(REDACTING_WRITER_MAX_BUF / 2);
             let search_end = self.pending.len().saturating_sub(overlap);
             let search_start = self.pending.len() / 4;
-            let split_idx = self.pending[search_start..search_end]
-                .iter()
-                .rposition(|&b| matches!(b, b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&'))
-                .map(|rel| search_start + rel);
 
-            if let Some(idx) = split_idx {
+            if let Some(idx) = find_safe_oversized_split(&self.pending, search_start, search_end) {
                 let prefix: Vec<u8> = self.pending.drain(..=idx).collect();
                 self.emit_redacted(&prefix)?;
             } else {
-                // Single massive unbroken token (>64 KiB): fail closed rather than emit a partial secret prefix.
-                self.pending.clear();
-                self.inner
-                    .write_all(REDACTED_OVERSIZED_SEGMENT.as_bytes())?;
+                // Single massive unbroken token or open quote/value (>64 KiB): fail closed and
+                // discard all remaining bytes until the next `\n`.
+                self.enter_oversized_discard()?;
+                return Ok(());
             }
         }
         Ok(())
     }
 
     fn drain_final(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
+        if !self.discarding_oversized_line && !self.pending.is_empty() {
             let tail = std::mem::take(&mut self.pending);
             self.emit_redacted(&tail)?;
+        } else {
+            self.pending.clear();
         }
         self.inner.flush()
     }
@@ -107,9 +254,29 @@ impl<W: Write> RedactingWriter<W> {
 
 impl<W: Write> Write for RedactingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pending.extend_from_slice(buf);
-        self.drain_complete_lines()?;
-        self.drain_oversized_if_needed()?;
+        let mut offset = 0;
+        while offset < buf.len() {
+            if self.discarding_oversized_line {
+                if let Some(rel_nl) = buf[offset..].iter().position(|&b| b == b'\n') {
+                    // Consume through `\n`, exit discard mode, and emit newline framing.
+                    offset += rel_nl + 1;
+                    self.discarding_oversized_line = false;
+                    self.inner.write_all(b"\n")?;
+                } else {
+                    // Entire remaining chunk belongs to the discarded oversized line.
+                    return Ok(buf.len());
+                }
+                continue;
+            }
+
+            // Feed bounded slices so a single huge write() never allocates unbounded `pending`.
+            let chunk_end = (offset + REDACTING_WRITER_MAX_BUF).min(buf.len());
+            self.pending.extend_from_slice(&buf[offset..chunk_end]);
+            offset = chunk_end;
+
+            self.drain_complete_lines()?;
+            self.drain_oversized_if_needed()?;
+        }
         // Report original input length consumed per `std::io::Write` contract.
         Ok(buf.len())
     }
@@ -192,8 +359,22 @@ pub fn read_latest_app_log_tail(
 }
 
 fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
-    if !logs_dir.exists() {
-        return Ok(None);
+    match std::fs::symlink_metadata(logs_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: logs_dir.display().to_string(),
+                source,
+            });
+        }
+        Ok(meta) => {
+            if crate::paths::is_reparse_point(logs_dir)? || !meta.is_dir() {
+                return Err(CoreError::PathBoundary(format!(
+                    "Refused symlink or non-directory logs path: {}",
+                    logs_dir.display()
+                )));
+            }
+        }
     }
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     let entries = std::fs::read_dir(logs_dir).map_err(|source| CoreError::Io {
@@ -203,7 +384,10 @@ fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || crate::paths::is_reparse_point(&path).unwrap_or(true) {
             continue;
         }
         let name = path
@@ -461,6 +645,125 @@ mod tests {
         assert!(!logged.contains(secret), "JSON log leaked secret: {logged}");
         assert!(logged.contains("synthetic structured event"));
         assert!(logged.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn h10_1_multi_write_oversized_unbroken_secret_discards_until_newline() {
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        let redactor = SecretRedactor::new();
+        let mut sink = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink, redactor);
+            let huge = format!("password={}", "A".repeat(REDACTING_WRITER_MAX_BUF + 16));
+            writer.write_all(huge.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            // Subsequent chunk on the SAME oversized line MUST be discarded!
+            writer
+                .write_all(format!("FINAL_{secret}_TAIL\r\n").as_bytes())
+                .unwrap();
+            // Recovery on the next line MUST emit normally and still redact.
+            writer
+                .write_all(format!("INFO ok next=1 password={secret}\n").as_bytes())
+                .unwrap();
+            // Second oversized segment finalized without newline.
+            writer
+                .write_all(format!("token={}", "B".repeat(REDACTING_WRITER_MAX_BUF + 32)).as_bytes())
+                .unwrap();
+            writer.write_all(secret.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!text.contains(secret), "leaked oversized tail: {text}");
+        assert!(text.contains(REDACTED_OVERSIZED_SEGMENT));
+        assert!(text.contains("INFO ok next=1 password=[REDACTED]"));
+    }
+
+    #[test]
+    fn h10_2_oversized_quoted_secret_with_delimiter_and_long_registered_secret_never_leak() {
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        // Case 1: Space/comma/semicolon inside open quoted `password="..."` on >64 KiB line
+        // arriving before `\n` triggers quote-aware split check and fails closed.
+        let redactor = SecretRedactor::new();
+        let mut sink = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink, redactor);
+            let chunk1 = format!("password=\"{} ,;() ", "x".repeat(61_420));
+            let chunk2 = format!("{}{}", "y".repeat(5_000), secret);
+            writer.write_all(chunk1.as_bytes()).unwrap();
+            writer.write_all(chunk2.as_bytes()).unwrap();
+            assert!(writer.discarding_oversized_line);
+            writer
+                .write_all(format!("{secret}\"\nINFO after=ok\n").as_bytes())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!text.contains(secret), "leaked quoted suffix: {text}");
+        assert!(text.contains(REDACTED_OVERSIZED_SEGMENT));
+        assert!(text.contains("INFO after=ok"));
+
+        // Case 2: Registered secret > 32 KiB on a > 64 KiB line (before `\n`) fails closed.
+        let huge_secret = format!("{}SYNTHETIC_END", "Q".repeat(36_000));
+        let redactor2 = SecretRedactor::new();
+        redactor2.register_secret(&huge_secret);
+        let mut sink2 = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink2, redactor2);
+            let prefix = format!("prefix ok {huge_secret} ");
+            writer.write_all(prefix.as_bytes()).unwrap();
+            writer.write_all("z".repeat(32_000).as_bytes()).unwrap();
+            assert!(writer.discarding_oversized_line);
+            writer.write_all(b" suffix\nINFO recovered2=ok\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let text2 = String::from_utf8(sink2).unwrap();
+        assert!(
+            !text2.contains("SYNTHETIC_END"),
+            "leaked huge registered secret"
+        );
+        assert!(text2.contains(REDACTED_OVERSIZED_SEGMENT));
+        assert!(text2.contains("INFO recovered2=ok"));
+    }
+
+    #[test]
+    fn h10_1_writer_error_during_oversized_transition_stays_discarding() {
+        struct FailOnceWriter {
+            fail_next: bool,
+            buf: Vec<u8>,
+        }
+        impl Write for FailOnceWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.fail_next {
+                    self.fail_next = false;
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "transient"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        let mut inner = FailOnceWriter {
+            fail_next: true,
+            buf: Vec::new(),
+        };
+        {
+            let mut writer = RedactingWriter::new(&mut inner, SecretRedactor::new());
+            let huge = format!("password={}", "X".repeat(REDACTING_WRITER_MAX_BUF + 16));
+            assert!(writer.write_all(huge.as_bytes()).is_err());
+            assert!(writer.discarding_oversized_line);
+            writer
+                .write_all(format!("LEAK_{secret}\nINFO recovered\n").as_bytes())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(inner.buf).unwrap();
+        assert!(!text.contains(secret));
+        assert!(text.contains("INFO recovered"));
     }
 
     #[test]
