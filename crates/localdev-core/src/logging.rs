@@ -35,10 +35,11 @@ pub struct LogTailResult {
 /// boundaries cannot leak. Complete lines (ending in `\n`) are redacted immediately;
 /// partial lines are held across `flush()` and finalized on `finish()` / `Drop`.
 ///
-/// If an unbroken line exceeds `REDACTING_WRITER_MAX_BUF` with no safe unquoted split point
-/// (or when a registered secret exceeds `REDACTING_WRITER_MAX_BUF / 2`), the writer fails
-/// closed by emitting `REDACTED_OVERSIZED_SEGMENT` once and discarding all subsequent bytes
-/// until the next `\n` (`discarding_oversized_line`).
+/// `pending` is strictly capped at `REDACTING_WRITER_MAX_BUF` (64 KiB). If an unbroken line
+/// exceeds `REDACTING_WRITER_MAX_BUF` with no safe unquoted split point (or when a registered
+/// secret exceeds `REDACTING_WRITER_MAX_BUF / 2`), the writer fails closed by emitting
+/// `REDACTED_OVERSIZED_SEGMENT` once and discarding all subsequent bytes until the next `\n`
+/// (`discarding_oversized_line`).
 struct RedactingWriter<W: Write> {
     inner: W,
     redactor: SecretRedactor,
@@ -51,23 +52,64 @@ enum SplitQuoteState {
     None,
     Single,
     Double,
-    JsonEscaped,
+    /// Tracks the opening backslash run length (e.g. `1` for `\"`, `3` for `\\\"`,
+    /// `7` for `\\\\\\\"`, `15` for quadruple-encoded JSON) so inner escaped quotes
+    /// match `redaction.rs`'s `period = 2 * (esc_run + 1)` parity rule without false closes.
+    JsonEscaped(usize),
+}
+
+/// Returns `true` if `prefix` ends inside a URL authority (after `://` with no path/query/
+/// fragment separator yet), so `&` inside `https://user:p&ss@host` is never treated as a split.
+fn is_inside_url_authority(prefix: &[u8]) -> bool {
+    let start = prefix
+        .iter()
+        .rposition(|&b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'"' | b'\'' | b'<' | b'>' | b',' | b';' | b')' | b'}' | b']'
+                )
+        })
+        .map_or(0, |p| p + 1);
+    let token = &prefix[start..];
+    if let Some(scheme_end) = token.windows(3).position(|w| w == b"://") {
+        let after_scheme = &token[scheme_end + 3..];
+        !after_scheme
+            .iter()
+            .any(|&b| matches!(b, b'/' | b'?' | b'#'))
+    } else {
+        false
+    }
 }
 
 /// Returns the latest unquoted delimiter inside `search_start..search_end` that is safe to split
 /// on without bisecting a quoted/JSON string, an active `key=` / `key:` value, an auth scheme
-/// (`Bearer`/`Basic`/`Digest`/`Token`), or a sensitive CLI flag (`-p`, `--password`, etc.).
-fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize) -> Option<usize> {
+/// (`Bearer`/`Basic`/`Digest`/`Token`, including `Authorization:Bearer`), a URL authority
+/// containing `&`, a sensitive CLI flag (`-p` or `CLI_SENSITIVE_LONG_FLAGS`), or any registered
+/// secret spanning the split boundary.
+fn find_safe_oversized_split(
+    buf: &[u8],
+    search_start: usize,
+    search_end: usize,
+    redactor: &SecretRedactor,
+) -> Option<usize> {
     let mut quote = SplitQuoteState::None;
-    let mut last_safe: Option<usize> = None;
+    let mut candidates: Vec<usize> = Vec::new();
     let mut i = 0;
 
     while i < search_end && i < buf.len() {
         match quote {
             SplitQuoteState::None => {
-                if buf[i] == b'\\' && i + 1 < buf.len() && buf[i + 1] == b'"' {
-                    quote = SplitQuoteState::JsonEscaped;
-                    i += 2;
+                if buf[i] == b'\\' {
+                    let run = crate::redaction::count_backslash_run(buf, i);
+                    if buf.get(i + run) == Some(&b'"') && matches!(run, 1 | 3 | 7 | 15) {
+                        quote = SplitQuoteState::JsonEscaped(run);
+                        i += run + 1;
+                        continue;
+                    }
+                    // Skip the entire backslash run (so `\\"` is handled as literal `\\` followed
+                    // by a normal `Double` quote, never desynchronizing into `JsonEscaped`).
+                    i += run;
                     continue;
                 }
                 if buf[i] == b'"' {
@@ -83,8 +125,8 @@ fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize)
                 if i >= search_start
                     && matches!(buf[i], b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&')
                 {
-                    // Never split immediately after `=`, `:`, an auth scheme, or a sensitive CLI flag.
                     let prev_slice = buf[..i].trim_ascii_end();
+                    let url_authority_amp = buf[i] == b'&' && is_inside_url_authority(prev_slice);
                     let prev_tok_start = prev_slice
                         .iter()
                         .rposition(|&b| {
@@ -93,31 +135,21 @@ fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize)
                         })
                         .map_or(0, |p| p + 1);
                     let prev_tok = &prev_slice[prev_tok_start..];
-                    let unsafe_after_tok = prev_slice.ends_with(b"=")
+                    // Handle both `Authorization: Bearer` and `Authorization:Bearer` (no space).
+                    let auth_tok = prev_tok.rsplit(|&b| b == b':').next().unwrap_or(prev_tok);
+                    let unsafe_after_tok = url_authority_amp
+                        || prev_slice.ends_with(b"=")
                         || prev_slice.ends_with(b":")
                         || prev_tok == b"-p"
-                        || prev_tok.eq_ignore_ascii_case(b"bearer")
-                        || prev_tok.eq_ignore_ascii_case(b"basic")
-                        || prev_tok.eq_ignore_ascii_case(b"digest")
-                        || prev_tok.eq_ignore_ascii_case(b"token")
-                        || prev_tok.eq_ignore_ascii_case(b"--password")
-                        || prev_tok.eq_ignore_ascii_case(b"--passwd")
-                        || prev_tok.eq_ignore_ascii_case(b"--pwd")
-                        || prev_tok.eq_ignore_ascii_case(b"--pass")
-                        || prev_tok.eq_ignore_ascii_case(b"--token")
-                        || prev_tok.eq_ignore_ascii_case(b"--api-key")
-                        || prev_tok.eq_ignore_ascii_case(b"--secret")
-                        || prev_tok.eq_ignore_ascii_case(b"--client-secret")
-                        || prev_tok.eq_ignore_ascii_case(b"--access-token")
-                        || prev_tok.eq_ignore_ascii_case(b"--refresh-token")
-                        || prev_tok.eq_ignore_ascii_case(b"--auth-token")
-                        || prev_tok.eq_ignore_ascii_case(b"--private-key")
-                        || prev_tok.eq_ignore_ascii_case(b"--mysql-pwd")
-                        || prev_tok.eq_ignore_ascii_case(b"--db-password")
-                        || prev_tok.eq_ignore_ascii_case(b"--db-pass")
-                        || prev_tok.eq_ignore_ascii_case(b"--root-password");
+                        || auth_tok.eq_ignore_ascii_case(b"bearer")
+                        || auth_tok.eq_ignore_ascii_case(b"basic")
+                        || auth_tok.eq_ignore_ascii_case(b"digest")
+                        || auth_tok.eq_ignore_ascii_case(b"token")
+                        || crate::redaction::CLI_SENSITIVE_LONG_FLAGS
+                            .iter()
+                            .any(|flag| prev_tok.eq_ignore_ascii_case(flag.as_bytes()));
                     if !unsafe_after_tok {
-                        last_safe = Some(i);
+                        candidates.push(i);
                     }
                 }
                 i += 1;
@@ -142,15 +174,15 @@ fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize)
                 }
                 i += 1;
             }
-            SplitQuoteState::JsonEscaped => {
+            SplitQuoteState::JsonEscaped(esc_run) => {
                 if buf[i] == b'\\' {
-                    let mut run = 0;
-                    while i + run < buf.len() && buf[i + run] == b'\\' {
-                        run += 1;
-                    }
-                    if i + run < buf.len() && buf[i + run] == b'"' {
-                        if run % 4 == 1 {
+                    let run = crate::redaction::count_backslash_run(buf, i);
+                    if buf.get(i + run) == Some(&b'"') {
+                        let period = 2 * (esc_run + 1);
+                        if run % period == esc_run {
                             quote = SplitQuoteState::None;
+                            i += run + 1;
+                            continue;
                         } else if run % 2 == 0 {
                             quote = SplitQuoteState::None;
                             i += run;
@@ -170,7 +202,11 @@ fn find_safe_oversized_split(buf: &[u8], search_start: usize, search_end: usize)
         }
     }
 
-    last_safe
+    // Walk backward so in the common case `split_bisects_registered_secret()` runs only once.
+    candidates
+        .into_iter()
+        .rev()
+        .find(|&idx| !redactor.split_bisects_registered_secret(buf, idx))
 }
 
 impl<W: Write> RedactingWriter<W> {
@@ -207,9 +243,16 @@ impl<W: Write> RedactingWriter<W> {
         Ok(())
     }
 
-    fn drain_oversized_if_needed(&mut self) -> io::Result<()> {
+    fn drain_oversized_if_needed(&mut self, force_at_cap: bool) -> io::Result<()> {
         let max_secret = self.redactor.max_registered_secret_len();
-        while self.pending.len() > REDACTING_WRITER_MAX_BUF {
+        let needs_drain = |len: usize| {
+            if force_at_cap {
+                len >= REDACTING_WRITER_MAX_BUF
+            } else {
+                len > REDACTING_WRITER_MAX_BUF
+            }
+        };
+        while needs_drain(self.pending.len()) {
             // If any registered secret exceeds half the buffer cap, we cannot safely keep enough
             // overlap to guarantee it won't span the cut point — fail closed for the whole line.
             if max_secret >= REDACTING_WRITER_MAX_BUF / 2 {
@@ -222,7 +265,9 @@ impl<W: Write> RedactingWriter<W> {
             let search_end = self.pending.len().saturating_sub(overlap);
             let search_start = self.pending.len() / 4;
 
-            if let Some(idx) = find_safe_oversized_split(&self.pending, search_start, search_end) {
+            if let Some(idx) =
+                find_safe_oversized_split(&self.pending, search_start, search_end, &self.redactor)
+            {
                 let prefix: Vec<u8> = self.pending.drain(..=idx).collect();
                 self.emit_redacted(&prefix)?;
             } else {
@@ -268,13 +313,26 @@ impl<W: Write> Write for RedactingWriter<W> {
                 continue;
             }
 
-            // Feed bounded slices so a single huge write() never allocates unbounded `pending`.
-            let chunk_end = (offset + REDACTING_WRITER_MAX_BUF).min(buf.len());
+            // Keep `pending` strictly <= REDACTING_WRITER_MAX_BUF (64 KiB) at all times.
+            let space = REDACTING_WRITER_MAX_BUF.saturating_sub(self.pending.len());
+            if space == 0 {
+                if buf[offset] == b'\n' {
+                    let line = std::mem::take(&mut self.pending);
+                    offset += 1;
+                    self.emit_redacted(&line)?;
+                    self.inner.write_all(b"\n")?;
+                    continue;
+                }
+                self.drain_oversized_if_needed(true)?;
+                continue;
+            }
+            let chunk_end = (offset + space).min(buf.len());
             self.pending.extend_from_slice(&buf[offset..chunk_end]);
             offset = chunk_end;
 
             self.drain_complete_lines()?;
-            self.drain_oversized_if_needed()?;
+            let more_non_nl = offset < buf.len() && buf[offset] != b'\n';
+            self.drain_oversized_if_needed(more_non_nl)?;
         }
         // Report original input length consumed per `std::io::Write` contract.
         Ok(buf.len())
@@ -357,6 +415,21 @@ pub fn read_latest_app_log_tail(
     read_file_tail(&path, max_lines, redactor)
 }
 
+fn metadata_is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
     match std::fs::symlink_metadata(logs_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -367,7 +440,7 @@ fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
             });
         }
         Ok(meta) => {
-            if crate::paths::is_reparse_point(logs_dir)? || !meta.is_dir() {
+            if metadata_is_reparse_point(&meta) || !meta.is_dir() {
                 return Err(CoreError::PathBoundary(format!(
                     "Refused symlink or non-directory logs path: {}",
                     logs_dir.display()
@@ -386,7 +459,7 @@ fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.is_file() || crate::paths::is_reparse_point(&path).unwrap_or(true) {
+        if !meta.is_file() || metadata_is_reparse_point(&meta) {
             continue;
         }
         let name = path
@@ -396,10 +469,7 @@ fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
         if !name.starts_with(APP_LOG_PREFIX) {
             continue;
         }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         match &best {
             Some((best_time, _)) if modified <= *best_time => {}
             _ => best = Some((modified, path)),
@@ -409,15 +479,71 @@ fn find_latest_log_file(logs_dir: &Path) -> Result<Option<PathBuf>, CoreError> {
     Ok(best.map(|(_, p)| p))
 }
 
+#[cfg(windows)]
+fn open_regular_log_file(path: &Path) -> Result<std::fs::File, CoreError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| CoreError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(CoreError::Io {
+            path: path.display().to_string(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    let info = unsafe { info.assume_init() };
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused symlink or reparse point log file: {}",
+            path.display()
+        )));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(CoreError::Validation(format!(
+            "Log path is a directory, not a regular file: {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+fn open_regular_log_file(path: &Path) -> Result<std::fs::File, CoreError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|source| CoreError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    if metadata_is_reparse_point(&meta) || !meta.is_file() {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused symlink or non-regular log file: {}",
+            path.display()
+        )));
+    }
+    std::fs::File::open(path).map_err(|source| CoreError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
 fn read_file_tail(
     path: &Path,
     max_lines: usize,
     redactor: &SecretRedactor,
 ) -> Result<LogTailResult, CoreError> {
-    let mut file = std::fs::File::open(path).map_err(|source| CoreError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
+    let mut file = open_regular_log_file(path)?;
     let file_len = file
         .metadata()
         .map_err(|source| CoreError::Io {
@@ -810,5 +936,170 @@ mod tests {
         assert!(result.file_path.is_none());
         assert!(result.lines.is_empty());
         assert!(!result.truncated);
+    }
+
+    #[test]
+    fn s2_h10_split_protects_registered_delimited_secret_cli_flags_url_auth_and_json() {
+        let redactor = SecretRedactor::new();
+        // 1. Registered secret containing space, comma, semicolon, and `&` straddling `split_idx`.
+        let delim_secret = "SYNTH_PART1 SYNTH_PART2,SYNTH_PART3;SYNTH_PART4&SYNTH_PART5";
+        redactor.register_secret(delim_secret);
+        let pad = "a ".repeat(31_000); // 62,000 bytes
+        let buf = format!("{pad}{delim_secret} {}", "b".repeat(5_000));
+        let split = find_safe_oversized_split(
+            buf.as_bytes(),
+            buf.len() / 4,
+            buf.len().saturating_sub(4096),
+            &redactor,
+        );
+        if let Some(idx) = split {
+            let left = &buf[..=idx];
+            assert!(
+                !left.contains("SYNTH_PART1") || left.contains(delim_secret),
+                "split at {idx} bisected delimited registered secret"
+            );
+        }
+
+        // 2. Previously missing CLI flags (`--api_key`, `--passphrase`) cannot be split right after flag.
+        for flag in [
+            "--api_key",
+            "--passphrase",
+            "--client_secret",
+            "--auth_token",
+        ] {
+            let s = format!("{}cmd {flag} {}", "x ".repeat(100), "y ".repeat(100));
+            let pos = s.find(flag).unwrap() + flag.len();
+            let chosen = find_safe_oversized_split(s.as_bytes(), pos - 2, pos + 1, &redactor);
+            assert_ne!(chosen, Some(pos), "split immediately after {flag}");
+        }
+
+        // 3. `Authorization:Bearer SECRET` (no space after `:`) cannot split right after `Bearer`.
+        let auth_s = format!(
+            "{} Authorization:Bearer {}",
+            "x ".repeat(100),
+            "y ".repeat(100)
+        );
+        let after_bearer = auth_s.find("Bearer").unwrap() + "Bearer".len();
+        assert_ne!(
+            find_safe_oversized_split(
+                auth_s.as_bytes(),
+                after_bearer - 2,
+                after_bearer + 1,
+                &redactor
+            ),
+            Some(after_bearer)
+        );
+
+        // 4. `&` inside URL authority (`https://user:p&ss@host`) is not a safe split point.
+        let url_s = format!("{} https://user:p&ss@example.test/ok", "x ".repeat(100));
+        let amp_pos = url_s.find('&').unwrap();
+        assert_ne!(
+            find_safe_oversized_split(url_s.as_bytes(), amp_pos - 2, amp_pos + 1, &redactor),
+            Some(amp_pos)
+        );
+
+        // 5. `\\"` in `None` must not desync into `JsonEscaped`, so the following space inside
+        //    the real double-quoted string is NOT treated as an unquoted split point.
+        let esc_s = format!(
+            "{} path=dir\\\\\"secret inside quotes\" after",
+            "x ".repeat(100)
+        );
+        let inside_space = esc_s.find("inside").unwrap() - 1;
+        let outside_space = esc_s.find("after").unwrap() - 1;
+        assert_ne!(
+            find_safe_oversized_split(
+                esc_s.as_bytes(),
+                inside_space - 2,
+                inside_space + 1,
+                &redactor
+            ),
+            Some(inside_space)
+        );
+        assert_eq!(
+            find_safe_oversized_split(
+                esc_s.as_bytes(),
+                outside_space - 2,
+                outside_space + 1,
+                &redactor
+            ),
+            Some(outside_space)
+        );
+
+        // 6. Triple-encoded `\\\"` (`run == 3`) closes properly without false discard.
+        let triple = format!("{} \\\\\\\"okval\\\\\\\" tail_ok ", "x ".repeat(100));
+        let tail_space = triple.find("tail_ok").unwrap() - 1;
+        assert_eq!(
+            find_safe_oversized_split(triple.as_bytes(), tail_space - 2, tail_space + 1, &redactor),
+            Some(tail_space)
+        );
+    }
+
+    #[test]
+    fn s2_h10_log_pending_never_exceeds_max_buf_and_exact_64k_line_preserves_data() {
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        let redactor = SecretRedactor::new();
+        let mut sink = Vec::new();
+        {
+            let mut writer = RedactingWriter::new(&mut sink, redactor);
+            // Exact 64 KiB line ending with `\n` does NOT trigger oversized discard.
+            let prefix = format!("INFO password={secret} ");
+            let line = format!(
+                "{prefix}{}\n",
+                "k".repeat(REDACTING_WRITER_MAX_BUF - prefix.len())
+            );
+            assert_eq!(line.len(), REDACTING_WRITER_MAX_BUF + 1);
+            writer.write_all(line.as_bytes()).unwrap();
+            assert!(!writer.discarding_oversized_line);
+            assert!(writer.pending.len() <= REDACTING_WRITER_MAX_BUF);
+
+            // Feed large multi-chunk input and confirm `pending` stays strictly <= 64 KiB.
+            let big = format!("{} ", "entry=ok ".repeat(15_000));
+            for chunk in big.as_bytes().chunks(50_000) {
+                writer.write_all(chunk).unwrap();
+                assert!(
+                    writer.pending.len() <= REDACTING_WRITER_MAX_BUF,
+                    "pending exceeded 64 KiB: {}",
+                    writer.pending.len()
+                );
+            }
+            writer.finish().unwrap();
+        }
+        let text = String::from_utf8(sink).unwrap();
+        assert!(!text.contains(secret));
+        assert!(!text.contains(REDACTED_OVERSIZED_SEGMENT));
+        assert!(text.contains("password=[REDACTED]"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s2_h10_log_refuses_junction_logs_dir_and_reads_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real_logs");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let log_file = real_dir.join("localdev.jsonl.2026-12-29");
+        std::fs::write(&log_file, "INFO ok password=SYNTHETIC_TEST_SECRET_123\n").unwrap();
+
+        // Real directory succeeds and redacts.
+        let res = read_latest_app_log_tail(&real_dir, 10, &SecretRedactor::new()).unwrap();
+        assert_eq!(res.lines.len(), 1);
+        assert!(!res.lines[0].contains("SYNTHETIC_TEST_SECRET_123"));
+
+        // Junction logs dir MUST be refused.
+        let junc_dir = tmp.path().join("junc_logs");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(matches!(
+            read_latest_app_log_tail(&junc_dir, 10, &SecretRedactor::new()),
+            Err(CoreError::PathBoundary(_))
+        ));
     }
 }
