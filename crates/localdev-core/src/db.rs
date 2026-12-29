@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppSettings;
 use crate::error::CoreError;
-use crate::paths::{is_reparse_point, normalize_path_key};
+use crate::paths::normalize_path_key;
 
 static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
@@ -1867,7 +1867,7 @@ fn inspect_backup_target_no_reparse(path: &Path) -> Result<bool, CoreError> {
             });
         }
     };
-    if is_reparse_point(path)? {
+    if metadata_is_reparse_point(&meta) {
         return Err(CoreError::PathBoundary(format!(
             "Refused symlink or reparse point at backup path: {}",
             path.display()
@@ -1966,10 +1966,12 @@ fn metadata_is_reparse_point(meta: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Validates existing directory and every existing ancestor for symlinks/junctions using
+/// Validates every existing segment in `dir`'s ancestor hierarchy for symlinks/junctions using
 /// a single `symlink_metadata()` call per segment (never swallows non-`NotFound` errors — H8-2).
-fn ensure_no_reparse_in_dir_hierarchy(dir: &Path) -> Result<(), CoreError> {
-    for ancestor in dir.ancestors() {
+/// Returns `Ok(Some(meta))` when `dir` itself already exists, or `Ok(None)` when `NotFound`.
+fn ensure_no_reparse_in_dir_hierarchy(dir: &Path) -> Result<Option<std::fs::Metadata>, CoreError> {
+    let mut leaf_meta: Option<std::fs::Metadata> = None;
+    for (idx, ancestor) in dir.ancestors().enumerate() {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
@@ -1994,10 +1996,13 @@ fn ensure_no_reparse_in_dir_hierarchy(dir: &Path) -> Result<(), CoreError> {
                         ancestor.display()
                     )));
                 }
+                if idx == 0 {
+                    leaf_meta = Some(meta);
+                }
             }
         }
     }
-    Ok(())
+    Ok(leaf_meta)
 }
 
 fn ensure_backup_parent_safe(dest: &Path) -> Result<PathBuf, CoreError> {
@@ -2005,61 +2010,54 @@ fn ensure_backup_parent_safe(dest: &Path) -> Result<PathBuf, CoreError> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    ensure_no_reparse_in_dir_hierarchy(&parent)?;
+    // Resolve relative paths against CWD solely so CWD and all ancestors above CWD are validated (S2-H8-DIR).
+    let resolved_parent = if parent.is_absolute() {
+        parent.clone()
+    } else {
+        let cwd = std::env::current_dir().map_err(|source| CoreError::Io {
+            path: ".".into(),
+            source,
+        })?;
+        cwd.join(&parent)
+    };
 
-    match std::fs::symlink_metadata(&parent) {
-        Ok(meta) => {
-            if metadata_is_reparse_point(&meta) {
-                return Err(CoreError::PathBoundary(format!(
-                    "Refused symlink or reparse point backup directory: {}",
-                    parent.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::Validation(format!(
-                    "Backup parent path is not a directory: {}",
-                    parent.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&parent).map_err(|source| CoreError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
-            let meta = std::fs::symlink_metadata(&parent).map_err(|source| CoreError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
-            if metadata_is_reparse_point(&meta) {
-                return Err(CoreError::PathBoundary(format!(
-                    "Refused symlink or reparse point backup directory: {}",
-                    parent.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::Validation(format!(
-                    "Backup parent path is not a directory: {}",
-                    parent.display()
-                )));
-            }
-        }
-        Err(source) => {
+    let leaf_meta = ensure_no_reparse_in_dir_hierarchy(&resolved_parent)?;
+    if leaf_meta.is_none() {
+        std::fs::create_dir_all(&parent).map_err(|source| CoreError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+        // Re-walk the full ancestor hierarchy after creation to narrow concurrent swap races (S2-H8-DIR).
+        let post_meta = ensure_no_reparse_in_dir_hierarchy(&resolved_parent)?;
+        if post_meta.is_none() {
             return Err(CoreError::Io {
                 path: parent.display().to_string(),
-                source,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Backup parent directory disappeared immediately after creation.",
+                ),
             });
         }
     }
     Ok(parent)
 }
 
-fn is_sqlite_output_already_exists(err: &CoreError) -> bool {
+fn is_sqlite_preexisting_target_error(err: &CoreError) -> bool {
+    if matches!(
+        err,
+        CoreError::Database(rusqlite::Error::SqliteFailure(ffi, _))
+            if ffi.code == rusqlite::ffi::ErrorCode::NotADatabase
+    ) {
+        return true;
+    }
     let msg = err.to_string().to_ascii_lowercase();
     msg.contains("output file already exists")
 }
 
-fn allocate_unique_backup_tmp(parent: &Path, dest: &Path) -> Result<PathBuf, CoreError> {
+/// Atomically creates a unique same-volume staging directory (`CreateDirectoryW` fails with
+/// `AlreadyExists` if any entry exists at that path — eliminating sibling filename races) and
+/// returns `(stage_dir, tmp_file_path)`.
+fn allocate_unique_backup_tmp(parent: &Path, dest: &Path) -> Result<(PathBuf, PathBuf), CoreError> {
     let fname = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -2071,24 +2069,68 @@ fn allocate_unique_backup_tmp(parent: &Path, dest: &Path) -> Result<PathBuf, Cor
     for _ in 0..16 {
         let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
         let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{fname}.{pid}.{nanos}.{seq}.tmp"));
-        match std::fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
+        let stage_dir = parent.join(format!(".{fname}.{pid}.{nanos}.{seq}.staging"));
+        match std::fs::create_dir(&stage_dir) {
+            Ok(()) => return Ok((stage_dir.clone(), stage_dir.join(format!("{fname}.tmp")))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(source) => {
                 return Err(CoreError::Io {
-                    path: candidate.display().to_string(),
+                    path: stage_dir.display().to_string(),
                     source,
                 });
             }
         }
     }
     Err(CoreError::Conflict(format!(
-        "Could not allocate a unique staging file for backup {}.",
+        "Could not allocate a unique staging directory for backup {}.",
         dest.display()
     )))
 }
 
+#[cfg(windows)]
+fn cleanup_backup_tmp_safely(tmp_path: &Path) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_INFO, FILE_READ_ATTRIBUTES, FileDispositionInfo,
+        SetFileInformationByHandle,
+    };
+
+    // Open exclusively with `FILE_FLAG_OPEN_REPARSE_POINT`, verify the exact handle is a
+    // single-link non-reparse regular file, and mark THAT handle for deletion without closing
+    // before unlink (eliminates post-validation path-swap TOCTOU — S2-H8-TOCTOU).
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(tmp_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("could not open staging file for cleanup: {e}")),
+    };
+    verify_open_handle_regular_single_link(&file, tmp_path)
+        .map_err(|e| format!("refused to remove staging entry: {e}"))?;
+
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfo,
+            &disp as *const FILE_DISPOSITION_INFO as *const core::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "could not mark staging file for deletion: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
 fn cleanup_backup_tmp_safely(tmp_path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(tmp_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2097,7 +2139,6 @@ fn cleanup_backup_tmp_safely(tmp_path: &Path) -> Result<(), String> {
             if metadata_is_reparse_point(&meta) || !meta.is_file() {
                 return Err("refused to remove unexpected non-regular staging entry".into());
             }
-            // Verify single-link non-reparse handle before unlinking (H8-1).
             verify_regular_single_link_handle(tmp_path)
                 .map_err(|e| format!("refused to remove staging entry: {e}"))?;
             std::fs::remove_file(tmp_path)
@@ -2114,17 +2155,32 @@ fn attach_cleanup_error(orig: CoreError, tmp_path: &Path) -> CoreError {
                 " (staging cleanup warning for {}: {cleanup_msg})",
                 tmp_path.display()
             );
-            // Preserve the original CoreError variant (H8-3).
+            // Preserve the original CoreError variant AND never drop cleanup warnings (S2-H8-DBWARN).
             match orig {
                 CoreError::Io { path, source } => CoreError::Io {
                     path,
                     source: std::io::Error::new(source.kind(), format!("{source}{suffix}")),
                 },
+                CoreError::Database(db_err) => match db_err {
+                    rusqlite::Error::SqliteFailure(ffi_err, msg) => {
+                        CoreError::Database(rusqlite::Error::SqliteFailure(
+                            ffi_err,
+                            Some(format!("{}{suffix}", msg.unwrap_or_default())),
+                        ))
+                    }
+                    other => CoreError::Database(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+                        Some(format!("{other}{suffix}")),
+                    )),
+                },
+                CoreError::Serialization(err) => CoreError::Io {
+                    path: tmp_path.display().to_string(),
+                    source: std::io::Error::other(format!("{err}{suffix}")),
+                },
                 CoreError::PathBoundary(msg) => CoreError::PathBoundary(format!("{msg}{suffix}")),
                 CoreError::Validation(msg) => CoreError::Validation(format!("{msg}{suffix}")),
                 CoreError::Conflict(msg) => CoreError::Conflict(format!("{msg}{suffix}")),
                 CoreError::NotFound(msg) => CoreError::NotFound(format!("{msg}{suffix}")),
-                other => other,
             }
         }
     }
@@ -2277,22 +2333,32 @@ where
 {
     let parent = ensure_backup_parent_safe(dest)?;
     let existed_initially = inspect_backup_target_no_reparse(dest)?;
-    let tmp_path = allocate_unique_backup_tmp(&parent, dest)?;
+    let (stage_dir, tmp_path) = allocate_unique_backup_tmp(&parent, dest)?;
 
     if let Err(err) = create_staged(&tmp_path) {
-        // H8-1: If staging failed because an entry ALREADY existed before `VACUUM INTO`,
-        // we did not create it — leave that unrelated entry untouched!
-        if is_sqlite_output_already_exists(&err) {
+        // H8-1 / S2-H8-TOCTOU: Real SQLite `VACUUM INTO` fails with `"output file already exists"`
+        // on a pre-existing SQLite DB and `SQLITE_NOTADB` (`"file is not a database"`) on a
+        // pre-existing non-SQLite file. Never delete an entry we did not create.
+        if is_sqlite_preexisting_target_error(&err) {
+            // `remove_dir` only succeeds if empty, so any pre-existing file inside is preserved.
+            let _ = std::fs::remove_dir(&stage_dir);
             return Err(err);
         }
-        return Err(attach_cleanup_error(err, &tmp_path));
+        let wrapped = attach_cleanup_error(err, &tmp_path);
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(wrapped);
     }
     if let Err(err) = validate_staged(&tmp_path) {
-        return Err(attach_cleanup_error(err, &tmp_path));
+        let wrapped = attach_cleanup_error(err, &tmp_path);
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(wrapped);
     }
     if let Err(err) = publish_staged(&tmp_path, dest, existed_initially) {
-        return Err(attach_cleanup_error(err, &tmp_path));
+        let wrapped = attach_cleanup_error(err, &tmp_path);
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(wrapped);
     }
+    let _ = std::fs::remove_dir(&stage_dir);
     Ok(())
 }
 
@@ -2318,6 +2384,139 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn s2_h8_dbwarn_preserves_cleanup_warning_on_database_and_serialization_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_as_tmp = tmp.path().join("not_a_file_tmp");
+        std::fs::create_dir_all(&dir_as_tmp).unwrap();
+
+        // 1. CoreError::Database(SqliteFailure) preserves variant, FFI code, AND cleanup warning.
+        let ffi_err = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+        let db_orig = CoreError::Database(rusqlite::Error::SqliteFailure(
+            ffi_err,
+            Some("disk full during VACUUM INTO".into()),
+        ));
+        let wrapped_db = attach_cleanup_error(db_orig, &dir_as_tmp);
+        match wrapped_db {
+            CoreError::Database(rusqlite::Error::SqliteFailure(code, Some(msg))) => {
+                assert_eq!(code.code, rusqlite::ffi::ErrorCode::DiskFull);
+                assert!(msg.contains("disk full during VACUUM INTO"));
+                assert!(msg.contains("staging cleanup warning"));
+            }
+            other => panic!("unexpected error variant: {other:?}"),
+        }
+
+        // 2. Non-SqliteFailure CoreError::Database still preserves cleanup warning.
+        let db_other = CoreError::Database(rusqlite::Error::QueryReturnedNoRows);
+        let wrapped_other = attach_cleanup_error(db_other, &dir_as_tmp);
+        assert!(
+            wrapped_other
+                .to_string()
+                .contains("staging cleanup warning")
+        );
+
+        // 3. CoreError::Serialization preserves cleanup warning instead of silently dropping it.
+        let ser_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let wrapped_ser = attach_cleanup_error(CoreError::Serialization(ser_err), &dir_as_tmp);
+        assert!(wrapped_ser.to_string().contains("staging cleanup warning"));
+    }
+
+    #[test]
+    fn s2_h8_toctou_real_sqlite_vacuum_collision_preserves_existing_file_and_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "initial", None)
+            .unwrap();
+        db.backup_to(&bak_path).unwrap();
+
+        // 1. Pre-create a non-SQLite regular file at `staged` and execute REAL SQLite `VACUUM INTO`.
+        let mut collided = None;
+        let err = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                std::fs::write(staged, b"UNRELATED_PREEXISTING_FILE").unwrap();
+                collided = Some(staged.to_path_buf());
+                let escaped = staged.to_string_lossy().replace('\'', "''");
+                db.conn
+                    .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                    .map_err(CoreError::from)
+            },
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        );
+        assert!(
+            err.is_err(),
+            "real SQLite VACUUM INTO must refuse collision"
+        );
+        let err_ref = err.unwrap_err();
+        let p = collided.unwrap();
+        assert_eq!(
+            std::fs::read(&p)
+                .unwrap_or_else(|e| panic!("file vanished after err={err_ref:?}: {e}")),
+            b"UNRELATED_PREEXISTING_FILE",
+            "real SQLite collision must leave unrelated file untouched (err={err_ref:?})"
+        );
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        std::fs::remove_file(&p).unwrap();
+        let _ = std::fs::remove_dir(p.parent().unwrap());
+
+        // 2. Pre-create a valid SQLite file at `staged` and execute REAL SQLite `VACUUM INTO`.
+        let mut collided_db = None;
+        let err2 = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                std::fs::copy(&bak_path, staged).unwrap();
+                collided_db = Some(staged.to_path_buf());
+                let escaped = staged.to_string_lossy().replace('\'', "''");
+                db.conn
+                    .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                    .map_err(CoreError::from)
+            },
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        );
+        assert!(
+            err2.is_err(),
+            "real SQLite VACUUM INTO must refuse existing DB"
+        );
+        let p2 = collided_db.unwrap();
+        assert_eq!(read_task_ids(&p2), vec!["t1"]);
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        std::fs::remove_file(&p2).unwrap();
+        let _ = std::fs::remove_dir(p2.parent().unwrap());
+
+        // 3. Verify handle-based cleanup deletes an owned single-link regular file cleanly.
+        let owned = tmp.path().join("owned_stage.tmp");
+        std::fs::write(&owned, b"staged").unwrap();
+        cleanup_backup_tmp_safely(&owned).unwrap();
+        assert!(!owned.exists());
+    }
+
+    #[test]
+    fn s2_h8_dir_validates_relative_path_and_nested_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "nested", None)
+            .unwrap();
+
+        // 1. Relative path resolves CWD and ancestors without error (no file created).
+        let rel_parent = ensure_backup_parent_safe(Path::new("metadata.bak")).unwrap();
+        assert_eq!(rel_parent, Path::new("."));
+
+        // 2. Nested missing directories are created and re-validated cleanly.
+        let nested_dest = tmp.path().join("lvl1").join("lvl2").join("metadata.bak");
+        db.backup_to(&nested_dest).unwrap();
+        assert_eq!(read_task_ids(&nested_dest), vec!["t1"]);
+        assert_eq!(count_tmp_files(nested_dest.parent().unwrap()), 0);
+
+        // 3. Relative path whose parent is an existing regular file fails validation.
+        let err = ensure_backup_parent_safe(Path::new("Cargo.toml/metadata.bak"));
+        assert!(matches!(err, Err(CoreError::Validation(_))));
     }
 
     #[test]
