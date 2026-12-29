@@ -1,0 +1,112 @@
+name: Build Windows NSIS Preview Artifact
+
+# Manual-only workflow producing UNSIGNED inspection artifacts (NOT a public release).
+# Code signing (Phase 7 M6 / OD-7.2) and approval-gated draft publishing will be added
+# only after the signing provider, HIGH-10, M2-SEC-3 live UAC tests, and VM gates pass.
+on:
+  workflow_dispatch:
+    inputs:
+      run_full_tests:
+        description: "Run full Rust workspace & frontend tests before packaging"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-windows-x64:
+    name: Build & Verify Windows x64 NSIS Installer (Unsigned)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install frontend dependencies (reproducible)
+        run: npm ci
+
+      - name: Rust formatting check
+        if: ${{ inputs.run_full_tests }}
+        run: cargo fmt --all -- --check
+
+      - name: Rust Clippy (warnings denied)
+        if: ${{ inputs.run_full_tests }}
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Rust workspace tests (excludes gated #[ignore] OQ-4.4)
+        if: ${{ inputs.run_full_tests }}
+        run: cargo test --workspace --locked
+
+      - name: Frontend typecheck
+        if: ${{ inputs.run_full_tests }}
+        run: npm run typecheck
+
+      - name: Frontend unit tests
+        if: ${{ inputs.run_full_tests }}
+        run: npm test
+
+      - name: Build Tauri Windows x64 NSIS installer
+        shell: pwsh
+        run: |
+          $logPath = Join-Path $PWD "target\build-windows-nsis.log"
+          New-Item -ItemType Directory -Path (Split-Path $logPath) -Force | Out-Null
+          npm run tauri build -- --bundles nsis 2>&1 | Tee-Object -FilePath $logPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "tauri build failed with exit code $LASTEXITCODE"
+          }
+
+      # Phase 7 M6 (OD-7.2) signing hook placeholder:
+      # When signing provider is approved and configured via protected GitHub Environment:
+      #   1. Sign src-tauri/binaries/localdev-helper-x86_64-pc-windows-msvc.exe (RFC 3161)
+      #   2. Sign target/release/localdev-studio.exe (RFC 3161)
+      #   3. Sign target/release/bundle/nsis/LocalDev Studio_*_x64-setup.exe (RFC 3161)
+      #   4. Verify all three with `signtool verify /pa /v`
+
+      - name: Verify packaged artifacts and generate SHA256SUMS.txt + release-metadata.json
+        shell: pwsh
+        run: ./scripts/verify-release-artifacts.ps1
+
+      - name: Upload unsigned NSIS installer & verification metadata (inspection only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: localdev-studio-windows-x64-unsigned-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            target/release/bundle/nsis/*_x64-setup.exe
+            target/release/bundle/nsis/SHA256SUMS.txt
+            target/release/bundle/nsis/release-metadata.json
+            target/release/nsis/x64/installer.nsi
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-windows-nsis-log-${{ github.sha }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: target/build-windows-nsis.log
