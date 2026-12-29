@@ -21,6 +21,7 @@ pub use backup::{
 };
 pub use elevation::{
     HELPER_EXE_NAME, build_helper_request, invoke_elevated_helper, resolve_helper_executable,
+    validate_helper_response_consistency, validate_launched_helper_handle,
 };
 pub use error::DomainError;
 pub use hosts_diff::{build_hosts_diff_preview, detect_external_conflicts};
@@ -34,8 +35,8 @@ pub use model::{
 pub use pipe::{
     DEFAULT_STUDIO_EXE_NAME, PIPE_BUFFER_BYTES, PIPE_ID_HEX_LEN, PIPE_NAME_PREFIX, PipeClient,
     PipeServer, build_pipe_sddl, expected_studio_executable, generate_pipe_name,
-    normalize_exe_path, query_pipe_dacl_sddl, validate_nonce_uuid_v4, validate_pipe_name,
-    verify_pipe_server_identity,
+    normalize_exe_path, query_pipe_dacl_sddl, validate_expected_server_executable,
+    validate_nonce_uuid_v4, validate_pipe_name, verify_pipe_server_identity,
 };
 pub use resolve::{DomainCheckResult, check_domain_resolution};
 pub use validate::{

@@ -230,3 +230,170 @@ fn pipe_handles_connect_timeout_abort_and_response_timeout() {
     drop(client);
     t.join().unwrap();
 }
+
+#[test]
+fn validate_launched_helper_handle_fails_closed_on_null_or_zero_pid() {
+    use localdev_domains::validate_launched_helper_handle;
+
+    assert!(matches!(
+        validate_launched_helper_handle(true, 1234),
+        Err(DomainError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_launched_helper_handle(true, 0),
+        Err(DomainError::PermissionDenied(_))
+    ));
+    assert!(matches!(
+        validate_launched_helper_handle(false, 0),
+        Err(DomainError::PermissionDenied(_))
+    ));
+    assert_eq!(validate_launched_helper_handle(false, 4242).unwrap(), 4242);
+}
+
+#[test]
+fn validate_expected_server_executable_blocks_missing_dir_and_reparse_parent() {
+    use localdev_domains::validate_expected_server_executable;
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Valid regular file passes.
+    let valid = tmp.path().join("localdev-studio.exe");
+    fs::write(&valid, b"MZ-dummy").unwrap();
+    assert_eq!(validate_expected_server_executable(&valid).unwrap(), valid);
+
+    // 2. Missing executable rejected.
+    let missing = tmp.path().join("missing-studio.exe");
+    assert!(matches!(
+        validate_expected_server_executable(&missing),
+        Err(DomainError::PermissionDenied(_))
+    ));
+
+    // 3. Directory instead of file rejected.
+    let dir_target = tmp.path().join("studio-dir");
+    fs::create_dir_all(&dir_target).unwrap();
+    assert!(matches!(
+        validate_expected_server_executable(&dir_target),
+        Err(DomainError::PermissionDenied(_))
+    ));
+
+    // 4. Executable inside a real Windows junction (reparse-point parent) MUST be rejected
+    //    before any canonicalize() call can resolve it to the target!
+    let real_dir = tmp.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_exe = real_dir.join("localdev-studio.exe");
+    fs::write(&real_exe, b"MZ-target").unwrap();
+    let junc_dir = tmp.path().join("junc");
+    let status = Command::new("cmd.exe")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junc_dir.display().to_string(),
+            &real_dir.display().to_string(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed");
+    let via_junc = junc_dir.join("localdev-studio.exe");
+    let err = validate_expected_server_executable(&via_junc);
+    let _ = fs::remove_dir(&junc_dir);
+    assert!(
+        matches!(err, Err(DomainError::PermissionDenied(_))),
+        "reparse-point parent must be refused before canonicalize(): {err:?}"
+    );
+}
+
+#[test]
+fn validate_helper_response_consistency_checks_all_invariants() {
+    use localdev_domains::{
+        EXIT_DNS_FLUSH_WARN, EXIT_IO_ERROR, EXIT_OK, EXIT_VALIDATION, HelperOperation, HostsEntry,
+        build_helper_request, validate_helper_response_consistency,
+    };
+
+    let prev_sha = "1".repeat(64);
+    let new_sha = "2".repeat(64);
+    let req = build_helper_request(
+        HelperOperation::ApplyManagedHosts,
+        prev_sha.clone(),
+        vec![HostsEntry {
+            ip: "127.0.0.1".into(),
+            domain: "m21.test".into(),
+        }],
+    );
+
+    // Valid EXIT_OK response.
+    let ok_resp = HelperResponse {
+        ok: true,
+        exit_code: EXIT_OK,
+        previous_hosts_sha256: Some(prev_sha.clone()),
+        new_hosts_sha256: Some(new_sha.clone()),
+        entry_count: 1,
+        dns_flushed: true,
+        message: "ok".into(),
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &ok_resp).is_ok());
+
+    // Valid EXIT_DNS_FLUSH_WARN response.
+    let warn_resp = HelperResponse {
+        exit_code: EXIT_DNS_FLUSH_WARN,
+        dns_flushed: false,
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &warn_resp).is_ok());
+
+    // Previous hash mismatch -> rejected.
+    let bad_prev = HelperResponse {
+        previous_hosts_sha256: Some("f".repeat(64)),
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &bad_prev).is_err());
+
+    // Missing new_hosts_sha256 -> rejected.
+    let no_new = HelperResponse {
+        new_hosts_sha256: None,
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &no_new).is_err());
+
+    // Invalid exit code with ok=true -> rejected.
+    let bad_code = HelperResponse {
+        exit_code: EXIT_VALIDATION,
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &bad_code).is_err());
+
+    // Inconsistent dns_flushed flags -> rejected.
+    let bad_dns_ok = HelperResponse {
+        dns_flushed: false,
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &bad_dns_ok).is_err());
+    let bad_dns_warn = HelperResponse {
+        exit_code: EXIT_DNS_FLUSH_WARN,
+        dns_flushed: true,
+        ..ok_resp.clone()
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &bad_dns_warn).is_err());
+
+    // Entry count mismatch -> rejected.
+    assert!(validate_helper_response_consistency(&req, 2, &ok_resp).is_err());
+
+    // ok=false with success exit code -> rejected; ok=false with error exit code -> accepted.
+    let fake_fail = HelperResponse {
+        ok: false,
+        exit_code: EXIT_OK,
+        previous_hosts_sha256: None,
+        new_hosts_sha256: None,
+        entry_count: 0,
+        dns_flushed: false,
+        message: "contradiction".into(),
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &fake_fail).is_err());
+    let real_fail = HelperResponse {
+        exit_code: EXIT_IO_ERROR,
+        ..fake_fail
+    };
+    assert!(validate_helper_response_consistency(&req, 1, &real_fail).is_ok());
+}

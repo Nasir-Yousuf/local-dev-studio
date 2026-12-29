@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
-use crate::apply::MAX_HELPER_RESPONSE_BYTES;
+use crate::apply::{EXIT_DNS_FLUSH_WARN, EXIT_OK, MAX_HELPER_RESPONSE_BYTES};
 use crate::error::DomainError;
 use crate::hosts_parser::compute_bytes_sha256;
 use crate::model::{
@@ -21,7 +21,7 @@ use crate::model::{
     HelperResponse, HostsEntry, MAX_HELPER_REQUEST_BYTES,
 };
 use crate::pipe::{PipeServer, generate_pipe_name};
-use crate::validate::validate_helper_request;
+use crate::validate::{validate_helper_request, validate_sha256_hex};
 
 pub const HELPER_EXE_NAME: &str = "localdev-helper.exe";
 const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -75,6 +75,84 @@ pub fn build_helper_request(
     }
 }
 
+/// Fails closed if `ShellExecuteExW("runas")` succeeded without returning a valid process handle
+/// and non-zero PID (M2-SEC-1). Never proceeds to Named Pipe I/O without client PID verification.
+pub fn validate_launched_helper_handle(
+    handle_is_null: bool,
+    launched_pid: u32,
+) -> Result<u32, DomainError> {
+    if handle_is_null {
+        return Err(DomainError::PermissionDenied(
+            "Windows did not return a process handle for the elevated helper; refusing to communicate over named pipe."
+                .into(),
+        ));
+    }
+    if launched_pid == 0 {
+        return Err(DomainError::PermissionDenied(
+            "Failed to resolve a valid PID for the elevated helper process; refusing to communicate over named pipe."
+                .into(),
+        ));
+    }
+    Ok(launched_pid)
+}
+
+/// Validates that a `HelperResponse` returned over Named Pipe IPC is internally consistent with
+/// the approved `HelperRequest` before reporting success to callers (M2-SEC-4).
+pub fn validate_helper_response_consistency(
+    req: &HelperRequest,
+    expected_entry_count: usize,
+    resp: &HelperResponse,
+) -> Result<(), DomainError> {
+    if resp.ok {
+        if !matches!(resp.exit_code, EXIT_OK | EXIT_DNS_FLUSH_WARN) {
+            return Err(DomainError::InvalidRequest(format!(
+                "Inconsistent helper response: ok=true with unexpected exit code {}.",
+                resp.exit_code
+            )));
+        }
+        if resp.exit_code == EXIT_OK && !resp.dns_flushed {
+            return Err(DomainError::InvalidRequest(
+                "Inconsistent helper response: EXIT_OK reported without dns_flushed=true.".into(),
+            ));
+        }
+        if resp.exit_code == EXIT_DNS_FLUSH_WARN && resp.dns_flushed {
+            return Err(DomainError::InvalidRequest(
+                "Inconsistent helper response: EXIT_DNS_FLUSH_WARN reported with dns_flushed=true."
+                    .into(),
+            ));
+        }
+        let prev = resp.previous_hosts_sha256.as_deref().ok_or_else(|| {
+            DomainError::InvalidRequest(
+                "Inconsistent helper response: ok=true missing previous_hosts_sha256.".into(),
+            )
+        })?;
+        if !prev.eq_ignore_ascii_case(&req.expected_hosts_sha256) {
+            return Err(DomainError::InvalidRequest(
+                "Inconsistent helper response: previous_hosts_sha256 does not match approved request."
+                    .into(),
+            ));
+        }
+        let new_sha = resp.new_hosts_sha256.as_deref().ok_or_else(|| {
+            DomainError::InvalidRequest(
+                "Inconsistent helper response: ok=true missing new_hosts_sha256.".into(),
+            )
+        })?;
+        validate_sha256_hex(new_sha, "new_hosts_sha256")?;
+        if resp.entry_count != expected_entry_count {
+            return Err(DomainError::InvalidRequest(format!(
+                "Inconsistent helper response: entry_count {} does not match expected {expected_entry_count}.",
+                resp.entry_count
+            )));
+        }
+    } else if matches!(resp.exit_code, EXIT_OK | EXIT_DNS_FLUSH_WARN) {
+        return Err(DomainError::InvalidRequest(format!(
+            "Inconsistent helper response: ok=false with success exit code {}.",
+            resp.exit_code
+        )));
+    }
+    Ok(())
+}
+
 /// Launches `localdev-helper.exe` via Windows UAC `ShellExecuteExW("runas")` using **Option B:
 /// Authenticated Local Named Pipe IPC** — zero request files, zero response files, zero
 /// filesystem paths or domain names on command-line arguments!
@@ -83,7 +161,11 @@ pub fn invoke_elevated_helper(
     request: &HelperRequest,
     helper_exe: &Path,
 ) -> Result<HelperResponse, DomainError> {
-    validate_helper_request(request, Utc::now())?;
+    let normalized_entries = validate_helper_request(request, Utc::now())?;
+    let expected_entry_count = match request.operation {
+        HelperOperation::ApplyManagedHosts => normalized_entries.len(),
+        HelperOperation::RemoveManagedHosts => 0,
+    };
     if !helper_exe.is_file() {
         return Err(DomainError::InvalidRequest(format!(
             "Helper executable not found: {}",
@@ -133,18 +215,27 @@ pub fn invoke_elevated_helper(
     }
 
     let h_proc = sei.hProcess;
-    let launched_pid = if !h_proc.is_null() {
+    let raw_pid = if !h_proc.is_null() {
         unsafe { GetProcessId(h_proc) }
     } else {
         0
     };
 
+    // Fail closed if Windows did not provide a valid helper process handle/PID (M2-SEC-1).
+    let launched_pid = match validate_launched_helper_handle(h_proc.is_null(), raw_pid) {
+        Ok(pid) => pid,
+        Err(e) => {
+            drop(server);
+            if !h_proc.is_null() {
+                unsafe { CloseHandle(h_proc) };
+            }
+            return Err(e);
+        }
+    };
+
     let io_result = (|| -> Result<HelperResponse, DomainError> {
         // Wait for the elevated helper to connect, aborting immediately if it exits/crashes first.
         server.accept_client_with_abort(HELPER_CONNECT_TIMEOUT, || {
-            if h_proc.is_null() {
-                return None;
-            }
             let wait = unsafe { WaitForSingleObject(h_proc, 0) };
             if wait == WAIT_OBJECT_0 {
                 let mut code: u32 = 0;
@@ -157,13 +248,11 @@ pub fn invoke_elevated_helper(
         })?;
 
         // Defense-in-depth: confirm connected client PID matches the helper launched by UAC.
-        if launched_pid != 0 {
-            let client_pid = server.client_process_id()?;
-            if client_pid != launched_pid {
-                return Err(DomainError::PermissionDenied(format!(
-                    "Refused unexpected named pipe client PID {client_pid} (expected launched helper PID {launched_pid})."
-                )));
-            }
+        let client_pid = server.client_process_id()?;
+        if client_pid != launched_pid {
+            return Err(DomainError::PermissionDenied(format!(
+                "Refused unexpected named pipe client PID {client_pid} (expected launched helper PID {launched_pid})."
+            )));
         }
 
         server.write_frame(&req_bytes, MAX_HELPER_REQUEST_BYTES, HELPER_WRITE_TIMEOUT)?;
@@ -171,24 +260,23 @@ pub fn invoke_elevated_helper(
         let resp: HelperResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
             DomainError::InvalidRequest(format!("Malformed response from elevated helper: {e}"))
         })?;
+        validate_helper_response_consistency(request, expected_entry_count, &resp)?;
         Ok(resp)
     })();
 
     // Always close the pipe before waiting for final helper exit.
     drop(server);
 
-    if !h_proc.is_null() {
-        let wait = unsafe { WaitForSingleObject(h_proc, HELPER_EXIT_WAIT_MS) };
-        unsafe { CloseHandle(h_proc) };
-        if wait == WAIT_TIMEOUT && io_result.is_ok() {
-            return Err(DomainError::Io {
-                path: helper_exe.display().to_string(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "Elevated helper responded but did not exit within timeout.",
-                ),
-            });
-        }
+    let wait = unsafe { WaitForSingleObject(h_proc, HELPER_EXIT_WAIT_MS) };
+    unsafe { CloseHandle(h_proc) };
+    if wait == WAIT_TIMEOUT && io_result.is_ok() {
+        return Err(DomainError::Io {
+            path: helper_exe.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Elevated helper responded but did not exit within timeout.",
+            ),
+        });
     }
 
     io_result
