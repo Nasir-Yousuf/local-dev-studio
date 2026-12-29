@@ -58,12 +58,24 @@ enum SplitQuoteState {
     JsonEscaped(usize),
 }
 
+/// Returns `true` if `tok` is an exact sensitive CLI flag (`-p` or any entry in
+/// `CLI_SENSITIVE_LONG_FLAGS`, case-insensitive for long flags).
+#[inline]
+fn is_sensitive_cli_flag_token(tok: &[u8]) -> bool {
+    tok == b"-p"
+        || crate::redaction::CLI_SENSITIVE_LONG_FLAGS
+            .iter()
+            .any(|flag| tok.eq_ignore_ascii_case(flag.as_bytes()))
+}
+
 /// Returns the latest unquoted delimiter inside `search_start..search_end` that is safe to split
 /// on without bisecting a quoted/JSON string, an active `key=` / `key:` value, an auth scheme
 /// (`Bearer`/`Basic`/`Digest`/`Token`, including `Authorization:Bearer` and `Authorization=Bearer`),
-/// a URL authority containing `&` (tracked incrementally in **O(n)** — `S3-H10-DOS-AMP`),
-/// a sensitive CLI flag (`-p` or `CLI_SENSITIVE_LONG_FLAGS`), or any registered secret spanning the
-/// split boundary (single `RwLock` acquisition + merged-interval binary search — `S3-H10-SPLIT-AMPLIFY`).
+/// a URL authority containing `&` (`S3-H10-DOS-AMP`), an unquoted CLI password containing `;`/`,`/`&`
+/// (`NEW-3`), or any registered secret spanning the split boundary (`S3-H10-SPLIT-AMPLIFY`).
+///
+/// Strictly **O(n)** with incremental token/whitespace/CLI/URL tracking (zero backward
+/// `trim_ascii_end()` or `rposition()` rescans — `NEW-1`).
 fn find_safe_oversized_split(
     buf: &[u8],
     search_start: usize,
@@ -72,15 +84,27 @@ fn find_safe_oversized_split(
 ) -> Option<usize> {
     let mut quote = SplitQuoteState::None;
     let mut in_url_authority = false;
+    let mut cli_expects_value = false;
+    let mut in_cli_unquoted_value = false;
+
+    // Incremental O(1) tracking replacing `buf[..i].trim_ascii_end()` and `rposition()` (`NEW-1`).
+    let mut last_non_ws_byte: Option<u8> = None;
+    let mut tok_start: usize = 0;
+    let mut tok_end: usize = 0;
+    let mut auth_tok_start: usize = 0;
+    let mut prev_was_ws = true;
+    let mut cur_tok_has_eq = false;
+
     let mut candidates: Vec<usize> = Vec::new();
     let mut i = 0;
+    let limit = search_end.min(buf.len());
 
-    while i < search_end && i < buf.len() {
+    while i < limit {
+        let b = buf[i];
         match quote {
             SplitQuoteState::None => {
-                // Incremental O(1)-per-byte URL authority state tracking (eliminates O(n²) rescan).
+                // Incremental O(1)-per-byte URL authority state tracking.
                 if in_url_authority {
-                    let b = buf[i];
                     if b.is_ascii_whitespace()
                         || matches!(
                             b,
@@ -99,7 +123,7 @@ fn find_safe_oversized_split(
                     {
                         in_url_authority = false;
                     }
-                } else if buf[i] == b':'
+                } else if b == b':'
                     && i > 0
                     && i + 2 < buf.len()
                     && buf[i + 1] == b'/'
@@ -108,101 +132,199 @@ fn find_safe_oversized_split(
                         || matches!(buf[i - 1], b'+' | b'.' | b'-'))
                 {
                     in_url_authority = true;
+                    if prev_was_ws {
+                        tok_start = i;
+                        auth_tok_start = i;
+                        cur_tok_has_eq = false;
+                        prev_was_ws = false;
+                    }
+                    tok_end = i + 3;
+                    last_non_ws_byte = Some(b'/');
                     i += 3;
                     continue;
                 }
 
-                if buf[i] == b'\\' {
+                if b == b'\\' {
                     let run = crate::redaction::count_backslash_run(buf, i);
                     if buf.get(i + run) == Some(&b'"') && matches!(run, 1 | 3 | 7 | 15) {
                         in_url_authority = false;
+                        cli_expects_value = false;
+                        in_cli_unquoted_value = false;
                         quote = SplitQuoteState::JsonEscaped(run);
                         i += run + 1;
                         continue;
                     }
-                    // Skip the entire backslash run (so `\\"` is handled as literal `\\` followed
-                    // by a normal `Double` quote, never desynchronizing into `JsonEscaped`).
+                    if prev_was_ws {
+                        if cli_expects_value {
+                            cli_expects_value = false;
+                            in_cli_unquoted_value = true;
+                        }
+                        tok_start = i;
+                        auth_tok_start = i;
+                        cur_tok_has_eq = false;
+                        prev_was_ws = false;
+                    }
+                    tok_end = i + run;
+                    last_non_ws_byte = Some(b'\\');
                     i += run;
                     continue;
                 }
-                if buf[i] == b'"' {
+                if b == b'"' {
                     in_url_authority = false;
+                    cli_expects_value = false;
+                    in_cli_unquoted_value = false;
                     quote = SplitQuoteState::Double;
                     i += 1;
                     continue;
                 }
-                if buf[i] == b'\'' {
+                if b == b'\'' {
                     in_url_authority = false;
+                    cli_expects_value = false;
+                    in_cli_unquoted_value = false;
                     quote = SplitQuoteState::Single;
                     i += 1;
                     continue;
                 }
-                if i >= search_start
-                    && matches!(buf[i], b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&')
-                {
-                    let prev_slice = buf[..i].trim_ascii_end();
-                    let url_authority_amp = buf[i] == b'&' && in_url_authority;
-                    let prev_tok_start = prev_slice
-                        .iter()
-                        .rposition(|&b| {
-                            b.is_ascii_whitespace()
-                                || matches!(b, b',' | b';' | b'{' | b'[' | b'(' | b'&')
-                        })
-                        .map_or(0, |p| p + 1);
-                    let prev_tok = &prev_slice[prev_tok_start..];
-                    // Handle `Authorization: Bearer`, `Authorization:Bearer`, AND `Authorization=Bearer` (`S3-H10-SPLIT-EQ`).
-                    let auth_tok = prev_tok
-                        .rsplit(|&b| matches!(b, b':' | b'='))
-                        .next()
-                        .unwrap_or(prev_tok);
+
+                let is_split_delim = matches!(b, b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&');
+                let is_ws = b.is_ascii_whitespace();
+                let is_tok_sep = is_ws || matches!(b, b',' | b';' | b'{' | b'[' | b'(' | b'&');
+
+                // Update CLI unquoted-value state before deciding whether `b` is a safe split (`NEW-3`).
+                if is_ws {
+                    if in_cli_unquoted_value {
+                        in_cli_unquoted_value = false;
+                    } else if tok_end > tok_start
+                        && !cur_tok_has_eq
+                        && is_sensitive_cli_flag_token(&buf[tok_start..tok_end])
+                    {
+                        cli_expects_value = true;
+                    }
+                } else if matches!(b, b'}' | b']') {
+                    in_cli_unquoted_value = false;
+                    cli_expects_value = false;
+                }
+
+                if is_split_delim && i >= search_start && !in_cli_unquoted_value {
+                    let prev_tok = &buf[tok_start..tok_end];
+                    let auth_tok = if auth_tok_start <= tok_end {
+                        &buf[auth_tok_start..tok_end]
+                    } else {
+                        prev_tok
+                    };
+                    let url_authority_amp = b == b'&' && in_url_authority;
                     let unsafe_after_tok = url_authority_amp
-                        || prev_slice.ends_with(b"=")
-                        || prev_slice.ends_with(b":")
+                        || cli_expects_value
+                        || matches!(last_non_ws_byte, Some(b'=' | b':'))
                         || prev_tok == b"-p"
                         || auth_tok.eq_ignore_ascii_case(b"bearer")
                         || auth_tok.eq_ignore_ascii_case(b"basic")
                         || auth_tok.eq_ignore_ascii_case(b"digest")
                         || auth_tok.eq_ignore_ascii_case(b"token")
-                        || crate::redaction::CLI_SENSITIVE_LONG_FLAGS
-                            .iter()
-                            .any(|flag| prev_tok.eq_ignore_ascii_case(flag.as_bytes()));
+                        || is_sensitive_cli_flag_token(prev_tok);
                     if !unsafe_after_tok {
                         candidates.push(i);
                     }
                 }
+
+                if is_tok_sep {
+                    if !is_ws && !in_cli_unquoted_value {
+                        // Reset token on structural delimiter (outside active CLI value).
+                        tok_start = i + 1;
+                        tok_end = i + 1;
+                        auth_tok_start = i + 1;
+                        cur_tok_has_eq = false;
+                        last_non_ws_byte = Some(b);
+                    } else if is_ws {
+                        prev_was_ws = true;
+                    } else {
+                        // Inside an unquoted CLI value containing `,`/`;`/`&`.
+                        tok_end = i + 1;
+                        last_non_ws_byte = Some(b);
+                    }
+                } else {
+                    if prev_was_ws {
+                        if cli_expects_value {
+                            cli_expects_value = false;
+                            in_cli_unquoted_value = true;
+                        }
+                        tok_start = i;
+                        auth_tok_start = i;
+                        cur_tok_has_eq = false;
+                        prev_was_ws = false;
+                    }
+                    if b == b'=' {
+                        let cur_tok = &buf[tok_start..tok_end];
+                        if is_sensitive_cli_flag_token(cur_tok) && cur_tok != b"-p" {
+                            in_cli_unquoted_value = true;
+                        }
+                        cur_tok_has_eq = true;
+                        auth_tok_start = i + 1;
+                    } else if b == b':' {
+                        auth_tok_start = i + 1;
+                    } else if tok_end == tok_start + 2
+                        && buf.get(tok_start..tok_end) == Some(b"-p")
+                        && !in_cli_unquoted_value
+                    {
+                        // Attached short `-p<value>` (exact lowercase `-p`; never `-P` port).
+                        in_cli_unquoted_value = true;
+                    }
+                    tok_end = i + 1;
+                    last_non_ws_byte = Some(b);
+                }
                 i += 1;
             }
             SplitQuoteState::Single => {
-                if buf[i] == b'\\' && i + 1 < buf.len() {
+                if b == b'\\' && i + 1 < buf.len() {
                     i += 2;
                     continue;
                 }
-                if buf[i] == b'\'' {
+                if b == b'\'' {
                     quote = SplitQuoteState::None;
+                    prev_was_ws = true;
+                    tok_start = i + 1;
+                    tok_end = i + 1;
+                    auth_tok_start = i + 1;
+                    cur_tok_has_eq = false;
                 }
                 i += 1;
             }
             SplitQuoteState::Double => {
-                if buf[i] == b'\\' && i + 1 < buf.len() {
+                if b == b'\\' && i + 1 < buf.len() {
                     i += 2;
                     continue;
                 }
-                if buf[i] == b'"' {
+                if b == b'"' {
                     quote = SplitQuoteState::None;
+                    prev_was_ws = true;
+                    tok_start = i + 1;
+                    tok_end = i + 1;
+                    auth_tok_start = i + 1;
+                    cur_tok_has_eq = false;
                 }
                 i += 1;
             }
             SplitQuoteState::JsonEscaped(esc_run) => {
-                if buf[i] == b'\\' {
+                if b == b'\\' {
                     let run = crate::redaction::count_backslash_run(buf, i);
                     if buf.get(i + run) == Some(&b'"') {
                         let period = 2 * (esc_run + 1);
                         if run >= esc_run && run % period == esc_run {
                             quote = SplitQuoteState::None;
+                            prev_was_ws = true;
+                            tok_start = i + run + 1;
+                            tok_end = i + run + 1;
+                            auth_tok_start = i + run + 1;
+                            cur_tok_has_eq = false;
                             i += run + 1;
                             continue;
                         } else if run.is_multiple_of(2) {
                             quote = SplitQuoteState::None;
+                            prev_was_ws = true;
+                            tok_start = i + run;
+                            tok_end = i + run;
+                            auth_tok_start = i + run;
+                            cur_tok_has_eq = false;
                             i += run;
                             continue;
                         }
@@ -212,8 +334,13 @@ fn find_safe_oversized_split(
                     i += run;
                     continue;
                 }
-                if buf[i] == b'"' {
+                if b == b'"' {
                     quote = SplitQuoteState::None;
+                    prev_was_ws = true;
+                    tok_start = i + 1;
+                    tok_end = i + 1;
+                    auth_tok_start = i + 1;
+                    cur_tok_has_eq = false;
                 }
                 i += 1;
             }
@@ -1341,5 +1468,95 @@ mod tests {
         let nested = tmp.path().join("safe_nested").join("logs");
         ensure_logs_dir_safe(&nested).unwrap();
         assert!(nested.is_dir());
+    }
+
+    #[test]
+    fn m036_new1_whitespace_flood_linear_and_new3_cli_unquoted_delimiters() {
+        let redactor = SecretRedactor::new();
+
+        // NEW-1: Contiguous space/tab floods MUST complete strictly linearly (zero trim_ascii_end O(n²)).
+        let t0 = std::time::Instant::now();
+        for case in [
+            format!("a{}", " ".repeat(64_000)),
+            format!("password={}", " ".repeat(64_000)),
+            format!("a{}", " \t".repeat(32_000)),
+        ] {
+            let _ = find_safe_oversized_split(
+                case.as_bytes(),
+                case.len() / 4,
+                case.len().saturating_sub(4096),
+                &redactor,
+            );
+        }
+        assert!(
+            t0.elapsed().as_secs_f64() < 1.0,
+            "NEW-1 whitespace flood took {:?}",
+            t0.elapsed()
+        );
+        // `password=` followed by 64 KiB of spaces MUST return None (fail closed).
+        let pw_spaces = format!("password={}", " ".repeat(64_000));
+        assert_eq!(
+            find_safe_oversized_split(
+                pw_spaces.as_bytes(),
+                pw_spaces.len() / 4,
+                pw_spaces.len().saturating_sub(4096),
+                &redactor
+            ),
+            None
+        );
+
+        // NEW-3: Unquoted CLI passwords containing `;`, `,`, `&` MUST NOT split on >64 KiB lines.
+        let secret = "SYNTHETIC_TEST_SECRET_123";
+        for cli in [
+            format!("mysql --password=ab;cd{secret}"),
+            format!("mysql --password=ab,cd{secret}"),
+            format!("mysql --password=ab&cd{secret}"),
+            format!("mysql --password ab;cd{secret}"),
+            format!("mysql -pab;cd{secret}"),
+            format!("mysql -p ab;cd{secret}"),
+        ] {
+            // Direct boundary check: `;`, `,`, or `&` inside CLI value MUST NOT be chosen.
+            let direct = format!("{} {cli} tail", "ok ".repeat(100));
+            let delim_pos = direct
+                .find([';', ',', '&'])
+                .expect("cli fixture must contain delimiter");
+            assert_ne!(
+                find_safe_oversized_split(
+                    direct.as_bytes(),
+                    delim_pos - 1,
+                    delim_pos + 1,
+                    &redactor
+                ),
+                Some(delim_pos),
+                "NEW-3 chose delimiter inside unquoted CLI password: {cli}"
+            );
+
+            // End-to-end streaming check through real RedactingWriter (>64 KiB line).
+            let pad = "ok ".repeat(20_500); // ~61,500 bytes
+            let line = format!("{pad}{cli} tail {}\n", "z".repeat(6_000));
+            assert!(line.len() > REDACTING_WRITER_MAX_BUF);
+            let mut sink = Vec::new();
+            {
+                let mut writer = RedactingWriter::new(&mut sink, redactor.clone());
+                for chunk in line.as_bytes().chunks(4096) {
+                    writer.write_all(chunk).unwrap();
+                }
+                writer.finish().unwrap();
+            }
+            let out = String::from_utf8(sink).unwrap();
+            assert!(
+                !out.contains(secret) && !out.contains("cdSYNTHETIC"),
+                "NEW-3 leaked CLI suffix for {cli:?}: tail={:?}",
+                &out[out.len().saturating_sub(120)..]
+            );
+            assert!(out.contains("tail"));
+        }
+        // Uppercase `-P` port flag must NOT trigger unquoted password mode.
+        let port_line = format!("{} mysql -P 3306;ok next", "x ".repeat(100));
+        let semi = port_line.find(';').unwrap();
+        assert_eq!(
+            find_safe_oversized_split(port_line.as_bytes(), semi - 2, semi + 1, &redactor),
+            Some(semi)
+        );
     }
 }
