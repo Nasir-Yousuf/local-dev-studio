@@ -16,7 +16,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use localdev_win::{ProcessIdentity, capture_process_identity, current_user_sid_string};
+use localdev_win::{
+    ProcessIdentity, capture_process_identity, current_user_sid_string, ensure_not_reparse_point,
+};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
@@ -123,7 +125,39 @@ pub fn normalize_exe_path(path: &Path) -> String {
     stripped.replace('/', "\\").to_ascii_lowercase()
 }
 
-/// Resolves the expected sibling `localdev-studio.exe` beside the running `localdev-helper.exe`.
+/// Validates the expected sibling server executable path **before** any `canonicalize()` call
+/// (M2-SEC-2): rejects missing files, non-files, and symlink/reparse-point executables or parents.
+pub fn validate_expected_server_executable(candidate: &Path) -> Result<PathBuf, DomainError> {
+    if let Some(parent) = candidate.parent()
+        && parent.symlink_metadata().is_ok()
+    {
+        ensure_not_reparse_point(parent).map_err(|e| {
+            DomainError::PermissionDenied(format!(
+                "Refused symlink/reparse point in expected server directory: {e}"
+            ))
+        })?;
+    }
+    let meta = std::fs::symlink_metadata(candidate).map_err(|e| {
+        DomainError::PermissionDenied(format!(
+            "Expected server executable '{}' is missing or inaccessible: {e}",
+            candidate.display()
+        ))
+    })?;
+    ensure_not_reparse_point(candidate).map_err(|e| {
+        DomainError::PermissionDenied(format!(
+            "Refused symlink/reparse-point expected server executable: {e}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(DomainError::PermissionDenied(format!(
+            "Expected server executable '{}' is not a regular file.",
+            candidate.display()
+        )));
+    }
+    Ok(candidate.to_path_buf())
+}
+
+/// Resolves and validates the expected sibling `localdev-studio.exe` beside `localdev-helper.exe`.
 pub fn expected_studio_executable() -> Result<PathBuf, DomainError> {
     let current = std::env::current_exe().map_err(|source| DomainError::Io {
         path: "current_exe".into(),
@@ -132,7 +166,7 @@ pub fn expected_studio_executable() -> Result<PathBuf, DomainError> {
     let dir = current.parent().ok_or_else(|| {
         DomainError::InvalidRequest("Cannot resolve helper executable directory.".into())
     })?;
-    Ok(dir.join(DEFAULT_STUDIO_EXE_NAME))
+    validate_expected_server_executable(&dir.join(DEFAULT_STUDIO_EXE_NAME))
 }
 
 fn create_manual_event() -> Result<HANDLE, DomainError> {
@@ -725,7 +759,8 @@ pub unsafe fn verify_pipe_server_identity(
             "Failed to capture pipe server process identity (PID {server_pid}): {e}"
         ))
     })?;
-    let expected_norm = normalize_exe_path(expected_server_exe);
+    let validated_expected = validate_expected_server_executable(expected_server_exe)?;
+    let expected_norm = normalize_exe_path(&validated_expected);
     let actual_norm = normalize_exe_path(Path::new(&identity.executable_path));
     if actual_norm != expected_norm {
         return Err(DomainError::PermissionDenied(format!(
