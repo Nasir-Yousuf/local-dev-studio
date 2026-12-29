@@ -89,19 +89,28 @@ fn read_identity_from_handle(handle: HANDLE, pid: u32) -> Result<ProcessIdentity
         });
     }
 
-    let mut buf = vec![0u16; 1024];
-    let mut len: u32 = buf.len() as u32;
-    let ok_path = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
-    if ok_path == 0 || len == 0 {
+    // Dynamic growable buffer so long Unicode executable paths (> 1024 UTF-16 chars) succeed.
+    let mut cap: usize = 1024;
+    let executable_path = loop {
+        let mut buf = vec![0u16; cap];
+        let mut len: u32 = buf.len() as u32;
+        let ok_path = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        if ok_path != 0 && len > 0 {
+            break OsString::from_wide(&buf[..len as usize])
+                .to_string_lossy()
+                .into_owned();
+        }
+        let err = std::io::Error::last_os_error();
+        // ERROR_INSUFFICIENT_BUFFER (122) -> double capacity up to 32768.
+        if err.raw_os_error() == Some(122) && cap < 32_768 {
+            cap = (cap * 2).min(32_768);
+            continue;
+        }
         return Err(CoreError::Io {
             path: format!("PID {pid} (QueryFullProcessImageNameW)"),
-            source: std::io::Error::last_os_error(),
+            source: err,
         });
-    }
-
-    let executable_path = OsString::from_wide(&buf[..len as usize])
-        .to_string_lossy()
-        .into_owned();
+    };
 
     Ok(ProcessIdentity {
         pid,

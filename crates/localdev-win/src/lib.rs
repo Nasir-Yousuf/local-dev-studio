@@ -17,4 +17,7 @@ pub use process::{
     CREATE_NO_WINDOW, JobObject, ProcessIdentity, capture_process_identity, is_pid_alive,
     signal_named_event, terminate_verified_process, verify_process_identity,
 };
-pub use secure_file::{SecureTempFile, cleanup_stale_secure_files, ensure_not_reparse_point};
+pub use secure_file::{
+    SecureTempFile, cleanup_stale_secure_files, current_user_sid_string, ensure_not_reparse_point,
+    windows_system32_dir,
+};

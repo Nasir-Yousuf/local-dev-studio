@@ -30,8 +30,8 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
-/// Resolves the current Windows user SID string (e.g. `S-1-5-21-...`) for strict owner-only DACLs.
-fn current_user_sid_string() -> Result<String, CoreError> {
+/// Resolves the current Windows user SID string (e.g. `S-1-5-21-...`) for strict protected DACLs.
+pub fn current_user_sid_string() -> Result<String, CoreError> {
     let mut token = std::ptr::null_mut();
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     if ok == 0 {
@@ -90,6 +90,37 @@ fn current_user_sid_string() -> Result<String, CoreError> {
         LocalFree(sid_str_ptr.cast());
         Ok(result)
     }
+}
+
+/// Resolves the authoritative Windows `System32` directory via `GetSystemDirectoryW`
+/// instead of trusting mutable `%SystemRoot%` / `%WINDIR%` environment variables.
+pub fn windows_system32_dir() -> Result<PathBuf, CoreError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = vec![0u16; 260];
+    let needed = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if needed == 0 {
+        return Err(CoreError::Io {
+            path: "GetSystemDirectoryW".into(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let len = if (needed as usize) >= buf.len() {
+        buf.resize((needed as usize) + 1, 0);
+        let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+        if n == 0 || (n as usize) >= buf.len() {
+            return Err(CoreError::Io {
+                path: "GetSystemDirectoryW(resize)".into(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        n as usize
+    } else {
+        needed as usize
+    };
+    Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
 /// Checks that `path` is NOT a Windows reparse point (symlink or junction).
