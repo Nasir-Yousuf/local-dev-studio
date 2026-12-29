@@ -13,7 +13,8 @@ pub use apply::{
     EXIT_CONCURRENT_MOD, EXIT_CONFLICT, EXIT_DNS_FLUSH_WARN, EXIT_IO_ERROR, EXIT_MALFORMED_MARKERS,
     EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_UNAUTHORIZED_SERVER, EXIT_VALIDATION,
     MAX_HELPER_RESPONSE_BYTES, SIBLING_BACKUP_NAME, apply_hosts_bytes_to_target,
-    error_to_exit_code, system_hosts_path, verify_helper_request_bytes,
+    error_to_exit_code, read_regular_no_reparse_file, restore_hosts_from_backup, system_hosts_path,
+    validate_regular_no_reparse_entry, verify_helper_request_bytes, write_sibling_backup_atomic,
 };
 pub use backup::{
     HOSTS_BACKUP_KIND, HOSTS_BACKUP_TARGET_ID, backup_hosts_snapshot, list_hosts_backups,
