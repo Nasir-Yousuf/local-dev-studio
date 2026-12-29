@@ -363,12 +363,7 @@ fn redact_url_userinfo(input: &str) -> String {
 /// - Closing quote: `run % (2 * (R + 1)) == R`
 /// - Escaped inner quote: `run % (2 * (R + 1)) == 2 * R + 1`
 /// - Shallower outer boundary quote: anything else (`run < R` or even) -> stops without crossing boundary.
-fn scan_quoted_value_run(
-    input: &str,
-    start: usize,
-    quote: u8,
-    escape_run: usize,
-) -> (usize, bool) {
+fn scan_quoted_value_run(input: &str, start: usize, quote: u8, escape_run: usize) -> (usize, bool) {
     let bytes = input.as_bytes();
     let mut i = start;
     while i < bytes.len() {
@@ -599,7 +594,10 @@ fn skip_post_separator_ws(bytes: &[u8], mut pos: usize, quoted_key: bool) -> usi
             while look < bytes.len() && bytes[look].is_ascii_whitespace() {
                 look += 1;
             }
-            let indented = look > pos && bytes.get(look.saturating_sub(1)).is_some_and(|&b| is_horiz_ws(b));
+            let indented = look > pos
+                && bytes
+                    .get(look.saturating_sub(1))
+                    .is_some_and(|&b| is_horiz_ws(b));
             let starts_quote = look < bytes.len()
                 && (bytes[look] == b'"'
                     || bytes[look] == b'\''
@@ -627,32 +625,32 @@ fn redact_key_value_and_json_depth(input: &str, depth: usize) -> String {
 
     while i < bytes.len() {
         // Detect optional opening quote: JSON-escaped (`\"`, `\\\"`, `\\\\\\\"`), `"`, or `'`.
-        let (key_start, quote_kind, esc_run): (usize, u8, usize) =
-            if let Some(run) = match_escaped_quote(bytes, i)
-                && i + run + 1 < bytes.len()
-                && is_key_char(bytes[i + run + 1])
-            {
-                (i + run + 1, b'E', run)
-            } else if (bytes[i] == b'"' || bytes[i] == b'\'')
-                && i + 1 < bytes.len()
-                && is_key_char(bytes[i + 1])
-            {
-                (i + 1, bytes[i], 0)
-            } else if is_key_char(bytes[i]) {
-                let boundary_ok = i == 0 || !is_key_char(bytes[i - 1]);
-                if !boundary_ok {
-                    let ch = input[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                    continue;
-                }
-                (i, 0, 0)
-            } else {
+        let (key_start, quote_kind, esc_run): (usize, u8, usize) = if let Some(run) =
+            match_escaped_quote(bytes, i)
+            && i + run + 1 < bytes.len()
+            && is_key_char(bytes[i + run + 1])
+        {
+            (i + run + 1, b'E', run)
+        } else if (bytes[i] == b'"' || bytes[i] == b'\'')
+            && i + 1 < bytes.len()
+            && is_key_char(bytes[i + 1])
+        {
+            (i + 1, bytes[i], 0)
+        } else if is_key_char(bytes[i]) {
+            let boundary_ok = i == 0 || !is_key_char(bytes[i - 1]);
+            if !boundary_ok {
                 let ch = input[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
                 continue;
-            };
+            }
+            (i, 0, 0)
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        };
 
         let mut key_end = key_start;
         while key_end < bytes.len() && is_key_char(bytes[key_end]) {
@@ -838,7 +836,9 @@ fn looks_like_basic_credential(tok: &str) -> bool {
         return false;
     }
     tok.bytes().any(|b| {
-        b.is_ascii_digit() || b.is_ascii_uppercase() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+        b.is_ascii_digit()
+            || b.is_ascii_uppercase()
+            || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
     })
 }
 
@@ -1153,9 +1153,8 @@ mod tests {
         let out1 = r.redact(&nested_arr);
         assert!(!out1.contains(S), "nested array leaked: {out1}");
 
-        let obj_plus_digest = format!(
-            r#"{{"Authorization":[{{"token":"{S}_1"}},"Digest {S}_2"]}}"#
-        );
+        let obj_plus_digest =
+            format!(r#"{{"Authorization":[{{"token":"{S}_1"}},"Digest {S}_2"]}}"#);
         let out2 = r.redact(&obj_plus_digest);
         assert!(!out2.contains(S), "obj+Digest array leaked: {out2}");
 
@@ -1168,14 +1167,13 @@ mod tests {
         let double_enc = serde_json::to_string(&inner).unwrap();
         let triple_enc = serde_json::to_string(&double_enc).unwrap();
         let out4 = r.redact(&triple_enc);
-        assert!(!out4.contains(S), "triple-encoded JSON leaked: {triple_enc} -> {out4}");
+        assert!(
+            !out4.contains(S),
+            "triple-encoded JSON leaked: {triple_enc} -> {out4}"
+        );
 
         // Deeply nested JSON hits explicit depth bound safely (no stack overflow).
-        let deep = format!(
-            "{}password=\"{S}\"{}",
-            "[".repeat(80),
-            "]".repeat(80)
-        );
+        let deep = format!("{}password=\"{S}\"{}", "[".repeat(80), "]".repeat(80));
         let out5 = r.redact(&format!(r#"{{"password":{deep}}}"#));
         assert!(!out5.contains(S), "deeply nested JSON leaked: {out5}");
         assert!(out5.contains(REDACTED_DEPTH_LIMIT_MARKER));
@@ -1209,10 +1207,7 @@ mod tests {
             r.redact("mysql.exe -P 3306 -u root --host=127.0.0.1"),
             "mysql.exe -P 3306 -u root --host=127.0.0.1"
         );
-        assert_eq!(
-            r.redact("mysql.exe -p -u root"),
-            "mysql.exe -p -u root"
-        );
+        assert_eq!(r.redact("mysql.exe -p -u root"), "mysql.exe -p -u root");
     }
 
     #[test]
@@ -1221,7 +1216,10 @@ mod tests {
         let line = format!(r#"{{"msg":"{{\"x\":\"Bearer {S}\"}}"}}"#);
         let out = r.redact(&line);
         assert!(!out.contains(S), "leaked Bearer secret: {out}");
-        assert!(out.contains(r#"Bearer [REDACTED]\""#), "corrupted quote: {out}");
+        assert!(
+            out.contains(r#"Bearer [REDACTED]\""#),
+            "corrupted quote: {out}"
+        );
     }
 
     #[test]
@@ -1289,7 +1287,8 @@ mod tests {
     #[test]
     fn high10_redacts_whitespace_variants_and_multiple_secrets() {
         let r = SecretRedactor::new();
-        let line = format!("DB_PASSWORD=\t{S}_1\tAPI_KEY: \t{S}_2\r\nAuthorization:\tBearer\t{S}_3");
+        let line =
+            format!("DB_PASSWORD=\t{S}_1\tAPI_KEY: \t{S}_2\r\nAuthorization:\tBearer\t{S}_3");
         let out = r.redact(&line);
         assert!(!out.contains(S), "leaked whitespace variant: {out}");
     }

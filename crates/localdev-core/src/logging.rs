@@ -196,8 +196,7 @@ impl<W: Write> RedactingWriter<W> {
         // Transition state BEFORE writing so an inner I/O error can never expose buffered bytes.
         self.pending.clear();
         self.discarding_oversized_line = true;
-        self.inner
-            .write_all(REDACTED_OVERSIZED_SEGMENT.as_bytes())
+        self.inner.write_all(REDACTED_OVERSIZED_SEGMENT.as_bytes())
     }
 
     fn drain_complete_lines(&mut self) -> io::Result<()> {
@@ -667,7 +666,9 @@ mod tests {
                 .unwrap();
             // Second oversized segment finalized without newline.
             writer
-                .write_all(format!("token={}", "B".repeat(REDACTING_WRITER_MAX_BUF + 32)).as_bytes())
+                .write_all(
+                    format!("token={}", "B".repeat(REDACTING_WRITER_MAX_BUF + 32)).as_bytes(),
+                )
                 .unwrap();
             writer.write_all(secret.as_bytes()).unwrap();
             writer.flush().unwrap();
