@@ -668,6 +668,18 @@ impl MetadataDb {
         self.current_schema_version()
     }
 
+    pub fn has_saved_settings(&self) -> Result<bool, CoreError> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM settings WHERE key = ?1 LIMIT 1",
+                params![SETTINGS_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
+
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         let raw: Option<String> = self
             .conn

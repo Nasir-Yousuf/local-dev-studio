@@ -4,10 +4,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::paths::{
-    DEFAULT_DATA_ROOT, default_metadata_dir, is_protected_system_path, is_reparse_point,
-    is_within_normalized, resolve_candidate_path,
-};
+use crate::paths::{DEFAULT_DATA_ROOT, validate_data_root_path};
 
 pub const DEFAULT_APACHE_PORT: u16 = 80;
 pub const SUGGESTED_ALT_APACHE_PORT: u16 = 8080;
@@ -52,6 +49,8 @@ pub struct AppSettings {
     pub default_mysql_runtime_id: Option<String>,
     #[serde(default)]
     pub active_mysql_instance_id: Option<String>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -73,6 +72,7 @@ impl Default for AppSettings {
             apache_document_root: None,
             default_mysql_runtime_id: None,
             active_mysql_instance_id: None,
+            onboarding_completed: false,
         }
     }
 }
@@ -81,47 +81,7 @@ impl AppSettings {
     /// Validates user-supplied settings before persisting.
     /// Does not silently modify ports — callers must confirm conflicts explicitly (OQ-5).
     pub fn validate(&self) -> Result<(), CoreError> {
-        if self.data_root.trim().is_empty()
-            || self.data_root.contains('\0')
-            || self.data_root.contains('\r')
-            || self.data_root.contains('\n')
-        {
-            return Err(CoreError::Validation(
-                "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
-            ));
-        }
-        let data_root_path = PathBuf::from(&self.data_root);
-        if !data_root_path.is_absolute() {
-            return Err(CoreError::Validation(
-                "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
-            ));
-        }
-        let resolved_root = resolve_candidate_path(&data_root_path).map_err(|_| {
-            CoreError::Validation(
-                "Data root cannot contain parent traversal ('..'), invalid characters, or dangling symlinks.".into(),
-            )
-        })?;
-        if is_protected_system_path(&resolved_root) {
-            return Err(CoreError::Validation(format!(
-                "Data root cannot be a drive root or protected Windows system directory ({}).",
-                resolved_root.display()
-            )));
-        }
-        if let Some(meta_dir) = default_metadata_dir()
-            && is_within_normalized(&resolved_root, &meta_dir)
-        {
-            return Err(CoreError::Validation(
-                "Data root cannot reside inside the LocalDev Studio AppData metadata directory."
-                    .into(),
-            ));
-        }
-        if data_root_path.symlink_metadata().is_ok()
-            && is_reparse_point(&data_root_path).unwrap_or(true)
-        {
-            return Err(CoreError::Validation(
-                "Data root cannot be a symlink or Windows reparse point.".into(),
-            ));
-        }
+        validate_data_root_path(&PathBuf::from(&self.data_root))?;
 
         self.bind_address.parse::<IpAddr>().map_err(|_| {
             CoreError::Validation(format!(
@@ -170,6 +130,7 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::default_metadata_dir;
 
     #[test]
     fn default_settings_are_safe_and_valid() {
@@ -254,5 +215,23 @@ mod tests {
         let raw = r#"{"data_root":"C:\\LocalDev","unexpected":true}"#;
         let parsed: Result<AppSettings, _> = serde_json::from_str(raw);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn deserializes_legacy_settings_without_onboarding_flag() {
+        let raw = r#"{
+            "data_root":"C:\\LocalDev",
+            "bind_address":"127.0.0.1",
+            "apache_port":80,
+            "mysql_port":3306,
+            "graceful_mysql_timeout_secs":60,
+            "auto_start_apache":false,
+            "auto_start_mysql":false,
+            "theme":"system",
+            "default_php_runtime_id":null
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(raw).unwrap();
+        assert!(!parsed.onboarding_completed);
+        assert!(parsed.validate().is_ok());
     }
 }

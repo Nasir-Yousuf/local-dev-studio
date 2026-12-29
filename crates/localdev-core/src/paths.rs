@@ -7,6 +7,10 @@ use crate::error::CoreError;
 pub const DEFAULT_DATA_ROOT: &str = r"C:\LocalDev";
 pub const APP_METADATA_FOLDER: &str = "LocalDevStudio";
 pub const METADATA_DB_FILENAME: &str = "metadata.sqlite";
+pub const DATA_ROOT_MARKER_FILENAME: &str = ".localdev-root.json";
+pub const DATA_ROOT_MARKER_SCHEMA_VERSION: u32 = 1;
+/// Subdirectories that indicate an existing LocalDev Studio Data Root layout on disk.
+const KNOWN_LAYOUT_SUBDIRS: &[&str] = &["runtimes", "data", "config", "projects", "backups"];
 /// Internal LocalDev Studio subdirectories that must never be used as web roots or project targets.
 pub const PROTECTED_DATA_SUBDIRS: &[&str] =
     &["data", "config", "backups", "logs", "cache", "runtimes"];
@@ -279,6 +283,261 @@ pub struct PathWarnings {
     pub in_program_files: bool,
 }
 
+/// Ownership and discovery marker persisted at `<DataRoot>\.localdev-root.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataRootMarker {
+    pub schema: u32,
+    pub root_id: String,
+    pub created_at: String,
+    pub app_version: String,
+}
+
+impl DataRootMarker {
+    pub fn new(app_version: impl Into<String>, root_id: impl Into<String>) -> Self {
+        Self {
+            schema: DATA_ROOT_MARKER_SCHEMA_VERSION,
+            root_id: root_id.into(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            app_version: app_version.into(),
+        }
+    }
+}
+
+/// Read-only inspection result for a candidate or configured Data Root path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataRootInspection {
+    pub path: String,
+    pub exists: bool,
+    pub is_directory: bool,
+    pub has_marker: bool,
+    pub marker: Option<DataRootMarker>,
+    pub marker_error: Option<String>,
+    pub has_existing_layout: bool,
+    pub detected_subdirs: Vec<String>,
+    pub warnings: PathWarnings,
+    pub valid: bool,
+    pub validation_error: Option<String>,
+}
+
+/// Validates that `data_root` is safe to use as a LocalDev Studio Data Root.
+/// Never creates or modifies directories.
+pub fn validate_data_root_path(data_root: &Path) -> Result<PathBuf, CoreError> {
+    let raw = data_root.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(CoreError::Validation(
+            "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
+        ));
+    }
+    if !data_root.is_absolute() {
+        return Err(CoreError::Validation(
+            "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
+        ));
+    }
+    let resolved_root = resolve_candidate_path(data_root).map_err(|_| {
+        CoreError::Validation(
+            "Data root cannot contain parent traversal ('..'), invalid characters, or dangling symlinks.".into(),
+        )
+    })?;
+    if is_protected_system_path(&resolved_root) {
+        return Err(CoreError::Validation(format!(
+            "Data root cannot be a drive root or protected Windows system directory ({}).",
+            resolved_root.display()
+        )));
+    }
+    if let Some(meta_dir) = default_metadata_dir()
+        && is_within_normalized(&resolved_root, &meta_dir)
+    {
+        return Err(CoreError::Validation(
+            "Data root cannot reside inside the LocalDev Studio AppData metadata directory.".into(),
+        ));
+    }
+    if data_root.symlink_metadata().is_ok() && is_reparse_point(data_root).unwrap_or(true) {
+        return Err(CoreError::Validation(
+            "Data root cannot be a symlink or Windows reparse point.".into(),
+        ));
+    }
+    Ok(resolved_root)
+}
+
+/// Reads `<DataRoot>\.localdev-root.json` strictly without following reparse points.
+/// Returns `Ok(None)` when the marker file does not exist.
+pub fn read_data_root_marker(data_root: &Path) -> Result<Option<DataRootMarker>, CoreError> {
+    let marker_path = data_root.join(DATA_ROOT_MARKER_FILENAME);
+    let meta = match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: marker_path.display().to_string(),
+                source,
+            });
+        }
+    };
+    if is_reparse_point(&marker_path)? {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused symlink or reparse point marker file: {}",
+            marker_path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(CoreError::Validation(format!(
+            "Data root marker path exists but is not a regular file: {}",
+            marker_path.display()
+        )));
+    }
+    let raw = std::fs::read_to_string(&marker_path).map_err(|source| CoreError::Io {
+        path: marker_path.display().to_string(),
+        source,
+    })?;
+    let marker: DataRootMarker = serde_json::from_str(&raw).map_err(|e| {
+        CoreError::Validation(format!(
+            "Corrupt {DATA_ROOT_MARKER_FILENAME} at {}: {e}",
+            marker_path.display()
+        ))
+    })?;
+    if marker.schema != DATA_ROOT_MARKER_SCHEMA_VERSION {
+        return Err(CoreError::Validation(format!(
+            "Unsupported {DATA_ROOT_MARKER_FILENAME} schema {} (expected {DATA_ROOT_MARKER_SCHEMA_VERSION}).",
+            marker.schema
+        )));
+    }
+    if marker.root_id.trim().is_empty() {
+        return Err(CoreError::Validation(format!(
+            "Invalid {DATA_ROOT_MARKER_FILENAME}: root_id is empty."
+        )));
+    }
+    Ok(Some(marker))
+}
+
+/// Ensures `<DataRoot>\.localdev-root.json` exists without ever overwriting an existing marker.
+///
+/// - If a valid marker already exists, returns it unchanged.
+/// - If an existing marker is corrupt, unsupported, or a reparse point, returns an error rather
+///   than overwriting it.
+/// - Otherwise writes a new marker atomically via a sibling temp file + rename.
+pub fn write_data_root_marker(
+    data_root: &Path,
+    app_version: &str,
+    root_id: &str,
+) -> Result<DataRootMarker, CoreError> {
+    let resolved = validate_data_root_path(data_root)?;
+    if !resolved.is_dir() {
+        return Err(CoreError::Validation(format!(
+            "Data root directory does not exist: {}",
+            resolved.display()
+        )));
+    }
+    if let Some(existing) = read_data_root_marker(&resolved)? {
+        return Ok(existing);
+    }
+
+    let marker = DataRootMarker::new(app_version, root_id);
+    let json = serde_json::to_string_pretty(&marker)?;
+    let marker_path = resolved.join(DATA_ROOT_MARKER_FILENAME);
+    let tmp_name = format!(
+        ".localdev-root.tmp-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    );
+    let tmp_path = resolved.join(tmp_name);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| CoreError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            })?;
+        if let Err(source) = f.write_all(json.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(CoreError::Io {
+                path: tmp_path.display().to_string(),
+                source,
+            });
+        }
+    }
+    if let Err(source) = std::fs::rename(&tmp_path, &marker_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::Io {
+            path: marker_path.display().to_string(),
+            source,
+        });
+    }
+    Ok(marker)
+}
+
+/// Performs a strictly read-only inspection of a candidate or configured Data Root path.
+/// Never creates, modifies, or deletes any files or directories.
+pub fn inspect_data_root(data_root: &Path) -> DataRootInspection {
+    let warnings = StoragePaths::inspect_path_warnings(data_root);
+    let validation = validate_data_root_path(data_root);
+    let (valid, validation_error) = match &validation {
+        Ok(_) => (true, None),
+        Err(e) => (false, Some(e.to_string())),
+    };
+
+    let sym_meta = std::fs::symlink_metadata(data_root).ok();
+    let exists = sym_meta.is_some();
+    let is_directory = sym_meta.as_ref().is_some_and(|m| m.is_dir())
+        && !is_reparse_point(data_root).unwrap_or(false);
+
+    let mut detected_subdirs = Vec::new();
+    let mut marker = None;
+    let mut marker_error = None;
+    let mut has_marker = false;
+
+    if is_directory {
+        for sub in KNOWN_LAYOUT_SUBDIRS {
+            if data_root.join(sub).is_dir() {
+                detected_subdirs.push((*sub).to_string());
+            }
+        }
+        match read_data_root_marker(data_root) {
+            Ok(Some(m)) => {
+                has_marker = true;
+                marker = Some(m);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                has_marker = true;
+                marker_error = Some(e.to_string());
+            }
+        }
+    } else if exists && !is_directory && validation_error.is_none() {
+        return DataRootInspection {
+            path: data_root.display().to_string(),
+            exists,
+            is_directory: false,
+            has_marker: false,
+            marker: None,
+            marker_error: None,
+            has_existing_layout: false,
+            detected_subdirs,
+            warnings,
+            valid: false,
+            validation_error: Some("Selected path exists but is not a directory.".into()),
+        };
+    }
+
+    let has_existing_layout = !detected_subdirs.is_empty();
+
+    DataRootInspection {
+        path: data_root.display().to_string(),
+        exists,
+        is_directory,
+        has_marker,
+        marker,
+        marker_error,
+        has_existing_layout,
+        detected_subdirs,
+        warnings,
+        valid,
+        validation_error,
+    }
+}
+
 /// Manages strictly separated storage locations for LocalDev Studio.
 ///
 /// - `metadata_dir`: replaceable app metadata (`%LOCALAPPDATA%\LocalDevStudio\`)
@@ -451,6 +710,15 @@ impl StoragePaths {
 
     pub fn default_projects_dir(&self) -> PathBuf {
         self.data_root.join("projects")
+    }
+
+    /// Idempotently creates only the replaceable app metadata directory (`%LOCALAPPDATA%\LocalDevStudio\`).
+    /// Never creates or touches the user Data Root.
+    pub fn ensure_metadata_dir(&self) -> Result<(), CoreError> {
+        std::fs::create_dir_all(&self.metadata_dir).map_err(|source| CoreError::Io {
+            path: self.metadata_dir.display().to_string(),
+            source,
+        })
     }
 
     /// Idempotently creates the LocalDev directory structure.
@@ -824,6 +1092,54 @@ mod tests {
         assert!(
             r4.is_err(),
             "ensure_within must reject child under dangling junction"
+        );
+    }
+
+    #[test]
+    fn data_root_marker_is_idempotent_and_refuses_corrupt_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("my_localdev");
+        let missing = inspect_data_root(&data);
+        assert!(missing.valid);
+        assert!(!missing.exists);
+        assert!(!missing.has_marker);
+        assert!(!missing.has_existing_layout);
+        // Read-only guarantee: inspect_data_root must NOT create the directory.
+        assert!(!data.exists());
+
+        std::fs::create_dir_all(data.join("runtimes")).unwrap();
+        let existing = inspect_data_root(&data);
+        assert!(existing.valid);
+        assert!(existing.exists);
+        assert!(existing.is_directory);
+        assert!(!existing.has_marker);
+        assert!(existing.has_existing_layout);
+        assert_eq!(existing.detected_subdirs, vec!["runtimes"]);
+
+        let m1 = write_data_root_marker(&data, "0.1.0", "root-id-1").unwrap();
+        assert_eq!(m1.schema, DATA_ROOT_MARKER_SCHEMA_VERSION);
+        assert_eq!(m1.root_id, "root-id-1");
+
+        // Second call must preserve existing root_id and created_at without overwriting.
+        let m2 = write_data_root_marker(&data, "0.2.0", "root-id-2").unwrap();
+        assert_eq!(m2, m1);
+
+        let inspected = inspect_data_root(&data);
+        assert!(inspected.has_marker);
+        assert_eq!(inspected.marker, Some(m1));
+        assert!(inspected.marker_error.is_none());
+
+        // Corrupt marker must be reported and NEVER overwritten.
+        let corrupt_root = tmp.path().join("corrupt_root");
+        std::fs::create_dir_all(&corrupt_root).unwrap();
+        std::fs::write(corrupt_root.join(DATA_ROOT_MARKER_FILENAME), "{bad json").unwrap();
+        let bad = inspect_data_root(&corrupt_root);
+        assert!(bad.has_marker);
+        assert!(bad.marker_error.is_some());
+        assert!(write_data_root_marker(&corrupt_root, "0.1.0", "root-id-3").is_err());
+        assert_eq!(
+            std::fs::read_to_string(corrupt_root.join(DATA_ROOT_MARKER_FILENAME)).unwrap(),
+            "{bad json"
         );
     }
 }
