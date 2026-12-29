@@ -336,7 +336,9 @@ async fn cross_service_stack_security_and_log_canary_verification() {
     assert!(resp.contains("CROSS_SERVICE_VHOST_OK"), "resp={resp}");
 
     // Confirm persisted process identity recovery matches live MySQL & Apache processes!
-    let outcomes = recover_persisted_services(&paths, &db_path, &redactor).await;
+    let outcomes = recover_persisted_services(&paths, &db_path, &redactor)
+        .await
+        .expect("recover_persisted_services should succeed");
     assert!(
         outcomes
             .iter()

@@ -314,28 +314,52 @@ pub fn is_mysql_service_name(service_name: &str) -> bool {
     service_name == "mysql" || service_name.starts_with("mysql:")
 }
 
-/// Clears recovery identity for a single MySQL instance **without** erasing another running
-/// instance's entry. Legacy singleton `services["mysql"]` is cleared only if its `runtime_id`
-/// matches `instance_id` (M1-R1).
+/// Decides whether the legacy singleton `services["mysql"]` slot may be updated by `runtime_id`.
+/// Uses full persisted-identity verification (`verify_persisted_identity`) rather than PID alone
+/// (M1.1-R5): reclaims the slot when empty, owned by `runtime_id`, stopped, stale, or mismatched
+/// (e.g. PID reused by an unrelated process), while remaining fail-safe on `Reattached` or
+/// `OrphanedUnknown`.
+pub fn should_update_mysql_singleton(existing: Option<&ServiceDbRow>, runtime_id: &str) -> bool {
+    let Some(existing) = existing else {
+        return true;
+    };
+    if existing.runtime_id.as_deref() == Some(runtime_id) {
+        return true;
+    }
+    let rec = PersistedProcessRecord {
+        service_name: existing.name.clone(),
+        runtime_id: existing.runtime_id.clone(),
+        pid: existing.last_pid,
+        creation_time_100ns: existing
+            .last_pid_start_time
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok()),
+        exe_path: existing.exe_path.clone(),
+        config_path: existing.config_path.clone(),
+        data_dir: existing.data_dir.clone(),
+    };
+    matches!(
+        verify_persisted_identity(&rec).status,
+        RecoveryStatus::Stopped | RecoveryStatus::StalePid | RecoveryStatus::IdentityMismatch
+    )
+}
+
+/// Atomically clears recovery identity for a single MySQL instance **without** erasing another
+/// running instance's entry. Legacy singleton `services["mysql"]` is cleared only if its
+/// `runtime_id` matches `instance_id` (M1-R1 / M1.1-R2).
 pub fn clear_mysql_service_identity(
-    db: &MetadataDb,
+    db: &mut MetadataDb,
     instance_id: &str,
     clean_stop: bool,
 ) -> Result<(), String> {
-    if let Ok(Some(legacy)) = db.get_service("mysql")
-        && legacy.runtime_id.as_deref() == Some(instance_id)
-    {
-        db.clear_service_process_identity("mysql", clean_stop)
-            .map_err(|e| format!("Failed to clear legacy mysql service identity: {e}"))?;
-    }
-    db.clear_mysql_process_identity(instance_id, clean_stop)
-        .map_err(|e| format!("Failed to clear mysql instance identity '{instance_id}': {e}"))?;
-    Ok(())
+    db.clear_mysql_process_identity_tx(instance_id, clean_stop)
+        .map(|_| ())
+        .map_err(|e| format!("Failed to clear mysql instance identity '{instance_id}': {e}"))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn persist_service_identity(
-    db: &MetadataDb,
+    db: &mut MetadataDb,
     service_name: &str,
     runtime_id: &str,
     bind_address: &str,
@@ -353,56 +377,8 @@ pub fn persist_service_identity(
         msg
     })?;
     let start_time = identity.creation_time_100ns.to_string();
-
-    if service_name == "mysql" {
-        // Canonical per-instance identity lives in `mysql_instances` (no CHECK constraint conflict
-        // and zero collisions across concurrent MySQL instances).
-        db.update_mysql_process_identity(
-            runtime_id,
-            pid,
-            &start_time,
-            &exe_path.display().to_string(),
-            &config_path.display().to_string(),
-        )
-        .map_err(|e| {
-            let msg = format!("Failed to persist mysql instance identity '{runtime_id}': {e}");
-            tracing::warn!(%msg);
-            msg
-        })?;
-
-        // Update legacy singleton `services["mysql"]` only when unoccupied, already owned by
-        // `runtime_id`, or its recorded PID is no longer alive (M1-R1 / M1-R3).
-        let can_update_singleton = match db.get_service("mysql").ok().flatten() {
-            None => true,
-            Some(existing) => {
-                existing.runtime_id.as_deref() == Some(runtime_id)
-                    || existing
-                        .last_pid
-                        .is_none_or(|old_pid| !is_pid_alive(old_pid))
-            }
-        };
-        if can_update_singleton {
-            let row = ServiceDbRow {
-                name: "mysql".into(),
-                desired_port: port,
-                bind_address: bind_address.into(),
-                auto_start: false,
-                last_clean_stop_at: None,
-                last_pid: Some(pid),
-                last_pid_start_time: Some(start_time),
-                exe_path: Some(exe_path.display().to_string()),
-                runtime_id: Some(runtime_id.into()),
-                config_path: Some(config_path.display().to_string()),
-                data_dir: data_dir.map(|p| p.display().to_string()),
-            };
-            db.upsert_service(&row).map_err(|e| {
-                let msg = format!("Failed to persist legacy mysql service identity: {e}");
-                tracing::warn!(%msg);
-                msg
-            })?;
-        }
-        return Ok(());
-    }
+    let exe_str = exe_path.display().to_string();
+    let conf_str = config_path.display().to_string();
 
     let row = ServiceDbRow {
         name: service_name.to_string(),
@@ -411,12 +387,33 @@ pub fn persist_service_identity(
         auto_start: false,
         last_clean_stop_at: None,
         last_pid: Some(pid),
-        last_pid_start_time: Some(start_time),
-        exe_path: Some(exe_path.display().to_string()),
+        last_pid_start_time: Some(start_time.clone()),
+        exe_path: Some(exe_str.clone()),
         runtime_id: Some(runtime_id.into()),
-        config_path: Some(config_path.display().to_string()),
+        config_path: Some(conf_str.clone()),
         data_dir: data_dir.map(|p| p.display().to_string()),
     };
+
+    if service_name == "mysql" {
+        // Atomically update canonical `mysql_instances` row and conditionally claim legacy
+        // singleton `services["mysql"]` within one SQLite transaction (M1.1-R1 / M1.1-R5).
+        db.persist_mysql_process_identity_tx(
+            &row,
+            runtime_id,
+            pid,
+            &start_time,
+            &exe_str,
+            &conf_str,
+            |existing| should_update_mysql_singleton(existing, runtime_id),
+        )
+        .map_err(|e| {
+            let msg = format!("Failed to persist mysql instance identity '{runtime_id}': {e}");
+            tracing::warn!(%msg);
+            msg
+        })?;
+        return Ok(());
+    }
+
     db.upsert_service(&row).map_err(|e| {
         let msg = format!("Failed to persist service identity '{service_name}': {e}");
         tracing::warn!(%msg);
@@ -429,27 +426,31 @@ pub async fn recover_persisted_services(
     paths: &StoragePaths,
     db_path: &Path,
     redactor: &SecretRedactor,
-) -> Vec<RecoveryOutcome> {
+) -> Result<Vec<RecoveryOutcome>, String> {
     let db_path_buf = db_path.to_path_buf();
     let services = tokio::task::spawn_blocking(move || {
-        let Ok(db) = MetadataDb::open(&db_path_buf) else {
-            return Vec::new();
-        };
-        let mut out = db.list_services().unwrap_or_default();
+        let db = MetadataDb::open(&db_path_buf)
+            .map_err(|e| format!("Failed to open metadata DB for crash recovery: {e}"))?;
+        let mut out = db
+            .list_services()
+            .map_err(|e| format!("Failed to query persisted service identities: {e}"))?;
         // Include every per-instance MySQL identity not already covered by `services["mysql"]`.
         let covered_mysql_id = out
             .iter()
             .find(|s| s.name == "mysql" && s.last_pid.is_some())
             .and_then(|s| s.runtime_id.clone());
-        for m in db.list_mysql_process_identities().unwrap_or_default() {
+        let mysql_rows = db
+            .list_mysql_process_identities()
+            .map_err(|e| format!("Failed to query persisted MySQL instance identities: {e}"))?;
+        for m in mysql_rows {
             if m.runtime_id != covered_mysql_id {
                 out.push(m);
             }
         }
-        out
+        Ok::<_, String>(out)
     })
     .await
-    .unwrap_or_default();
+    .map_err(|e| format!("Crash recovery metadata task failed: {e}"))??;
 
     let mut outcomes = Vec::new();
     for svc in services {
@@ -471,22 +472,36 @@ pub async fn recover_persisted_services(
             let db_p = db_path.to_path_buf();
             let svc_name = svc.name.clone();
             let mysql_id = svc.runtime_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(db) = MetadataDb::open(&db_p) {
-                    if !svc_name.starts_with("mysql:")
-                        && let Err(e) = db.clear_service_process_identity(&svc_name, false)
-                    {
-                        tracing::warn!(service = %svc_name, error = %e, "Failed to clear stale service identity");
-                    }
-                    if is_mysql_service_name(&svc_name)
-                        && let Some(id) = mysql_id
-                        && let Err(e) = clear_mysql_service_identity(&db, &id, false)
-                    {
-                        tracing::warn!(instance_id = %id, error = %e, "Failed to clear stale mysql identity");
-                    }
+            let cleanup_res = tokio::task::spawn_blocking(move || {
+                let mut db = MetadataDb::open(&db_p)
+                    .map_err(|e| format!("Failed to open metadata DB to clear stale PID: {e}"))?;
+                if !svc_name.starts_with("mysql:") {
+                    db.clear_service_process_identity(&svc_name, false)
+                        .map_err(|e| format!("Failed to clear stale service '{svc_name}': {e}"))?;
                 }
+                if is_mysql_service_name(&svc_name)
+                    && let Some(id) = mysql_id
+                {
+                    clear_mysql_service_identity(&mut db, &id, false)?;
+                }
+                Ok::<_, String>(())
             })
             .await;
+            match cleanup_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(service = %svc.name, error = %e, "Failed to clear stale recovery identity");
+                    outcome
+                        .detail
+                        .push_str(&format!(" (Warning: stale metadata cleanup failed: {e})"));
+                }
+                Err(e) => {
+                    tracing::warn!(service = %svc.name, error = %e, "Stale recovery cleanup task failed");
+                    outcome.detail.push_str(&format!(
+                        " (Warning: stale metadata cleanup task failed: {e})"
+                    ));
+                }
+            }
         } else if outcome.status == RecoveryStatus::Reattached
             && is_mysql_service_name(&svc.name)
             && let (Some(inst_id), Some(expected_dd)) =
@@ -539,7 +554,7 @@ pub async fn recover_persisted_services(
         let _ = paths;
         outcomes.push(outcome);
     }
-    outcomes
+    Ok(outcomes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,26 +635,30 @@ pub async fn execute_stack_start_all(
                 let dd_c = data_dir.clone();
                 let exe_c = mysql_exe.clone();
                 let ini_c = my_ini.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = MetadataDb::open(&db_p1) {
-                        if let Err(e) = persist_service_identity(
-                            &db,
-                            "mysql",
-                            &id_c,
-                            &bind_c,
-                            mysql_port,
-                            pid,
-                            &exe_c,
-                            &ini_c,
-                            Some(&dd_c),
-                        ) {
-                            tracing::warn!(instance_id = %id_c, error = %e, "MySQL started but identity persistence failed");
-                        }
-                    } else {
-                        tracing::warn!(instance_id = %id_c, "MySQL started but metadata DB could not be opened for identity persistence");
-                    }
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    let mut db = MetadataDb::open(&db_p1).map_err(|e| {
+                        format!("Metadata DB could not be opened: {e}")
+                    })?;
+                    persist_service_identity(
+                        &mut db,
+                        "mysql",
+                        &id_c,
+                        &bind_c,
+                        mysql_port,
+                        pid,
+                        &exe_c,
+                        &ini_c,
+                        Some(&dd_c),
+                    )
                 })
-                .await;
+                .await
+                .map_err(|e| format!("Identity persistence task failed: {e}"))?;
+                if let Err(e) = persist_res {
+                    tracing::warn!(instance_id = %inst_id, error = %e, "MySQL started but identity persistence failed");
+                    return Err(format!(
+                        "MySQL '{inst_id}' started (PID {pid}) and remains running, but persisting crash-recovery identity failed: {e}"
+                    ));
+                }
             }
             Ok(format!("Started MySQL '{inst_id}' (PID {pid:?})."))
         },
@@ -691,26 +710,30 @@ pub async fn execute_stack_start_all(
                 let bind_c = apache_bind.clone();
                 let exe_c = apache_exe.clone();
                 let conf_c = httpd_conf.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = MetadataDb::open(&db_p2) {
-                        if let Err(e) = persist_service_identity(
-                            &db,
-                            "apache",
-                            &rt_c,
-                            &bind_c,
-                            apache_port,
-                            pid,
-                            &exe_c,
-                            &conf_c,
-                            None,
-                        ) {
-                            tracing::warn!(runtime_id = %rt_c, error = %e, "Apache started but identity persistence failed");
-                        }
-                    } else {
-                        tracing::warn!(runtime_id = %rt_c, "Apache started but metadata DB could not be opened for identity persistence");
-                    }
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    let mut db = MetadataDb::open(&db_p2).map_err(|e| {
+                        format!("Metadata DB could not be opened: {e}")
+                    })?;
+                    persist_service_identity(
+                        &mut db,
+                        "apache",
+                        &rt_c,
+                        &bind_c,
+                        apache_port,
+                        pid,
+                        &exe_c,
+                        &conf_c,
+                        None,
+                    )
                 })
-                .await;
+                .await
+                .map_err(|e| format!("Identity persistence task failed: {e}"))?;
+                if let Err(e) = persist_res {
+                    tracing::warn!(error = %e, "Apache started but identity persistence failed");
+                    return Err(format!(
+                        "Apache started (PID {pid}) and remains running, but persisting crash-recovery identity failed: {e}"
+                    ));
+                }
             }
             Ok(format!("Started Apache (PID {pid:?})."))
         },
@@ -775,12 +798,20 @@ pub async fn execute_stack_stop_all(
             {
                 return Err(format!("Apache port {port} is still occupied."));
             }
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(db) = MetadataDb::open(&db_p1) {
-                    let _ = db.clear_service_process_identity("apache", true);
-                }
+            let clear_res = tokio::task::spawn_blocking(move || {
+                let db = MetadataDb::open(&db_p1)
+                    .map_err(|e| format!("Metadata DB could not be opened: {e}"))?;
+                db.clear_service_process_identity("apache", true)
+                    .map_err(|e| format!("{e}"))
             })
-            .await;
+            .await
+            .map_err(|e| format!("Apache exited, but identity clear task failed: {e}"))?;
+            if let Err(e) = clear_res {
+                tracing::warn!(error = %e, "Apache exited, but clearing recovery identity failed");
+                return Err(format!(
+                    "Apache exited and port released, but clearing crash-recovery identity failed: {e}"
+                ));
+            }
             Ok("Apache exit verified.".into())
         },
         || async {
@@ -825,16 +856,19 @@ pub async fn execute_stack_stop_all(
                 if is_port_in_use(port) {
                     return Err(format!("MySQL port {port} is still occupied."));
                 }
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = MetadataDb::open(&db_p2) {
-                        if let Err(e) = clear_mysql_service_identity(&db, &inst_id, true) {
-                            tracing::warn!(instance_id = %inst_id, error = %e, "Failed to clear mysql service identity after stop");
-                        }
-                    } else {
-                        tracing::warn!(instance_id = %inst_id, "Metadata DB unavailable when clearing mysql identity");
-                    }
+                let clear_res = tokio::task::spawn_blocking(move || {
+                    let mut db = MetadataDb::open(&db_p2)
+                        .map_err(|e| format!("Metadata DB could not be opened: {e}"))?;
+                    clear_mysql_service_identity(&mut db, &inst_id, true)
                 })
-                .await;
+                .await
+                .map_err(|e| format!("MySQL exited, but identity clear task failed: {e}"))?;
+                if let Err(e) = clear_res {
+                    tracing::warn!(error = %e, "MySQL exited, but clearing recovery identity failed");
+                    return Err(format!(
+                        "MySQL exited and port released, but clearing crash-recovery identity failed: {e}"
+                    ));
+                }
                 Ok(format!("MySQL port {port} released."))
             } else {
                 Ok("No MySQL port to verify.".into())
