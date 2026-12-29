@@ -3,11 +3,11 @@ use std::path::Path;
 
 use localdev_core::{ApiError, BackupDbRow, ErrorCode, MetadataDb, StoragePaths};
 use localdev_domains::{
-    DomainCheckResult, DomainError, DomainState, HelperOperation, HelperResponse, HostsDiffPreview,
-    HostsEntry, backup_hosts_snapshot, build_helper_request, build_hosts_diff_preview,
-    check_domain_resolution, compute_bytes_sha256, invoke_elevated_helper, list_hosts_backups,
-    load_backup_managed_entries, parse_hosts_bytes, resolve_helper_executable, system_hosts_path,
-    validate_local_domain,
+    DomainCheckResult, DomainError, DomainState, HelperOperation, HelperResponse,
+    HelperStatusState, HostsDiffPreview, HostsEntry, backup_hosts_snapshot, build_helper_request,
+    build_hosts_diff_preview, check_domain_resolution, compute_bytes_sha256,
+    invoke_elevated_helper, list_hosts_backups, load_backup_managed_entries, parse_hosts_bytes,
+    resolve_helper_executable, system_hosts_path, validate_local_domain, verify_helper_executable,
 };
 use serde::{Deserialize, Serialize};
 
@@ -286,6 +286,17 @@ pub fn apply_hosts_diff_impl(
     .map_err(ApiError::from)?;
 
     let helper_exe = resolve_helper_executable().map_err(ApiError::from)?;
+    let helper_status = verify_helper_executable(&helper_exe, env!("CARGO_PKG_VERSION"));
+    if helper_status.state != HelperStatusState::Ready {
+        return Err(
+            ApiError::new(ErrorCode::PrerequisiteMissing, helper_status.message).with_remediation(
+                helper_status.remediation.unwrap_or_else(|| {
+                    "Reinstall LocalDev Studio so the matching localdev-helper.exe is present."
+                        .into()
+                }),
+            ),
+        );
+    }
     let helper_req = build_helper_request(operation, live_sha.clone(), entries.clone());
     let nonce = helper_req.nonce.clone();
     let started = std::time::Instant::now();

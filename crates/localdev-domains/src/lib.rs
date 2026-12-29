@@ -21,8 +21,10 @@ pub use backup::{
     load_backup_managed_entries,
 };
 pub use elevation::{
-    HELPER_EXE_NAME, build_helper_request, invoke_elevated_helper, resolve_helper_executable,
-    validate_helper_response_consistency, validate_launched_helper_handle,
+    HELPER_EXE_NAME, HELPER_VERSION_PREFIX, HelperStatus, HelperStatusState, build_helper_request,
+    check_bundled_helper, invoke_elevated_helper, parse_helper_version_output,
+    resolve_helper_executable, validate_helper_response_consistency,
+    validate_launched_helper_handle, verify_helper_executable,
 };
 pub use error::DomainError;
 pub use hosts_diff::{build_hosts_diff_preview, detect_external_conflicts};
