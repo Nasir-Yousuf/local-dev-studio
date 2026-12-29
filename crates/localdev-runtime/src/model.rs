@@ -223,14 +223,146 @@ pub fn official_vendor_guides() -> Vec<OfficialVendorGuide> {
     ]
 }
 
-/// Candidate archive detected in the user's Downloads directory (read-only filename scan).
+/// Candidate archive detected in a Downloads directory (read-only filename scan).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedArchive {
     pub path: String,
     pub filename: String,
     pub size_bytes: u64,
     pub guessed_kind: Option<RuntimeKind>,
+    pub guessed_version: Option<String>,
+    pub guessed_arch: Option<RuntimeArch>,
+    pub suggested_id: Option<String>,
+    pub source_label: String,
     pub has_adjacent_signature: bool,
+}
+
+/// Metadata parsed heuristically from an official runtime archive filename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedArchiveName {
+    pub kind: RuntimeKind,
+    pub version: Option<String>,
+    pub arch: RuntimeArch,
+    pub suggested_id: String,
+    pub is_nts: Option<bool>,
+}
+
+fn extract_leading_version(s: &str) -> Option<String> {
+    let mut chars = s.chars().peekable();
+    let mut out = String::new();
+    let mut saw_digit = false;
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            saw_digit = true;
+            out.push(c);
+            chars.next();
+        } else if c == '.' && saw_digit {
+            out.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('.');
+    if saw_digit && trimmed.contains('.') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses an official PHP, Apache, MySQL, or Composer archive filename into safe defaults
+/// so users can import detected downloads in one click without typing IDs or versions.
+pub fn parse_runtime_filename(filename: &str) -> Option<ParsedArchiveName> {
+    let lower = filename.to_ascii_lowercase();
+    let arch = if lower.contains("x86")
+        || lower.contains("win32") && !lower.contains("x64") && !lower.contains("win64")
+    {
+        RuntimeArch::X86
+    } else {
+        RuntimeArch::X64
+    };
+
+    if let Some(rest) = lower
+        .strip_prefix("php-")
+        .filter(|_| lower.ends_with(".zip"))
+    {
+        let version = extract_leading_version(rest);
+        let is_nts = Some(lower.contains("-nts-"));
+        let suffix = if lower.contains("-nts-") {
+            "-nts"
+        } else {
+            "-ts"
+        };
+        let suggested_id = version
+            .as_deref()
+            .map(|v| format!("php-{v}{suffix}"))
+            .unwrap_or_else(|| format!("php-local{suffix}"));
+        return Some(ParsedArchiveName {
+            kind: RuntimeKind::Php,
+            version,
+            arch,
+            suggested_id,
+            is_nts,
+        });
+    }
+
+    if let Some(rest) = lower
+        .strip_prefix("mysql-")
+        .filter(|_| lower.ends_with(".zip"))
+    {
+        let version = extract_leading_version(rest);
+        let suggested_id = version
+            .as_deref()
+            .map(|v| format!("mysql-{v}"))
+            .unwrap_or_else(|| "mysql-local".into());
+        return Some(ParsedArchiveName {
+            kind: RuntimeKind::Mysql,
+            version,
+            arch: RuntimeArch::X64,
+            suggested_id,
+            is_nts: None,
+        });
+    }
+
+    if lower.starts_with("httpd-") && lower.ends_with(".zip") {
+        let rest = lower.strip_prefix("httpd-").unwrap_or("");
+        let version = extract_leading_version(rest);
+        let suggested_id = version
+            .as_deref()
+            .map(|v| format!("apache-{v}"))
+            .unwrap_or_else(|| "apache-local".into());
+        return Some(ParsedArchiveName {
+            kind: RuntimeKind::Apache,
+            version,
+            arch: if lower.contains("win64") || lower.contains("x64") {
+                RuntimeArch::X64
+            } else {
+                RuntimeArch::X86
+            },
+            suggested_id,
+            is_nts: None,
+        });
+    }
+
+    if lower == "composer.phar" || (lower.starts_with("composer") && lower.ends_with(".phar")) {
+        let version = lower
+            .strip_prefix("composer-")
+            .and_then(extract_leading_version);
+        let suggested_id = version
+            .as_deref()
+            .map(|v| format!("composer-{v}"))
+            .unwrap_or_else(|| "composer-local".into());
+        return Some(ParsedArchiveName {
+            kind: RuntimeKind::Composer,
+            version,
+            arch: RuntimeArch::X64,
+            suggested_id,
+            is_nts: None,
+        });
+    }
+
+    None
 }
 
 /// Validates a safe runtime ID (`a-z`, `0-9`, `.`, `-`, `_`; no path separators or `..`).

@@ -483,50 +483,54 @@ pub fn remove_managed_runtime(
 
 /// Read-only scan for eligible downloaded runtime archives inside `downloads_dir`.
 pub fn detect_downloaded_archives(downloads_dir: &Path) -> Vec<DetectedArchive> {
-    if !downloads_dir.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = fs::read_dir(downloads_dir) else {
-        return Vec::new();
-    };
+    detect_downloaded_archives_in_dirs(&[(downloads_dir, "cache")])
+}
 
+/// Read-only scan across multiple download directories (e.g. `<DataRoot>\cache\downloads\`
+/// and `%USERPROFILE%\Downloads\`). Deduplicates by canonical/lowercased path.
+pub fn detect_downloaded_archives_in_dirs(dirs: &[(&Path, &str)]) -> Vec<DetectedArchive> {
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+    let mut seen = std::collections::HashSet::new();
+
+    for &(dir, label) in dirs {
+        if !dir.is_dir() {
             continue;
         }
-        let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
-        let lower = filename.to_ascii_lowercase();
-        let guessed_kind = if lower.starts_with("php-") && lower.ends_with(".zip") {
-            Some(RuntimeKind::Php)
-        } else if lower.starts_with("mysql-") && lower.ends_with(".zip") {
-            Some(RuntimeKind::Mysql)
-        } else if (lower.starts_with("httpd-") || lower.starts_with("mod_fcgid-"))
-            && lower.ends_with(".zip")
-        {
-            Some(RuntimeKind::Apache)
-        } else if lower == "composer.phar"
-            || (lower.starts_with("composer") && lower.ends_with(".phar"))
-        {
-            Some(RuntimeKind::Composer)
-        } else {
-            continue;
-        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let Some(filename) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(parsed) = crate::model::parse_runtime_filename(filename) else {
+                continue;
+            };
 
-        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let has_asc = PathBuf::from(format!("{}.asc", path.display())).is_file();
-        let has_sig = PathBuf::from(format!("{}.sig", path.display())).is_file();
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let has_asc = PathBuf::from(format!("{}.asc", path.display())).is_file();
+            let has_sig = PathBuf::from(format!("{}.sig", path.display())).is_file();
 
-        found.push(DetectedArchive {
-            path: path.display().to_string(),
-            filename: filename.to_string(),
-            size_bytes,
-            guessed_kind,
-            has_adjacent_signature: has_asc || has_sig,
-        });
+            found.push(DetectedArchive {
+                path: path.display().to_string(),
+                filename: filename.to_string(),
+                size_bytes,
+                guessed_kind: Some(parsed.kind),
+                guessed_version: parsed.version,
+                guessed_arch: Some(parsed.arch),
+                suggested_id: Some(parsed.suggested_id),
+                source_label: label.to_string(),
+                has_adjacent_signature: has_asc || has_sig,
+            });
+        }
     }
 
     found.sort_by(|a, b| a.filename.cmp(&b.filename));
