@@ -1,13 +1,22 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppSettings;
 use crate::error::CoreError;
-use crate::paths::normalize_path_key;
+use crate::paths::{is_reparse_point, normalize_path_key};
+
+static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 
 const LATEST_SCHEMA_VERSION: i64 = 5;
 const SETTINGS_KEY: &str = "app_settings";
@@ -540,24 +549,24 @@ impl MetadataDb {
         Ok(version.unwrap_or(0))
     }
 
-    /// Creates a consistent SQLite snapshot using `VACUUM INTO`.
+    /// Creates a consistent, integrity-verified SQLite snapshot using `VACUUM INTO` via a unique
+    /// same-directory staging file and durable atomic replacement.
+    ///
+    /// Never deletes an existing backup prior to staging, validation, `sync_all()`, and atomic
+    /// publication — if any step fails, any previously valid backup at `dest` stays untouched.
     pub fn backup_to(&self, dest: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| CoreError::Io {
-                path: parent.display().to_string(),
-                source,
-            })?;
-        }
-        if dest.exists() {
-            std::fs::remove_file(dest).map_err(|source| CoreError::Io {
-                path: dest.display().to_string(),
-                source,
-            })?;
-        }
-        let escaped = dest.to_string_lossy().replace('\'', "''");
-        self.conn
-            .execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
-        Ok(())
+        let escaped_ref = |tmp: &Path| {
+            let escaped = tmp.to_string_lossy().replace('\'', "''");
+            self.conn
+                .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                .map_err(CoreError::from)
+        };
+        backup_to_with_hooks(
+            dest,
+            escaped_ref,
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        )
     }
 
     fn run_migrations(&mut self) -> Result<(), CoreError> {
@@ -1843,9 +1852,565 @@ impl MetadataDb {
     }
 }
 
+/// Validates a regular, non-reparse, single-link filesystem entry without following symlinks.
+///
+/// Returns `Ok(false)` ONLY when `symlink_metadata` reports `NotFound`.
+/// Returns `Err` for symlinks, dangling symlinks, junctions, directories, or hardlinks.
+fn inspect_backup_target_no_reparse(path: &Path) -> Result<bool, CoreError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(CoreError::Io {
+                path: path.display().to_string(),
+                source,
+            });
+        }
+    };
+    if is_reparse_point(path)? {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused symlink or reparse point at backup path: {}",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(CoreError::Validation(format!(
+            "Backup path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    verify_regular_single_link_handle(path)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn verify_regular_single_link_handle(path: &Path) -> Result<(), CoreError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| CoreError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(CoreError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused symlink or reparse point at backup path: {}",
+            path.display()
+        )));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(CoreError::Validation(format!(
+            "Backup path is a directory, not a regular file: {}",
+            path.display()
+        )));
+    }
+    if info.nNumberOfLinks != 1 {
+        return Err(CoreError::Validation(format!(
+            "Refused hardlinked backup file (link count {}): {}",
+            info.nNumberOfLinks,
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn verify_regular_single_link_handle(_path: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+fn ensure_backup_parent_safe(dest: &Path) -> Result<PathBuf, CoreError> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if parent.symlink_metadata().is_ok() {
+        if is_reparse_point(&parent)? {
+            return Err(CoreError::PathBoundary(format!(
+                "Refused symlink or reparse point backup directory: {}",
+                parent.display()
+            )));
+        }
+        if !parent.is_dir() {
+            return Err(CoreError::Validation(format!(
+                "Backup parent path is not a directory: {}",
+                parent.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(&parent).map_err(|source| CoreError::Io {
+            path: parent.display().to_string(),
+            source,
+        })?;
+        if is_reparse_point(&parent)? {
+            return Err(CoreError::PathBoundary(format!(
+                "Refused symlink or reparse point backup directory: {}",
+                parent.display()
+            )));
+        }
+    }
+    Ok(parent)
+}
+
+fn allocate_unique_backup_tmp(parent: &Path, dest: &Path) -> Result<PathBuf, CoreError> {
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.trim().is_empty())
+        .ok_or_else(|| {
+            CoreError::Validation("Backup destination must include a file name.".into())
+        })?;
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        let seq = BACKUP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{fname}.{pid}.{nanos}.{seq}.tmp"));
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(source) => {
+                return Err(CoreError::Io {
+                    path: candidate.display().to_string(),
+                    source,
+                });
+            }
+        }
+    }
+    Err(CoreError::Conflict(format!(
+        "Could not allocate a unique staging file for backup {}.",
+        dest.display()
+    )))
+}
+
+fn cleanup_backup_tmp_safely(tmp_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(tmp_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not inspect staging file: {e}")),
+        Ok(meta) => {
+            if is_reparse_point(tmp_path).unwrap_or(true) || !meta.is_file() {
+                return Err("refused to remove unexpected non-regular staging entry".into());
+            }
+            std::fs::remove_file(tmp_path)
+                .map_err(|e| format!("could not remove staging file: {e}"))
+        }
+    }
+}
+
+fn attach_cleanup_error(orig: CoreError, tmp_path: &Path) -> CoreError {
+    match cleanup_backup_tmp_safely(tmp_path) {
+        Ok(()) => orig,
+        Err(cleanup_msg) => CoreError::Validation(format!(
+            "{orig} (staging cleanup warning for {}: {cleanup_msg})",
+            tmp_path.display()
+        )),
+    }
+}
+
+fn validate_sqlite_backup_file(tmp_path: &Path) -> Result<(), CoreError> {
+    let exists = inspect_backup_target_no_reparse(tmp_path)?;
+    if !exists {
+        return Err(CoreError::Io {
+            path: tmp_path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Staged SQLite backup file is missing.",
+            ),
+        });
+    }
+    let size = std::fs::symlink_metadata(tmp_path)
+        .map_err(|source| CoreError::Io {
+            path: tmp_path.display().to_string(),
+            source,
+        })?
+        .len();
+    if size == 0 {
+        return Err(CoreError::Validation(
+            "Staged SQLite backup file is empty.".into(),
+        ));
+    }
+
+    // Open read-only to verify structural integrity and readability before publication.
+    {
+        let conn = Connection::open_with_flags(
+            tmp_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+        let results: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if results.len() != 1 || !results[0].eq_ignore_ascii_case("ok") {
+            return Err(CoreError::Validation(
+                "Staged SQLite backup failed PRAGMA integrity_check.".into(),
+            ));
+        }
+        let _table_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |r| r.get(0))?;
+    }
+
+    // Flush staged backup bytes durably before atomic publication.
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(tmp_path).map_err(|source| CoreError::Io {
+        path: tmp_path.display().to_string(),
+        source,
+    })?;
+    file.sync_all().map_err(|source| CoreError::Io {
+        path: tmp_path.display().to_string(),
+        source,
+    })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn move_backup_file_windows(
+    src: &Path,
+    dst: &Path,
+    replace_existing: bool,
+) -> Result<(), CoreError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let w_src: Vec<u16> = OsStr::new(src)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let w_dst: Vec<u16> = OsStr::new(dst)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = if replace_existing {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_WRITE_THROUGH
+    };
+
+    let ok = unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), flags) };
+    if ok != 0 {
+        return Ok(());
+    }
+    Err(CoreError::Io {
+        path: dst.display().to_string(),
+        source: std::io::Error::last_os_error(),
+    })
+}
+
+fn publish_sqlite_backup_atomic(
+    tmp_path: &Path,
+    dest: &Path,
+    existed_initially: bool,
+) -> Result<(), CoreError> {
+    // Re-validate destination immediately prior to publication to narrow swap races.
+    let exists_now = inspect_backup_target_no_reparse(dest)?;
+    let replace = existed_initially && exists_now;
+    #[cfg(windows)]
+    {
+        move_backup_file_windows(tmp_path, dest, replace)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = replace;
+        if exists_now && !existed_initially {
+            return Err(CoreError::Conflict(format!(
+                "Backup destination appeared concurrently: {}",
+                dest.display()
+            )));
+        }
+        std::fs::rename(tmp_path, dest).map_err(|source| CoreError::Io {
+            path: dest.display().to_string(),
+            source,
+        })
+    }
+}
+
+fn backup_to_with_hooks<CreateFn, ValidateFn, PublishFn>(
+    dest: &Path,
+    create_staged: CreateFn,
+    validate_staged: ValidateFn,
+    publish_staged: PublishFn,
+) -> Result<(), CoreError>
+where
+    CreateFn: FnOnce(&Path) -> Result<(), CoreError>,
+    ValidateFn: FnOnce(&Path) -> Result<(), CoreError>,
+    PublishFn: FnOnce(&Path, &Path, bool) -> Result<(), CoreError>,
+{
+    let parent = ensure_backup_parent_safe(dest)?;
+    let existed_initially = inspect_backup_target_no_reparse(dest)?;
+    let tmp_path = allocate_unique_backup_tmp(&parent, dest)?;
+
+    if let Err(err) = create_staged(&tmp_path) {
+        return Err(attach_cleanup_error(err, &tmp_path));
+    }
+    if let Err(err) = validate_staged(&tmp_path) {
+        return Err(attach_cleanup_error(err, &tmp_path));
+    }
+    if let Err(err) = publish_staged(&tmp_path, dest, existed_initially) {
+        return Err(attach_cleanup_error(err, &tmp_path));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_tmp_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count()
+    }
+
+    fn read_task_ids(sqlite_path: &Path) -> Vec<String> {
+        let conn = Connection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id FROM tasks ORDER BY id ASC")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn high8_backup_creates_replaces_and_leaves_no_tmp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "first", None).unwrap();
+        db.backup_to(&bak_path).unwrap();
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+
+        db.record_task_start("t2", "doctor", "second", None)
+            .unwrap();
+        db.backup_to(&bak_path).unwrap();
+        assert_eq!(read_task_ids(&bak_path), vec!["t1", "t2"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+    }
+
+    #[test]
+    fn high8_backup_preserves_existing_on_create_validation_and_publish_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "initial", None)
+            .unwrap();
+        db.backup_to(&bak_path).unwrap();
+
+        // 1. Simulated VACUUM INTO / disk-full write failure after partial staging write.
+        let err_create = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                std::fs::write(staged, b"partial").unwrap();
+                Err(CoreError::Io {
+                    path: staged.display().to_string(),
+                    source: std::io::Error::other("simulated disk full"),
+                })
+            },
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        );
+        assert!(err_create.is_err());
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+
+        // 2. Corrupt staged backup rejected by PRAGMA integrity_check before publication.
+        let err_invalid = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                std::fs::write(staged, b"not a valid sqlite database payload").unwrap();
+                Ok(())
+            },
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        );
+        assert!(err_invalid.is_err());
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+
+        // 3. Simulated publication permission-denied error.
+        let err_publish = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                let escaped = staged.to_string_lossy().replace('\'', "''");
+                db.conn
+                    .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                    .map_err(CoreError::from)
+            },
+            validate_sqlite_backup_file,
+            |_, dst, _| {
+                Err(CoreError::Io {
+                    path: dst.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated publish denial",
+                    ),
+                })
+            },
+        );
+        assert!(err_publish.is_err());
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+    }
+
+    #[test]
+    fn high8_backup_refuses_concurrent_new_file_without_clobber() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "first", None).unwrap();
+
+        // Simulate an unrelated file appearing at `bak_path` while staging is in progress.
+        let err = backup_to_with_hooks(
+            &bak_path,
+            |staged| {
+                let escaped = staged.to_string_lossy().replace('\'', "''");
+                db.conn
+                    .execute_batch(&format!("VACUUM INTO '{escaped}';"))
+                    .map_err(CoreError::from)?;
+                std::fs::write(&bak_path, b"UNRELATED_EXISTING_CONTENT").unwrap();
+                Ok(())
+            },
+            validate_sqlite_backup_file,
+            publish_sqlite_backup_atomic,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read(&bak_path).unwrap(),
+            b"UNRELATED_EXISTING_CONTENT"
+        );
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+    }
+
+    #[test]
+    fn high8_concurrent_backups_use_unique_tmp_and_stay_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "shared", None)
+            .unwrap();
+        drop(db);
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let db_p = db_path.clone();
+            let bak_p = bak_path.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn_db = MetadataDb::open(&db_p).unwrap();
+                conn_db.backup_to(&bak_p)
+            }));
+        }
+        let mut succeeded = 0;
+        for h in handles {
+            if h.join().unwrap().is_ok() {
+                succeeded += 1;
+            }
+        }
+        assert!(succeeded >= 1, "at least one concurrent backup must succeed");
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn high8_windows_preserves_readonly_locked_and_refuses_junction_and_hardlink() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("metadata.sqlite");
+        let bak_path = tmp.path().join("metadata.sqlite.v4.bak");
+
+        let db = MetadataDb::open(&db_path).unwrap();
+        db.record_task_start("t1", "doctor", "win", None).unwrap();
+        db.backup_to(&bak_path).unwrap();
+
+        // 1. Read-only existing backup preserved on failed replacement.
+        let mut perms = std::fs::metadata(&bak_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&bak_path, perms.clone()).unwrap();
+        let ro_res = db.backup_to(&bak_path);
+        assert!(ro_res.is_err(), "readonly target must refuse overwrite");
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&bak_path, perms).unwrap();
+
+        // 2. Exclusively locked existing backup preserved on sharing violation.
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&bak_path)
+            .unwrap();
+        let lock_res = db.backup_to(&bak_path);
+        assert!(lock_res.is_err(), "locked target must fail cleanly");
+        drop(lock_file);
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+
+        // 3. Hardlinked target refused without altering either link.
+        let hardlink_path = tmp.path().join("metadata.hardlink.bak");
+        std::fs::hard_link(&bak_path, &hardlink_path).unwrap();
+        let hl_res = db.backup_to(&hardlink_path);
+        assert!(hl_res.is_err(), "hardlink target must be refused");
+        assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
+        assert_eq!(count_tmp_files(tmp.path()), 0);
+        std::fs::remove_file(&hardlink_path).unwrap();
+
+        // 4. Real NTFS junction parent directory refused.
+        let real_dir = tmp.path().join("real_backup_dir");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let junc_dir = tmp.path().join("junction_backup_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J should succeed");
+        let junc_res = db.backup_to(&junc_dir.join("metadata.bak"));
+        assert!(junc_res.is_err(), "junction backup dir must be refused");
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 0);
+    }
 
     #[test]
     fn initializes_schema_and_persists_settings() {
