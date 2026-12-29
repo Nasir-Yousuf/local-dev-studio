@@ -762,10 +762,19 @@ pub async fn execute_stack_start_all(
         },
     )
     .await;
-    if !report.succeeded && mysql_spawned.load(std::sync::atomic::Ordering::SeqCst) {
+    finalize_start_all_report(
+        &mut report,
+        mysql_spawned.load(std::sync::atomic::Ordering::SeqCst),
+    );
+    report
+}
+
+/// Ensures `report.partial_failure` accurately reflects a live running MySQL process if
+/// `mysql_start` spawned MySQL before a subsequent step (e.g. identity persistence) failed.
+pub fn finalize_start_all_report(report: &mut StackOperationReport, mysql_spawned: bool) {
+    if !report.succeeded && mysql_spawned {
         report.partial_failure = true;
     }
-    report
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -994,6 +1003,29 @@ mod tests {
         assert!(!report.succeeded);
         assert!(!report.partial_failure);
         assert_eq!(*log.lock().unwrap(), vec!["mysql_start"]);
+    }
+
+    #[test]
+    fn finalize_start_all_report_sets_partial_failure_only_when_mysql_spawned() {
+        let mut pre_spawn = StackOperationReport {
+            operation: "start_all".into(),
+            succeeded: false,
+            partial_failure: false,
+            steps: vec![],
+            message: "port conflict before spawn".into(),
+        };
+        finalize_start_all_report(&mut pre_spawn, false);
+        assert!(!pre_spawn.partial_failure);
+
+        let mut post_spawn_persist_err = StackOperationReport {
+            operation: "start_all".into(),
+            succeeded: false,
+            partial_failure: false,
+            steps: vec![],
+            message: "MySQL started (PID 123) and remains running, persistence failed".into(),
+        };
+        finalize_start_all_report(&mut post_spawn_persist_err, true);
+        assert!(post_spawn_persist_err.partial_failure);
     }
 
     #[tokio::test]

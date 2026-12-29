@@ -93,8 +93,7 @@ use crate::projects_ipc::{
 use crate::tasks::{TaskRegistry, TaskSnapshot};
 use localdev_core::{ProjectDbRow, ProjectUpdate, TaskStatus};
 use localdev_domains::{
-    DomainCheckResult, HelperOperation, HostsDiffPreview, HostsEntry, cleanup_stale_helper_ipc,
-    system_hosts_path,
+    DomainCheckResult, HelperOperation, HostsDiffPreview, HostsEntry, system_hosts_path,
 };
 use localdev_laravel::{
     ArtisanAction, ArtisanExecutionResult, CreateLaravelProjectRequest, CreateLaravelProjectResult,
@@ -3763,13 +3762,6 @@ pub fn run() {
     let active_paths = StoragePaths::from_env_with_data_root(PathBuf::from(&settings.data_root))
         .unwrap_or(bootstrap_paths);
     let _ = active_paths.ensure_layout();
-    let swept_ipc = cleanup_stale_helper_ipc(&active_paths.cache_ipc_dir());
-    if swept_ipc > 0 {
-        tracing::info!(
-            count = swept_ipc,
-            "Cleaned stale helper IPC files on startup"
-        );
-    }
 
     let redactor = SecretRedactor::new();
     let process_manager = ProcessManager::new(redactor.clone());
@@ -4353,7 +4345,8 @@ mod m1_stack_tests {
         });
 
         starter_queued.notified().await;
-        tokio::task::yield_now().await;
+        // Deterministically confirm the lock is held by `quit_task` before releasing it.
+        assert!(lock.try_lock().is_err());
         release_quit.notify_one();
 
         let (_, should_exit) = quit_task.await.unwrap().unwrap();

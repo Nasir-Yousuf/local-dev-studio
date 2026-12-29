@@ -6,10 +6,9 @@ use chrono::Utc;
 use localdev_core::{MetadataDb, StoragePaths, VirtualHostDbRow};
 use localdev_domains::{
     DomainError, DomainState, EXIT_DNS_FLUSH_WARN, EXIT_OK, HelperOperation, HostsEntry,
-    MANAGED_BLOCK_END, MANAGED_BLOCK_START, apply_hosts_request_to_target, backup_hosts_snapshot,
-    build_helper_request, build_hosts_diff_preview, check_domain_resolution,
-    cleanup_stale_helper_ipc, compute_bytes_sha256, invoke_elevated_helper,
-    load_backup_managed_entries, parse_hosts_bytes, system_hosts_path,
+    MANAGED_BLOCK_END, MANAGED_BLOCK_START, apply_hosts_bytes_to_target, backup_hosts_snapshot,
+    build_helper_request, build_hosts_diff_preview, check_domain_resolution, compute_bytes_sha256,
+    invoke_elevated_helper, load_backup_managed_entries, parse_hosts_bytes, system_hosts_path,
 };
 use localdev_studio_lib::domains_ipc::{
     DomainApplyRequest, apply_hosts_diff_impl, build_domain_status_list,
@@ -111,11 +110,10 @@ fn apply_refuses_unconfirmed_and_backup_roundtrips_through_temp_hosts() {
         }],
     );
     let req_bytes = serde_json::to_vec(&req).unwrap();
-    let req_path = tmp.path().join("req.json");
-    fs::write(&req_path, &req_bytes).unwrap();
-    let resp = apply_hosts_request_to_target(
-        &req_path,
+    let resp = apply_hosts_bytes_to_target(
+        &req_bytes,
         &compute_bytes_sha256(&req_bytes),
+        &req.nonce,
         &hosts,
         Utc::now(),
         || Ok(()),
@@ -250,10 +248,11 @@ fn gated_real_windows_hosts_uac_smoke_test() {
         "CRITICAL: hosts SHA-256 changed after UAC cancellation!"
     );
     assert_eq!(after_cancel, original_bytes);
-    assert_eq!(
-        cleanup_stale_helper_ipc(&paths.cache_ipc_dir()),
-        0,
-        "Unexpected leftover IPC files after UAC cancellation"
+    assert!(
+        fs::read_dir(paths.cache_ipc_dir())
+            .map(|it| it.count() == 0)
+            .unwrap_or(true),
+        "Unexpected IPC files created under cache\\ipc (Named Pipe IPC writes zero disk files)"
     );
     eprintln!("[SMOKE] UAC cancellation verified: ElevationCancelled, hosts untouched.");
 
@@ -312,10 +311,11 @@ fn gated_real_windows_hosts_uac_smoke_test() {
         original_sha256,
         "Baseline backup was altered!"
     );
-    assert_eq!(
-        cleanup_stale_helper_ipc(&paths.cache_ipc_dir()),
-        0,
-        "Unexpected leftover IPC files after elevated add"
+    assert!(
+        fs::read_dir(paths.cache_ipc_dir())
+            .map(|it| it.count() == 0)
+            .unwrap_or(true),
+        "Unexpected IPC files created under cache\\ipc (Named Pipe IPC writes zero disk files)"
     );
     eprintln!(
         "[SMOKE] Elevated add verified: {} bytes, SHA-256={after_add_sha256}, dns_flushed={}",
@@ -378,10 +378,11 @@ fn gated_real_windows_hosts_uac_smoke_test() {
         "CRITICAL: final hosts bytes differ from original; backup retained at {}",
         backup_path.display()
     );
-    assert_eq!(
-        cleanup_stale_helper_ipc(&paths.cache_ipc_dir()),
-        0,
-        "Unexpected leftover IPC files after elevated remove"
+    assert!(
+        fs::read_dir(paths.cache_ipc_dir())
+            .map(|it| it.count() == 0)
+            .unwrap_or(true),
+        "Unexpected IPC files created under cache\\ipc (Named Pipe IPC writes zero disk files)"
     );
     eprintln!(
         "[SMOKE] Restoration verified: {} bytes, FINAL_SHA256={final_sha256} == ORIGINAL_SHA256",
