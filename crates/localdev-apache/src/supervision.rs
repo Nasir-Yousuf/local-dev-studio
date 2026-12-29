@@ -175,6 +175,9 @@ pub async fn reload_managed_apache(
         return Err(ApacheError::ConfigValidationFailed(output));
     }
 
-    let _ = manager.stop(APACHE_PROCESS_ID).await;
+    match manager.stop(APACHE_PROCESS_ID).await {
+        Ok(_) | Err(localdev_process::ProcessError::NotRegistered(_)) => {}
+        Err(e) => return Err(e.into()),
+    }
     start_managed_apache(manager, apache_info, conf_path, bind_address, port).await
 }
