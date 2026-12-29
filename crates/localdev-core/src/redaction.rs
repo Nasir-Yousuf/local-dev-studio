@@ -98,12 +98,8 @@ fn match_encoded_secret_byte(
     if pos >= hay.len() {
         return None;
     }
-    if hay[pos] == sb {
-        return Some(1);
-    }
-    if allow_percent && sb == b' ' && hay[pos] == b'+' {
-        return Some(1);
-    }
+    // Check `%XX` BEFORE literal `hay[pos] == sb` so a secret containing literal `%`
+    // matches its percent-encoded `%25` form (`M036-LIVE-3`).
     if allow_percent
         && hay[pos] == b'%'
         && pos + 2 < hay.len()
@@ -111,6 +107,12 @@ fn match_encoded_secret_byte(
         && (hi << 4 | lo) == sb
     {
         return Some(3);
+    }
+    if hay[pos] == sb {
+        return Some(1);
+    }
+    if allow_percent && sb == b' ' && hay[pos] == b'+' {
+        return Some(1);
     }
     if allow_json_u && hay[pos] == b'\\' {
         let run = count_backslash_run(hay, pos);
@@ -428,11 +430,23 @@ impl SecretRedactor {
             return REGISTRY_LIMIT_REDACTED_MARKER.to_string();
         }
         let has_registered = !reg_guard.entries.is_empty();
+        // Pre-pass (`NEW-2`): Scrub registered secrets containing structural stop characters
+        // BEFORE Passes 1–4 so unquoted KV/Bearer/URL truncation cannot leave their suffixes exposed.
+        let mut out = input.to_string();
+        if has_registered {
+            let has_bs = out.contains('\\');
+            let has_pct = out.contains('%') || out.contains('+');
+            for secret in &reg_guard.entries {
+                if secret_has_structural_stop(secret) {
+                    out = apply_registered_secret(out, secret, has_bs, has_pct);
+                }
+            }
+        }
         drop(reg_guard);
 
         // Pass 1..4: structural redaction (CLI runs before KV so `;`/`,` inside `--password=ab;cd`
         // cannot be split by KV pass — S3-H10-CLI-DELIM).
-        let mut out = redact_url_userinfo(input);
+        out = redact_url_userinfo(&out);
         out = redact_cli_sensitive_flags(&out);
         out = redact_key_value_and_json_depth(&out, 0);
         out = redact_bearer_and_basic_tokens(&out);
@@ -441,7 +455,8 @@ impl SecretRedactor {
             return out;
         }
 
-        // Pass 5: registered-secret replacement (re-check lock health defensively).
+        // Pass 5 (`S3-H10-ORDER`): Scrub single-token registered secrets AFTER structural passes
+        // so common words (`"password"`, `"token"`, `"bearer"`) cannot break structural redaction.
         let reg = match self.registered.read() {
             Ok(guard) => guard,
             Err(_) => return POISONED_LOCK_REDACTED_MARKER.to_string(),
@@ -452,37 +467,76 @@ impl SecretRedactor {
         let has_backslash_in = out.contains('\\');
         let has_pct_or_plus_in = out.contains('%') || out.contains('+');
         for secret in &reg.entries {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), REDACTED_MARKER);
-            }
-            if has_backslash_in || out.contains('\\') {
-                let esc1 = json_escape_secret(secret, false);
-                if esc1 != *secret {
-                    let esc2 = json_escape_secret(&esc1, false);
-                    if out.contains(esc2.as_str()) {
-                        out = out.replace(esc2.as_str(), REDACTED_MARKER);
-                    }
-                    if out.contains(esc1.as_str()) {
-                        out = out.replace(esc1.as_str(), REDACTED_MARKER);
-                    }
-                }
-                if secret.contains('/') {
-                    let slash = json_escape_secret(secret, true);
-                    if out.contains(slash.as_str()) {
-                        out = out.replace(slash.as_str(), REDACTED_MARKER);
-                    }
-                }
-            }
-            let allow_pct = (has_pct_or_plus_in || out.contains('%') || out.contains('+'))
-                && secret.bytes().any(|b| !is_unreserved_url_byte(b));
-            let allow_u = (has_backslash_in || out.contains('\\'))
-                && (secret.contains('/') || secret.bytes().any(|b| !is_unreserved_url_byte(b)));
-            if let Some(replaced) = replace_encoded_secret(&out, secret, allow_pct, allow_u) {
-                out = replaced;
+            if !secret_has_structural_stop(secret) {
+                out = apply_registered_secret(out, secret, has_backslash_in, has_pct_or_plus_in);
             }
         }
         out
     }
+}
+
+/// Returns `true` if `secret` contains any structural stop/delimiter character (`' '`, `;`, `,`,
+/// `&`, `)`, `]`, `}`, `:`, `/`, `?`, `#`, `=`, quotes, backslash, or whitespace).
+///
+/// Such secrets cannot collide with structural keys/flags/auth schemes and MUST be scrubbed
+/// **before** structural Passes 1–4 so unquoted truncation cannot leave suffixes exposed (`NEW-2`).
+#[inline]
+fn secret_has_structural_stop(secret: &str) -> bool {
+    secret.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b';' | b','
+                    | b'&'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b':'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+                    | b'='
+                    | b'"'
+                    | b'\''
+                    | b'\\'
+            )
+    })
+}
+
+fn apply_registered_secret(
+    mut out: String,
+    secret: &str,
+    has_backslash_in: bool,
+    has_pct_or_plus_in: bool,
+) -> String {
+    if out.contains(secret) {
+        out = out.replace(secret, REDACTED_MARKER);
+    }
+    if has_backslash_in {
+        let esc1 = json_escape_secret(secret, false);
+        if esc1 != secret {
+            let esc2 = json_escape_secret(&esc1, false);
+            if out.contains(esc2.as_str()) {
+                out = out.replace(esc2.as_str(), REDACTED_MARKER);
+            }
+            if out.contains(esc1.as_str()) {
+                out = out.replace(esc1.as_str(), REDACTED_MARKER);
+            }
+        }
+        if secret.contains('/') {
+            let slash = json_escape_secret(secret, true);
+            if out.contains(slash.as_str()) {
+                out = out.replace(slash.as_str(), REDACTED_MARKER);
+            }
+        }
+    }
+    let allow_pct = has_pct_or_plus_in && secret.bytes().any(|b| !is_unreserved_url_byte(b));
+    let allow_u = has_backslash_in
+        && (secret.contains('/') || secret.bytes().any(|b| !is_unreserved_url_byte(b)));
+    if let Some(replaced) = replace_encoded_secret(&out, secret, allow_pct, allow_u) {
+        out = replaced;
+    }
+    out
 }
 
 const EXACT_SENSITIVE_KEYS: &[&str] = &[
@@ -2297,5 +2351,44 @@ mod tests {
                 "expected redacted marker: {out}"
             );
         }
+    }
+
+    #[test]
+    fn m036_new2_stop_char_registered_secrets_and_live3_literal_percent() {
+        // NEW-2: Registered secrets containing unquoted stop chars (` `, `;`, `,`, `&`) MUST NOT
+        // leak trailing suffixes in KV, Bearer, or URL authority contexts.
+        let r = SecretRedactor::new();
+        for sec in ["foo barbaz", "abc;def", "foo;bar", "sec;ret", "p,q&r"] {
+            r.register_secret(sec);
+        }
+        for word in ["password", "token", "bearer"] {
+            r.register_secret(word);
+        }
+        for (input, leaked) in [
+            ("password=foo barbaz ok", "barbaz"),
+            ("password=abc;def ok", "def"),
+            ("Authorization: Bearer foo;bar ok", ";bar"),
+            ("https://u:sec;ret@host/path", "ret"),
+            ("token=p,q&r ok", "q&r"),
+            // Single-word registered keywords still do NOT break structural redaction!
+            (&format!(r#"{{"password":"{S}"}}"#), S),
+            (&format!("Authorization: Bearer {S}"), S),
+            (&format!("mysql --password={S}"), S),
+        ] {
+            let out = r.redact(input);
+            assert!(
+                !out.contains(leaked),
+                "NEW-2 leak in {input:?} -> {out:?} (needle={leaked:?})"
+            );
+            assert!(out.contains(REDACTED_MARKER), "expected redaction: {out:?}");
+        }
+
+        // M036-LIVE-3: Registered secret containing literal `%` MUST match percent-encoded `%25`.
+        let r_pct = SecretRedactor::new();
+        r_pct.register_secret(r"p%q+r\s");
+        let enc_out = r_pct.redact(r"x=p%25q%2Br%5Cs");
+        assert_eq!(enc_out, format!("x={REDACTED_MARKER}"));
+        let raw_out = r_pct.redact(r"x=p%q+r\s");
+        assert_eq!(raw_out, format!("x={REDACTED_MARKER}"));
     }
 }
