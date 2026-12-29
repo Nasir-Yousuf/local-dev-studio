@@ -1297,7 +1297,7 @@ impl MetadataDb {
         exe_path: &str,
         config_path: &str,
     ) -> Result<(), CoreError> {
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE mysql_instances
              SET last_pid = ?2,
                  last_pid_start_time = ?3,
@@ -1312,7 +1312,118 @@ impl MetadataDb {
                 config_path
             ],
         )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "MySQL instance '{instance_id}' not found when updating process identity."
+            )));
+        }
         Ok(())
+    }
+
+    /// Atomically persists a MySQL instance's process identity in `mysql_instances` and
+    /// conditionally updates the legacy singleton `services["mysql"]` row within a single SQLite
+    /// transaction (Phase 6 M1.2 / M1.1-R1).
+    ///
+    /// Never swallows DB read errors and rolls back completely if the instance row is missing or
+    /// either SQL statement fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_mysql_process_identity_tx<F>(
+        &mut self,
+        singleton_row: &ServiceDbRow,
+        instance_id: &str,
+        pid: u32,
+        creation_time_100ns: &str,
+        exe_path: &str,
+        config_path: &str,
+        should_update_singleton: F,
+    ) -> Result<bool, CoreError>
+    where
+        F: FnOnce(Option<&ServiceDbRow>) -> bool,
+    {
+        let tx = self.conn.transaction()?;
+        let existing_singleton = tx
+            .query_row(
+                "SELECT name, desired_port, bind_address, auto_start, last_clean_stop_at,
+                        last_pid, last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+                 FROM services WHERE name = 'mysql'",
+                [],
+                |row| {
+                    let port: i64 = row.get(1)?;
+                    let auto_start: i64 = row.get(3)?;
+                    let last_pid: Option<i64> = row.get(5)?;
+                    Ok(ServiceDbRow {
+                        name: row.get(0)?,
+                        desired_port: port.clamp(0, u16::MAX as i64) as u16,
+                        bind_address: row.get(2)?,
+                        auto_start: auto_start != 0,
+                        last_clean_stop_at: row.get(4)?,
+                        last_pid: last_pid.map(|p| p as u32),
+                        last_pid_start_time: row.get(6)?,
+                        exe_path: row.get(7)?,
+                        runtime_id: row.get(8)?,
+                        config_path: row.get(9)?,
+                        data_dir: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let updated = tx.execute(
+            "UPDATE mysql_instances
+             SET last_pid = ?2,
+                 last_pid_start_time = ?3,
+                 exe_path = ?4,
+                 config_path = ?5
+             WHERE id = ?1",
+            params![
+                instance_id,
+                i64::from(pid),
+                creation_time_100ns,
+                exe_path,
+                config_path
+            ],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "MySQL instance '{instance_id}' not found when persisting process identity."
+            )));
+        }
+
+        let update_singleton = should_update_singleton(existing_singleton.as_ref());
+        if update_singleton {
+            tx.execute(
+                "INSERT INTO services (
+                    name, desired_port, bind_address, auto_start, last_clean_stop_at,
+                    last_pid, last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+                ) VALUES ('mysql', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                ON CONFLICT(name) DO UPDATE SET
+                    desired_port = excluded.desired_port,
+                    bind_address = excluded.bind_address,
+                    auto_start = excluded.auto_start,
+                    last_clean_stop_at = excluded.last_clean_stop_at,
+                    last_pid = excluded.last_pid,
+                    last_pid_start_time = excluded.last_pid_start_time,
+                    exe_path = excluded.exe_path,
+                    runtime_id = excluded.runtime_id,
+                    config_path = excluded.config_path,
+                    data_dir = excluded.data_dir",
+                params![
+                    singleton_row.desired_port as i64,
+                    singleton_row.bind_address,
+                    singleton_row.auto_start as i64,
+                    singleton_row.last_clean_stop_at,
+                    singleton_row.last_pid.map(i64::from),
+                    singleton_row.last_pid_start_time,
+                    singleton_row.exe_path,
+                    singleton_row.runtime_id,
+                    singleton_row.config_path,
+                    singleton_row.data_dir,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(update_singleton)
     }
 
     /// Reads per-instance persisted MySQL process identity rows (`mysql_instances` where
@@ -1355,7 +1466,7 @@ impl MetadataDb {
         clean_stop: bool,
     ) -> Result<(), CoreError> {
         let stop_ts = clean_stop.then(|| Utc::now().to_rfc3339());
-        self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE mysql_instances
              SET last_pid = NULL,
                  last_pid_start_time = NULL,
@@ -1365,7 +1476,66 @@ impl MetadataDb {
              WHERE id = ?1",
             params![instance_id, stop_ts],
         )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "MySQL instance '{instance_id}' not found when clearing process identity."
+            )));
+        }
         Ok(())
+    }
+
+    /// Atomically clears a MySQL instance's process identity in `mysql_instances`, and clears the
+    /// legacy singleton `services["mysql"]` row ONLY if its `runtime_id` matches `instance_id`
+    /// (Phase 6 M1.2 / M1.1-R2). Never swallows read errors or leaves partial state.
+    pub fn clear_mysql_process_identity_tx(
+        &mut self,
+        instance_id: &str,
+        clean_stop: bool,
+    ) -> Result<bool, CoreError> {
+        let tx = self.conn.transaction()?;
+        let legacy_runtime_id: Option<String> = tx
+            .query_row(
+                "SELECT runtime_id FROM services WHERE name = 'mysql'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+
+        let stop_ts = clean_stop.then(|| Utc::now().to_rfc3339());
+        let updated = tx.execute(
+            "UPDATE mysql_instances
+             SET last_pid = NULL,
+                 last_pid_start_time = NULL,
+                 exe_path = NULL,
+                 config_path = NULL,
+                 last_clean_stop_at = COALESCE(?2, last_clean_stop_at)
+             WHERE id = ?1",
+            params![instance_id, stop_ts],
+        )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!(
+                "MySQL instance '{instance_id}' not found when clearing process identity."
+            )));
+        }
+
+        let clear_singleton = legacy_runtime_id.as_deref() == Some(instance_id);
+        if clear_singleton {
+            tx.execute(
+                "UPDATE services
+                 SET last_pid = NULL,
+                     last_pid_start_time = NULL,
+                     exe_path = NULL,
+                     config_path = NULL,
+                     data_dir = NULL,
+                     last_clean_stop_at = COALESCE(?1, last_clean_stop_at)
+                 WHERE name = 'mysql'",
+                params![stop_ts],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(clear_singleton)
     }
 
     /// Registers a new project in SQLite metadata without ever silently overwriting an existing
@@ -2070,5 +2240,161 @@ mod tests {
                 .is_none()
         );
         assert!(!db.is_runtime_referenced("composer-2.10").unwrap());
+    }
+
+    #[test]
+    fn mysql_identity_tx_rolls_back_on_write_error_read_error_and_missing_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("tx.sqlite");
+        let mut db = MetadataDb::open(&db_path).unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.upsert_runtime(&RuntimeDbRow {
+            id: "rt-1".into(),
+            kind: "mysql".into(),
+            version: "8.4.3".into(),
+            source: "managed".into(),
+            install_path: tmp.path().display().to_string(),
+            sha256: None,
+            verified_at: None,
+            is_default: false,
+            created_at: now,
+            metadata_json: None,
+            install_status: "installed".into(),
+            verification_status: "verified".into(),
+            arch: "x64".into(),
+        })
+        .unwrap();
+        db.upsert_mysql_instance(&MysqlInstanceDbRow {
+            id: "mysql-a".into(),
+            runtime_id: "rt-1".into(),
+            data_dir: tmp.path().join("dd-a").display().to_string(),
+            port: 3307,
+            bind_address: "127.0.0.1".into(),
+            pipe_name: None,
+            credential_ref: None,
+            initialized_at: Some("2026-01-01T00:00:00Z".into()),
+            last_clean_stop_at: None,
+            last_pid: None,
+            last_pid_start_time: None,
+        })
+        .unwrap();
+
+        let svc_row = ServiceDbRow {
+            name: "mysql".into(),
+            desired_port: 3307,
+            bind_address: "127.0.0.1".into(),
+            auto_start: false,
+            last_clean_stop_at: None,
+            last_pid: Some(4242),
+            last_pid_start_time: Some("9999".into()),
+            exe_path: Some("mysqld.exe".into()),
+            runtime_id: Some("mysql-a".into()),
+            config_path: Some("my.ini".into()),
+            data_dir: Some(tmp.path().join("dd-a").display().to_string()),
+        };
+
+        // 1. Inject real SQLite failure on `services` INSERT -> `mysql_instances` MUST roll back!
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_services_insert BEFORE INSERT ON services
+                 BEGIN SELECT RAISE(ABORT, 'injected services write error'); END;",
+            )
+            .unwrap();
+        assert!(
+            db.persist_mysql_process_identity_tx(
+                &svc_row,
+                "mysql-a",
+                4242,
+                "9999",
+                "mysqld.exe",
+                "my.ini",
+                |_| true,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.get_mysql_instance("mysql-a").unwrap().unwrap().last_pid,
+            None,
+            "mysql_instances update MUST roll back atomically on services INSERT error"
+        );
+
+        // 2. Remove insert trigger, persist cleanly, then inject UPDATE failure on clear.
+        db.conn
+            .execute_batch("DROP TRIGGER fail_services_insert;")
+            .unwrap();
+        assert!(
+            db.persist_mysql_process_identity_tx(
+                &svc_row,
+                "mysql-a",
+                4242,
+                "9999",
+                "mysqld.exe",
+                "my.ini",
+                |_| true,
+            )
+            .unwrap()
+        );
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_services_update BEFORE UPDATE ON services
+                 BEGIN SELECT RAISE(ABORT, 'injected services clear error'); END;",
+            )
+            .unwrap();
+        assert!(db.clear_mysql_process_identity_tx("mysql-a", true).is_err());
+        assert_eq!(
+            db.get_mysql_instance("mysql-a").unwrap().unwrap().last_pid,
+            Some(4242),
+            "mysql_instances clear MUST roll back atomically on services UPDATE error"
+        );
+
+        // 3. Missing instance ID returns NotFound and leaves `services["mysql"]` untouched.
+        db.conn
+            .execute_batch("DROP TRIGGER fail_services_update;")
+            .unwrap();
+        assert!(matches!(
+            db.persist_mysql_process_identity_tx(
+                &svc_row,
+                "mysql-missing",
+                5555,
+                "1111",
+                "mysqld.exe",
+                "my.ini",
+                |_| true,
+            ),
+            Err(CoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            db.clear_mysql_process_identity_tx("mysql-missing", true),
+            Err(CoreError::NotFound(_))
+        ));
+        assert_eq!(
+            db.get_service("mysql")
+                .unwrap()
+                .unwrap()
+                .runtime_id
+                .as_deref(),
+            Some("mysql-a")
+        );
+
+        // 4. Dropped `services` table forces real read error on both persist and clear tx.
+        db.conn.execute_batch("DROP TABLE services;").unwrap();
+        assert!(
+            db.persist_mysql_process_identity_tx(
+                &svc_row,
+                "mysql-a",
+                7777,
+                "2222",
+                "mysqld.exe",
+                "my.ini",
+                |_| true,
+            )
+            .is_err()
+        );
+        assert!(db.clear_mysql_process_identity_tx("mysql-a", true).is_err());
+        assert_eq!(
+            db.get_mysql_instance("mysql-a").unwrap().unwrap().last_pid,
+            Some(4242),
+            "read error on services must not alter mysql_instances"
+        );
     }
 }
