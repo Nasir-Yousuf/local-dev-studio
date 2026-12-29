@@ -96,4 +96,47 @@ Strictly left out of M0 (assigned to M1–M7 per [PHASE-6-ROADMAP-ASSESSMENT.md]
 
 ---
 
-**STOP:** Phase 6 M0 is complete and verified. Awaiting your review and explicit approval before starting **Phase 6 M1**.
+## 6. CRIT-1 Security Follow-Up — Privileged File Deletion & Data Root Boundary (`cbfef3c`)
+
+### Investigation Findings (Confirmed Against Prior HEAD `514013c`)
+Tracing `localdev-helper/src/main.rs` → `localdev-domains/src/apply.rs` → `elevation.rs` confirmed three real weaknesses remaining after initial M0:
+1. **Unconditional privileged deletion:** `localdev-helper/src/main.rs` called `secure_unlink_file(&req_path)` on **every** exit path (invalid JSON, expired TTL, hash mismatch, or hosts error), even though `invoke_elevated_helper()` already owns `secure_req: SecureTempFile` whose `Drop` deletes the file unelevated.
+2. **Permissive filename & hardlink gap:** `validate_helper_request_path()` accepted arbitrary `localdev-hosts-*.json` names (not strict UUID v4), and `read_capped_no_reparse()` did not check NTFS link count (`nNumberOfLinks == 1`) on the open handle — allowing a hardlinked request filename to alias another file.
+3. **Unvalidated `.resp` creation:** `write_response_no_reparse()` ran even on hash mismatch, invalid JSON, expired TTL, or `system_hosts_path()` errors.
+
+### Remediation Implemented (`cbfef3c`)
+- **Zero elevated file deletion:** Removed `secure_unlink_file(&req_path)` completely from `crates/localdev-helper/src/main.rs`. Request cleanup is owned solely by the unelevated caller's RAII `SecureTempFile::drop`.
+- **Strict UUID v4 filename validation:** `validate_helper_request_path()` now requires lowercase hyphenated UUID v4 (`localdev-hosts--<uuid-v4>.json` from `SecureTempFile::create`, or `localdev-hosts-<uuid-v4>.json`).
+- **NTFS hardlink refusal:** `read_capped_no_reparse()` calls `GetFileInformationByHandle` on the already-open `FILE_FLAG_OPEN_REPARSE_POINT` handle and rejects any file with `nNumberOfLinks != 1`.
+- **Gated `.resp` creation:** Added `verify_helper_request_file()` (`localdev-domains/src/apply.rs`) verifying SHA-256, open-handle reparse/hardlink/size, JSON parse, schema, TTL, `*.test` domains, and loopback IPs. `localdev-helper.exe` writes `.resp` (via `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`, capped at `16 KiB`) **only after** `verify_helper_request_file()` succeeds; `system_hosts_path()` failure also emits zero disk writes.
+- **OS exit code fallback:** `invoke_elevated_helper()` (`elevation.rs`) now reads `GetExitCodeProcess` before `CloseHandle` so early rejections without `.resp` still return exact deterministic codes (`10`, `11`, `14`).
+
+### Regression Tests (`crates/localdev-helper/tests/helper_cli.rs` — 7/7 Passed)
+1. `version_flag_exits_zero_and_bad_argv_rejected`
+2. `rejects_arbitrary_request_path_without_writing_resp_or_deleting_target` (even with matching SHA-256)
+3. `attacker_cache_ipc_cannot_trigger_privileged_deletion_or_unvalidated_resp` (non-UUID, valid UUID + matching SHA + invalid JSON, valid UUID + hash mismatch)
+4. `rejects_hardlinked_request_file_without_deleting_or_writing_resp` (real NTFS hardlink `nNumberOfLinks == 2`)
+5. `refuses_to_overwrite_existing_resp_file` (`CREATE_NEW` preserves sentinel)
+6. `rejects_windows_junction_ipc_directory_without_writing_outside` (real `mklink /J` junction)
+7. `legitimate_secure_temp_file_request_passes_validation_and_applies_to_temp_hosts` (real `SecureTempFile` round-trip against temp `hosts`, caller `drop` cleanup)
+
+### Follow-Up Verification Results
+| Check | Result |
+| :--- | :--- |
+| `cargo fmt --all -- --check` | **Passed** |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **Passed (`0` warnings across 12 crates)** |
+| `cargo test --workspace` | **172 passed, 0 failed, 1 ignored (`OQ-4.4`)** (`helper_cli.rs`: `7/7`) |
+| `cargo build --release -p localdev-helper -p localdev-studio` | **Passed** (`localdev-helper.exe`: `2,119,168` B; `localdev-studio.exe`: `24,082,944` B) |
+| `npm run typecheck` | **Passed (`0` errors)** |
+| `npm test -- --run` | **18/18 passed** |
+| `npm run build` | **Passed** (`dist/assets/index-EHEsPEUy.js` `424.43 kB`, `index-DQOrRXxQ.css` `29.13 kB`) |
+| Real Windows `hosts` | **`880` bytes**, SHA-256 `73EE88852E5E134A5A2B5836170F0BD244BDA6B48B011377A96575BE331E9F65` (**untouched**) |
+
+### Remaining Architectural Limitation (Requires Review Before M2)
+- With a file-based `--request <path>` protocol, **no pure path check can cryptographically prove** that `<anything>\cache\ipc\` belongs to the configured `DataRoot` without either (a) pinning to `%LOCALAPPDATA%\LocalDevStudio\ipc\` (which breaks Over-The-Shoulder cross-user admin UAC) or (b) adding SQLite/config parsing into the elevated helper (violating minimal-helper isolation).
+- Privileged **file deletion** and **unvalidated `.resp` creation** are now **completely eliminated**. The sole remaining residual case is that an attacker who already holds a user-approved UAC click on a schema-valid, unexpired, matching-SHA-256 `HelperRequest` JSON inside an attacker-created `cache\ipc\` could cause one `CREATE_NEW` `.resp` write beside it.
+- **Recommended architectural resolution (awaiting approval — proposed for Phase 6 M2 alongside `HIGH-5`):** Replace file-based `--request`/`--sha256`/`.resp` IPC with an **authenticated local Named Pipe** (`\\.\pipe\localdev-hosts-<csprng-uuid>`, `PIPE_REJECT_REMOTE_CLIENTS`, scoped DACL), eliminating **all** disk IPC files and non-`hosts` writes while supporting both same-user and OTS UAC.
+
+---
+
+**STOP:** Phase 6 M0 and the CRIT-1 security follow-up are complete and verified. Awaiting your review and explicit approval before starting **Phase 6 M1**.
