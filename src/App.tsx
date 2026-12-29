@@ -30,7 +30,9 @@ import {
   deleteMysqlUser,
   detectDownloads,
   discoverRuntimesFromDisk,
+  downloadAndInstallRuntime,
   dropMysqlDatabase,
+  fetchOfficialOffers,
   getApacheDiagnostics,
   getApacheLogs,
   getDoctorSnapshot,
@@ -43,6 +45,7 @@ import {
   grantMysqlDatabase,
   hasTauriBridge,
   importCaBundle,
+  importDetectedArchive,
   importRuntimeArchive,
   initializeMysqlInstance,
   inspectCaBundle,
@@ -113,6 +116,7 @@ import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
 import { MysqlManagerSection } from "./features/runtimes/MysqlManagerSection";
 import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
+import { QuickSetupSection } from "./features/runtimes/QuickSetupSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
 import type {
   ApacheDiagnostics,
@@ -120,6 +124,7 @@ import type {
   ApacheOverview,
   ApiError,
   AppSettings,
+  AvailableRuntimeOffer,
   BackupRecord,
   CaBundleInfo,
   ComposerConfigSettings,
@@ -151,6 +156,7 @@ import type {
 } from "./types/ipc";
 
 type NavSection = "overview" | "projects" | "runtimes" | "domains" | "processes" | "logs" | "settings";
+type RuntimeTab = "quick" | "php" | "composer" | "apache" | "mysql" | "import";
 
 interface PendingAction {
   title: string;
@@ -191,6 +197,9 @@ function formatError(err: unknown): string {
 
 export default function App() {
   const [section, setSection] = useState<NavSection>("overview");
+  const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("quick");
+  const [offers, setOffers] = useState<AvailableRuntimeOffer[]>([]);
+  const [offersLoading, setOffersLoading] = useState(false);
   const [doctor, setDoctor] = useState<DoctorSnapshot | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [draftSettings, setDraftSettings] = useState<AppSettings | null>(null);
@@ -868,11 +877,137 @@ export default function App() {
                 setNotice(null);
                 setError(msg);
               }}
+              onGoToRuntimes={() => {
+                setRuntimeTab("quick");
+                setSection("runtimes");
+              }}
             />
           )}
 
           {section === "runtimes" && (
             <div className="space-y-4">
+              {/* Clean Sub-Tabs */}
+              <div
+                className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2 dark:border-slate-800"
+                role="tablist"
+                aria-label="Runtime management tabs"
+              >
+                {(
+                  [
+                    { id: "quick", label: "Quick Setup", ok: false },
+                    {
+                      id: "php",
+                      label: "PHP",
+                      ok: (phpOverview?.managed.length ?? 0) > 0,
+                    },
+                    {
+                      id: "composer",
+                      label: "Composer",
+                      ok: (composerOverview?.managed.length ?? 0) > 0,
+                    },
+                    {
+                      id: "apache",
+                      label: "Apache",
+                      ok: (apacheOverview?.managed.length ?? 0) > 0,
+                    },
+                    {
+                      id: "mysql",
+                      label: "MySQL",
+                      ok: (mysqlOverview?.managed.length ?? 0) > 0,
+                    },
+                    { id: "import", label: "Import Archive", ok: false },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={runtimeTab === t.id}
+                    onClick={() => setRuntimeTab(t.id)}
+                    className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium ${
+                      runtimeTab === t.id
+                        ? "border-slate-900 bg-slate-900 text-white dark:border-sky-600 dark:bg-sky-600"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                    }`}
+                  >
+                    {t.id !== "quick" && t.id !== "import" && (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          t.ok ? "bg-emerald-500" : "bg-slate-400"
+                        }`}
+                      />
+                    )}
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {runtimeTab === "quick" && (
+                <QuickSetupSection
+                  phpOverview={phpOverview}
+                  composerOverview={composerOverview}
+                  apacheOverview={apacheOverview}
+                  mysqlOverview={mysqlOverview}
+                  caBundle={caBundle}
+                  guides={guides}
+                  detected={detectedArchives}
+                  offers={offers}
+                  offersLoading={offersLoading}
+                  busy={loading}
+                  onRefreshOffers={() => {
+                    if (!bridgeAvailable) return;
+                    setOffersLoading(true);
+                    setError(null);
+                    void fetchOfficialOffers()
+                      .then((list) => {
+                        setOffers(list);
+                        setNotice(
+                          `Loaded ${list.length} official verified release(s). Click Install to review and proceed.`,
+                        );
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setOffersLoading(false));
+                  }}
+                  onRequestDownloadInstall={(offer) => {
+                    setPending({
+                      title: `Download and install ${offer.display_name}?`,
+                      description: `Source: ${offer.download_url}\nLicense: ${offer.license}\nSHA-256: ${offer.expected_checksum}\n\nThe file will be downloaded to cache, verified via SHA-256 (aborted on mismatch), extracted into your isolated Data Root, and set as default if none is active.`,
+                      confirmLabel: `Install ${offer.display_name}`,
+                      run: async () => {
+                        setLoading(true);
+                        try {
+                          const res = await downloadAndInstallRuntime(offer, true);
+                          setNotice(res.message);
+                          await refreshAll();
+                        } finally {
+                          setLoading(false);
+                        }
+                      },
+                    });
+                  }}
+                  onRequestQuickImport={(archive) => {
+                    setPending({
+                      title: `Import ${archive.filename}?`,
+                      description: `Detected ${archive.guessed_kind?.toUpperCase() ?? "runtime"} (${archive.guessed_version ?? "local"}) from ${archive.source_label}.\nRuntime ID: ${archive.suggested_id ?? "auto"}\n\nThis archive has no pre-verified checksum manifest attached. LocalDev Studio will still run ZIP/PHAR safety validation and never overwrite existing installations.`,
+                      confirmLabel: "Import Anyway",
+                      run: async () => {
+                        setLoading(true);
+                        try {
+                          const res = await importDetectedArchive(archive.path, true);
+                          setNotice(res.message);
+                          await refreshAll();
+                        } finally {
+                          setLoading(false);
+                        }
+                      },
+                    });
+                  }}
+                  onOpenOfficialUrl={requestOpenUrl}
+                  onOpenTab={(tab) => setRuntimeTab(tab)}
+                />
+              )}
+
+              {runtimeTab === "php" && (
               <PhpManagerSection
                 overview={phpOverview}
                 caBundle={caBundle}
@@ -930,6 +1065,8 @@ export default function App() {
                     .finally(() => setLoading(false));
                 }}
               />
+              )}
+              {runtimeTab === "composer" && (
               <ComposerManagerSection
                 overview={composerOverview}
                 config={composerConfig}
@@ -1013,6 +1150,8 @@ export default function App() {
                     .finally(() => setLoading(false));
                 }}
               />
+              )}
+              {runtimeTab === "apache" && (
               <ApacheManagerSection
                 overview={apacheOverview}
                 phpOverview={phpOverview}
@@ -1157,6 +1296,8 @@ export default function App() {
                     .catch((e) => setError(formatError(e)));
                 }}
               />
+              )}
+              {runtimeTab === "mysql" && (
               <MysqlManagerSection
                 overview={mysqlOverview}
                 probe={mysqlProbe}
@@ -1372,6 +1513,8 @@ export default function App() {
                     .catch((e) => setError(formatError(e)));
                 }}
               />
+              )}
+              {runtimeTab === "import" && (
               <RuntimeManagerPanel
               guides={guides}
               runtimes={runtimes}
@@ -1432,6 +1575,7 @@ export default function App() {
                   .catch((e) => setError(formatError(e)));
               }}
               />
+              )}
             </div>
           )}
 

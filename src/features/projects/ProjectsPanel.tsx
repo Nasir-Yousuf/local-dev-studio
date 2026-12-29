@@ -63,6 +63,7 @@ interface ProjectsPanelProps {
   onPreviewDb: (id: string, instId: string, dbName: string, dbUser: string) => void;
   onApplyDb: (id: string, preview: DbProvisionPreview, updateEnv: boolean) => void;
   onRunArtisan: (id: string, action: ArtisanAction) => void;
+  onGoToRuntimes?: () => void;
   onPreviewKeyGenerate: (id: string) => void;
   onLoadEnv: (id: string, revealKeys: string[]) => void;
   onPreviewEnv: (id: string, edits: EnvEdit[]) => void;
@@ -359,6 +360,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
         composerRuntimeIds={props.composerRuntimeIds}
         mysqlInstanceIds={props.mysqlInstanceIds}
         busy={props.busy}
+        onGoToRuntimes={props.onGoToRuntimes}
         onSubmit={(payload) => {
           props.onCreateWizardSubmit(payload);
           setShowCreate(false);

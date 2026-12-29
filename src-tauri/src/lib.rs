@@ -59,10 +59,15 @@ use localdev_php::{
 };
 use localdev_process::{ProcessDiagnostics, ProcessManager, ProcessSummary, RecoveryOutcome};
 use localdev_runtime::{
-    DetectedArchive, ExtractionLimits, ImportRuntimeRequest, OfficialVendorGuide, RecoveryReport,
-    RuntimeMetadata, ValidationReport, detect_downloaded_archives, discover_runtimes_from_disk,
-    import_runtime_archive, list_registered_runtimes, official_vendor_guides,
-    recover_interrupted_imports, remove_managed_runtime, validate_runtime_installation,
+    AvailableRuntimeOffer, ChecksumAlgorithm, DetectedArchive, DistributionSource,
+    ExtractionLimits, ImportRuntimeRequest, MAX_CA_BUNDLE_DOWNLOAD_BYTES,
+    MAX_COMPOSER_DOWNLOAD_BYTES, MAX_PHP_DOWNLOAD_BYTES, OfficialVendorGuide, RecoveryReport,
+    RuntimeKind, RuntimeMetadata, ValidationReport, detect_downloaded_archives_in_dirs,
+    discover_runtimes_from_disk, download_verified_file, fetch_ca_bundle_latest,
+    fetch_composer_latest, fetch_php_latest_nts_x64, import_runtime_archive,
+    list_registered_runtimes, official_vendor_guides, parse_runtime_filename,
+    recover_interrupted_imports, remove_managed_runtime, validate_allowed_download_url,
+    validate_runtime_installation,
 };
 use localdev_win::{
     OFFICIAL_MSVC_BUILD_TOOLS_URL, OFFICIAL_VC_REDIST_URL, PortConflictReport, PrerequisiteCheck,
@@ -624,11 +629,380 @@ fn runtime_list(state: State<'_, AppState>) -> Result<Vec<RuntimeMetadata>, ApiE
 }
 
 #[tauri::command]
-fn runtime_detect_downloads() -> Vec<DetectedArchive> {
-    let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
-        return Vec::new();
+fn runtime_detect_downloads(state: State<'_, AppState>) -> Vec<DetectedArchive> {
+    let cache_dir = state.db.lock().ok().and_then(|db| {
+        current_paths(&db)
+            .ok()
+            .map(|(_, p)| p.cache_downloads_dir())
+    });
+    let user_dl = std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"));
+
+    let mut dirs: Vec<(&Path, &str)> = Vec::new();
+    if let Some(ref c) = cache_dir {
+        dirs.push((c.as_path(), "cache"));
+    }
+    if let Some(ref u) = user_dl {
+        dirs.push((u.as_path(), "Downloads"));
+    }
+    detect_downloaded_archives_in_dirs(&dirs)
+}
+
+fn try_wire_ca_into_php(paths: &StoragePaths, db: &MetadataDb, runtime_id: &str) -> bool {
+    let bundle = inspect_managed_ca_bundle(paths);
+    if !bundle.exists {
+        return false;
+    }
+    let Ok(phps) = discover_managed_php_installations(paths, db) else {
+        return false;
     };
-    detect_downloaded_archives(&profile.join("Downloads"))
+    let Some(php) = phps
+        .into_iter()
+        .find(|p| p.runtime_id.as_deref() == Some(runtime_id))
+    else {
+        return false;
+    };
+    let Some(install_dir) = PathBuf::from(&php.executable_path)
+        .parent()
+        .map(PathBuf::from)
+    else {
+        return false;
+    };
+    let Ok(ini_path) = ensure_managed_ini_from_template(paths, runtime_id, &install_dir) else {
+        return false;
+    };
+    wire_ca_bundle_into_php_ini(
+        paths,
+        runtime_id,
+        Path::new(&php.executable_path),
+        &ini_path,
+        Path::new(&bundle.path),
+    )
+    .is_ok()
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuickInstallResult {
+    pub offer_kind: String,
+    pub runtime_id: String,
+    pub version: String,
+    pub set_as_default: bool,
+    pub ca_wired: bool,
+    pub message: String,
+}
+
+#[tauri::command]
+async fn runtime_fetch_official_offers() -> Result<Vec<AvailableRuntimeOffer>, ApiError> {
+    let mut offers = Vec::new();
+    let (php, comp, ca) = tokio::join!(
+        fetch_php_latest_nts_x64(),
+        fetch_composer_latest(),
+        fetch_ca_bundle_latest()
+    );
+    if let Ok(p) = php {
+        offers.push(p);
+    }
+    if let Ok(c) = comp {
+        offers.push(c);
+    }
+    if let Ok(b) = ca {
+        offers.push(b);
+    }
+    if offers.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::IoError,
+            "Could not reach official runtime feeds (windows.php.net, getcomposer.org, curl.se).",
+        )
+        .with_remediation(
+            "Check your internet connection or use offline archive import under 'Import Archive'.",
+        ));
+    }
+    Ok(offers)
+}
+
+#[tauri::command]
+async fn runtime_download_and_install(
+    state: State<'_, AppState>,
+    offer: AvailableRuntimeOffer,
+    confirmed: bool,
+) -> Result<QuickInstallResult, ApiError> {
+    if !confirmed {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Explicit user confirmation is required before downloading a runtime.",
+        ));
+    }
+    validate_allowed_download_url(&offer.download_url).map_err(ApiError::from)?;
+    let max_bytes = match offer.offer_kind.as_str() {
+        "php" => MAX_PHP_DOWNLOAD_BYTES,
+        "composer" => MAX_COMPOSER_DOWNLOAD_BYTES,
+        "ca_bundle" => MAX_CA_BUNDLE_DOWNLOAD_BYTES,
+        other => {
+            return Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("Unsupported automated download kind '{other}'."),
+            ));
+        }
+    };
+    if offer.filename.contains("..")
+        || offer.filename.contains('/')
+        || offer.filename.contains('\\')
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Invalid offer filename.",
+        ));
+    }
+
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    let dest_path = paths.cache_downloads_dir().join(&offer.filename);
+    let downloaded_path = download_verified_file(
+        &offer.download_url,
+        &dest_path,
+        &offer.expected_checksum,
+        max_bytes,
+    )
+    .await
+    .map_err(ApiError::from)?;
+
+    let dl_str = downloaded_path.display().to_string();
+    let offer_clone = offer.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let mut settings = db.get_settings().map_err(ApiError::from)?;
+
+        match offer_clone.offer_kind.as_str() {
+            "ca_bundle" => {
+                let imported = import_ca_bundle(
+                    &paths,
+                    Path::new(&dl_str),
+                    Some(&offer_clone.expected_checksum),
+                    &CancellationToken::new(),
+                )
+                .map_err(ApiError::from)?;
+                let mut ca_wired = false;
+                if let Some(ref php_id) = settings.default_php_runtime_id {
+                    ca_wired = try_wire_ca_into_php(&paths, &db, php_id);
+                }
+                Ok(QuickInstallResult {
+                    offer_kind: "ca_bundle".into(),
+                    runtime_id: "cacert".into(),
+                    version: format!("{} certs", imported.certificate_count),
+                    set_as_default: false,
+                    ca_wired,
+                    message: if ca_wired {
+                        format!(
+                            "Installed CA bundle ({} certs) and wired into active PHP.",
+                            imported.certificate_count
+                        )
+                    } else {
+                        format!(
+                            "Installed CA bundle ({} certs). It will be wired once PHP is installed.",
+                            imported.certificate_count
+                        )
+                    },
+                })
+            }
+            "php" => {
+                let req = ImportRuntimeRequest {
+                    id: offer_clone.id.clone(),
+                    kind: RuntimeKind::Php,
+                    version: offer_clone.version.clone(),
+                    arch: localdev_runtime::RuntimeArch::X64,
+                    archive_path: dl_str,
+                    signature_path: None,
+                    checksum_algorithm: ChecksumAlgorithm::Sha256,
+                    expected_checksum: Some(offer_clone.expected_checksum.clone()),
+                    allow_unverified: false,
+                    required_relative_files: vec![],
+                    notes: Some(offer_clone.notes.clone()),
+                    source: DistributionSource::OfficialGuide,
+                };
+                let cancel = CancellationToken::new();
+                let meta = import_runtime_archive(
+                    &paths,
+                    &db,
+                    &req,
+                    &ExtractionLimits::default(),
+                    &cancel,
+                )
+                .map_err(ApiError::from)?;
+                let mut set_as_default = false;
+                if settings.default_php_runtime_id.is_none() {
+                    settings.default_php_runtime_id = Some(meta.id.clone());
+                    db.save_settings(&settings).map_err(ApiError::from)?;
+                    set_as_default = true;
+                }
+                let ca_wired = try_wire_ca_into_php(&paths, &db, &meta.id);
+                Ok(QuickInstallResult {
+                    offer_kind: "php".into(),
+                    runtime_id: meta.id.clone(),
+                    version: meta.version.clone(),
+                    set_as_default,
+                    ca_wired,
+                    message: format!(
+                        "Installed PHP {} (SHA-256 verified){}.",
+                        meta.version,
+                        if set_as_default { " and set as default" } else { "" }
+                    ),
+                })
+            }
+            "composer" => {
+                let req = ImportRuntimeRequest {
+                    id: offer_clone.id.clone(),
+                    kind: RuntimeKind::Composer,
+                    version: offer_clone.version.clone(),
+                    arch: localdev_runtime::RuntimeArch::X64,
+                    archive_path: dl_str,
+                    signature_path: None,
+                    checksum_algorithm: ChecksumAlgorithm::Sha256,
+                    expected_checksum: Some(offer_clone.expected_checksum.clone()),
+                    allow_unverified: false,
+                    required_relative_files: vec![],
+                    notes: Some(offer_clone.notes.clone()),
+                    source: DistributionSource::OfficialGuide,
+                };
+                let cancel = CancellationToken::new();
+                let meta = import_runtime_archive(
+                    &paths,
+                    &db,
+                    &req,
+                    &ExtractionLimits::default(),
+                    &cancel,
+                )
+                .map_err(ApiError::from)?;
+                let mut set_as_default = false;
+                if settings.default_composer_runtime_id.is_none() {
+                    settings.default_composer_runtime_id = Some(meta.id.clone());
+                    db.save_settings(&settings).map_err(ApiError::from)?;
+                    set_as_default = true;
+                }
+                Ok(QuickInstallResult {
+                    offer_kind: "composer".into(),
+                    runtime_id: meta.id.clone(),
+                    version: meta.version.clone(),
+                    set_as_default,
+                    ca_wired: false,
+                    message: format!(
+                        "Installed Composer {} (SHA-256 verified){}.",
+                        meta.version,
+                        if set_as_default { " and set as default" } else { "" }
+                    ),
+                })
+            }
+            other => Err(ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("Unsupported automated download kind '{other}'."),
+            )),
+        }
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+async fn runtime_import_detected_archive(
+    state: State<'_, AppState>,
+    archive_path: String,
+    allow_unverified: bool,
+) -> Result<QuickInstallResult, ApiError> {
+    let target = PathBuf::from(&archive_path);
+    let filename = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ApiError::new(ErrorCode::ValidationFailed, "Invalid archive filename."))?
+        .to_string();
+    let parsed = parse_runtime_filename(&filename).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::ValidationFailed,
+            format!("Could not recognize runtime metadata from filename '{filename}'."),
+        )
+        .with_remediation("Use the 'Import Archive' tab to specify Type, ID, and Version manually.")
+    })?;
+    let version = parsed.version.unwrap_or_else(|| "local".into());
+
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let mut settings = db.get_settings().map_err(ApiError::from)?;
+        let req = ImportRuntimeRequest {
+            id: parsed.suggested_id.clone(),
+            kind: parsed.kind,
+            version: version.clone(),
+            arch: parsed.arch,
+            archive_path,
+            signature_path: None,
+            checksum_algorithm: ChecksumAlgorithm::Sha256,
+            expected_checksum: None,
+            allow_unverified,
+            required_relative_files: vec![],
+            notes: Some("Imported from Downloads via Quick Setup.".into()),
+            source: DistributionSource::LocalImport,
+        };
+        let cancel = CancellationToken::new();
+        let meta = import_runtime_archive(&paths, &db, &req, &ExtractionLimits::default(), &cancel)
+            .map_err(ApiError::from)?;
+        let mut set_as_default = false;
+        match meta.kind {
+            RuntimeKind::Php if settings.default_php_runtime_id.is_none() => {
+                settings.default_php_runtime_id = Some(meta.id.clone());
+                db.save_settings(&settings).map_err(ApiError::from)?;
+                set_as_default = true;
+            }
+            RuntimeKind::Composer if settings.default_composer_runtime_id.is_none() => {
+                settings.default_composer_runtime_id = Some(meta.id.clone());
+                db.save_settings(&settings).map_err(ApiError::from)?;
+                set_as_default = true;
+            }
+            RuntimeKind::Apache if settings.default_apache_runtime_id.is_none() => {
+                settings.default_apache_runtime_id = Some(meta.id.clone());
+                db.save_settings(&settings).map_err(ApiError::from)?;
+                set_as_default = true;
+            }
+            RuntimeKind::Mysql if settings.default_mysql_runtime_id.is_none() => {
+                settings.default_mysql_runtime_id = Some(meta.id.clone());
+                db.save_settings(&settings).map_err(ApiError::from)?;
+                set_as_default = true;
+            }
+            _ => {}
+        }
+        Ok(QuickInstallResult {
+            offer_kind: meta.kind.as_str().into(),
+            runtime_id: meta.id.clone(),
+            version: meta.version.clone(),
+            set_as_default,
+            ca_wired: false,
+            message: format!(
+                "Imported {} ({}){}.",
+                meta.id,
+                meta.version,
+                if set_as_default {
+                    " and set as default"
+                } else {
+                    ""
+                }
+            ),
+        })
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
 }
 
 #[tauri::command]
@@ -3965,6 +4339,9 @@ pub fn run() {
             runtime_get_vendor_guides,
             runtime_list,
             runtime_detect_downloads,
+            runtime_fetch_official_offers,
+            runtime_download_and_install,
+            runtime_import_detected_archive,
             runtime_import_archive,
             runtime_validate,
             runtime_remove,

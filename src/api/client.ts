@@ -6,6 +6,7 @@ import type {
   ApacheLogResult,
   ApacheOverview,
   AppSettings,
+  AvailableRuntimeOffer,
   BackupRecord,
   CaBundleImportResult,
   CaBundleInfo,
@@ -45,6 +46,7 @@ import type {
   PortConflictReport,
   ProcessDiagnostics,
   ProcessSummary,
+  QuickInstallResult,
   RecoveryOutcome,
   RecoveryReport,
   RuntimeMetadata,
@@ -142,6 +144,30 @@ export async function listRuntimes(): Promise<RuntimeMetadata[]> {
 
 export async function detectDownloads(): Promise<DetectedArchive[]> {
   return invoke<DetectedArchive[]>("runtime_detect_downloads");
+}
+
+export async function fetchOfficialOffers(): Promise<AvailableRuntimeOffer[]> {
+  return invoke<AvailableRuntimeOffer[]>("runtime_fetch_official_offers");
+}
+
+export async function downloadAndInstallRuntime(
+  offer: AvailableRuntimeOffer,
+  confirmed: boolean,
+): Promise<QuickInstallResult> {
+  return invoke<QuickInstallResult>("runtime_download_and_install", {
+    offer,
+    confirmed,
+  });
+}
+
+export async function importDetectedArchive(
+  archivePath: string,
+  allowUnverified: boolean,
+): Promise<QuickInstallResult> {
+  return invoke<QuickInstallResult>("runtime_import_detected_archive", {
+    archivePath,
+    allowUnverified,
+  });
 }
 
 export async function importRuntimeArchive(

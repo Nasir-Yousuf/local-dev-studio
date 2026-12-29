@@ -20,6 +20,7 @@ interface ProjectCreateWizardProps {
   composerRuntimeIds: string[];
   mysqlInstanceIds: string[];
   busy: boolean;
+  onGoToRuntimes?: () => void;
   onSubmit: (payload: WizardSubmitPayload) => void;
   onClose: () => void;
 }
@@ -47,6 +48,7 @@ export function ProjectCreateWizard({
   composerRuntimeIds,
   mysqlInstanceIds,
   busy,
+  onGoToRuntimes,
   onSubmit,
   onClose,
 }: ProjectCreateWizardProps) {
@@ -167,6 +169,26 @@ export function ProjectCreateWizard({
 
         {step === 2 && (
           <div className="space-y-3">
+            {phpRuntimes.length === 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                <span>
+                  No managed PHP runtime installed yet. Install PHP &amp; Composer in{" "}
+                  <strong>Runtimes → Quick Setup</strong> first.
+                </span>
+                {onGoToRuntimes && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onGoToRuntimes();
+                    }}
+                    className="rounded bg-amber-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-800"
+                  >
+                    Go to Runtimes
+                  </button>
+                )}
+              </div>
+            )}
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="block space-y-1">
                 <span className="font-medium">Managed PHP Runtime (per-project)</span>
@@ -218,22 +240,22 @@ export function ProjectCreateWizard({
               </label>
               {provisionDb && (
                 <div className="space-y-2 pt-1">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                    <label className="space-y-1">
-                      <span className="text-[10px] text-slate-500">MySQL Instance</span>
-                      <select
-                        value={mysqlInstId}
-                        onChange={(e) => setMysqlInstId(e.target.value)}
-                        className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                      >
-                        <option value="">Select instance…</option>
-                        {mysqlInstanceIds.map((id) => (
-                          <option key={id} value={id}>
-                            {id}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-slate-500">MySQL Instance</span>
+                    <select
+                      value={mysqlInstId}
+                      onChange={(e) => setMysqlInstId(e.target.value)}
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                    >
+                      <option value="">Select instance…</option>
+                      {mysqlInstanceIds.map((id) => (
+                        <option key={id} value={id}>
+                          {id}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="space-y-1">
                       <span className="text-[10px] text-slate-500">Database (max 64)</span>
                       <input

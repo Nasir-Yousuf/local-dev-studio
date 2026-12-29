@@ -47,6 +47,7 @@ interface ProjectsContainerProps {
   mysqlOverview: MysqlOverview | null;
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
+  onGoToRuntimes?: () => void;
 }
 
 function fmtErr(err: unknown): string {
@@ -66,6 +67,7 @@ export function ProjectsContainer({
   mysqlOverview,
   onNotify,
   onError,
+  onGoToRuntimes,
 }: ProjectsContainerProps) {
   const [projects, setProjects] = useState<ProjectSummaryView[]>([]);
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
@@ -316,6 +318,7 @@ export function ProjectsContainer({
           setTasks(await listTasks(50));
         })
       }
+      onGoToRuntimes={onGoToRuntimes}
     />
   );
 }

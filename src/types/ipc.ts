@@ -246,7 +246,34 @@ export interface DetectedArchive {
   filename: string;
   size_bytes: number;
   guessed_kind: RuntimeKind | null;
+  guessed_version: string | null;
+  guessed_arch: RuntimeArch | null;
+  suggested_id: string | null;
+  source_label: string;
   has_adjacent_signature: boolean;
+}
+
+export interface AvailableRuntimeOffer {
+  offer_kind: "php" | "composer" | "ca_bundle" | string;
+  display_name: string;
+  id: string;
+  version: string;
+  arch: string;
+  filename: string;
+  download_url: string;
+  checksum_algorithm: ChecksumAlgorithm;
+  expected_checksum: string;
+  license: string;
+  notes: string;
+}
+
+export interface QuickInstallResult {
+  offer_kind: string;
+  runtime_id: string;
+  version: string;
+  set_as_default: boolean;
+  ca_wired: boolean;
+  message: string;
 }
 
 export interface ImportRuntimeRequest {
