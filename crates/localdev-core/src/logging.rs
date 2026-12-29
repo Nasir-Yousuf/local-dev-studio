@@ -183,7 +183,7 @@ fn find_safe_oversized_split(
                             quote = SplitQuoteState::None;
                             i += run + 1;
                             continue;
-                        } else if run % 2 == 0 {
+                        } else if run.is_multiple_of(2) {
                             quote = SplitQuoteState::None;
                             i += run;
                             continue;
