@@ -3,8 +3,8 @@ use std::os::windows::ffi::OsStrExt;
 
 use localdev_core::CoreError;
 use windows_sys::Win32::Security::Credentials::{
-    CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree, CredReadW,
-    CredWriteW,
+    CRED_MAX_CREDENTIAL_BLOB_SIZE, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW,
+    CredDeleteW, CredFree, CredReadW, CredWriteW,
 };
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -20,6 +20,13 @@ pub fn store_secret(target: &str, username: &str, secret: &str) -> Result<(), Co
     let mut wide_target = to_wide_null(target);
     let mut wide_user = to_wide_null(username);
     let mut secret_bytes = secret.as_bytes().to_vec();
+    if secret_bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+        secret_bytes.fill(0);
+        return Err(CoreError::Validation(format!(
+            "Credential secret exceeds Windows Credential Manager maximum size ({} bytes).",
+            CRED_MAX_CREDENTIAL_BLOB_SIZE
+        )));
+    }
 
     let cred = CREDENTIALW {
         Flags: 0,
@@ -68,12 +75,30 @@ pub fn read_secret(target: &str) -> Result<Option<String>, CoreError> {
         });
     }
 
+    if pcred.is_null() {
+        return Err(CoreError::Io {
+            path: target.to_string(),
+            source: std::io::Error::other("CredReadW returned a null credential pointer."),
+        });
+    }
+
     let result = unsafe {
         let cred = &*pcred;
-        let bytes =
-            std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| CoreError::Validation("Stored credential is not valid UTF-8.".into()))
+        let len = cred.CredentialBlobSize as usize;
+        if len == 0 {
+            Ok(String::new())
+        } else if cred.CredentialBlob.is_null() {
+            Err(CoreError::Io {
+                path: target.to_string(),
+                source: std::io::Error::other(
+                    "CredReadW returned a null CredentialBlob pointer with non-zero length.",
+                ),
+            })
+        } else {
+            let bytes = std::slice::from_raw_parts(cred.CredentialBlob, len);
+            String::from_utf8(bytes.to_vec())
+                .map_err(|_| CoreError::Validation("Stored credential is not valid UTF-8.".into()))
+        }
     };
 
     unsafe { CredFree(pcred.cast()) };
@@ -113,5 +138,19 @@ mod tests {
         assert_eq!(read_secret(&target).unwrap(), None);
         // Deleting again must be idempotent.
         delete_secret(&target).unwrap();
+    }
+
+    #[test]
+    fn handles_empty_secret_and_rejects_oversized_secret() {
+        let target = format!("LocalDevStudio/test/{}", uuid::Uuid::new_v4());
+        store_secret(&target, "localdev_test", "").unwrap();
+        assert_eq!(read_secret(&target).unwrap().as_deref(), Some(""));
+        delete_secret(&target).unwrap();
+
+        let oversized = "x".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE as usize + 1);
+        assert!(matches!(
+            store_secret(&target, "localdev_test", &oversized),
+            Err(CoreError::Validation(_))
+        ));
     }
 }

@@ -51,42 +51,77 @@ pub fn list_listening_tcp_ports() -> Vec<ListeningPort> {
     ports
 }
 
-fn list_tcp_v4() -> Vec<ListeningPort> {
+fn fetch_tcp_table(family: u32) -> Option<(Vec<u64>, usize)> {
+    const MAX_ATTEMPTS: usize = 4;
     let mut size: u32 = 0;
+
+    // Query required buffer size first.
     let first = unsafe {
         GetExtendedTcpTable(
             std::ptr::null_mut(),
             &mut size,
             0,
-            AF_INET as u32,
+            family,
             TCP_TABLE_OWNER_PID_LISTENER,
             0,
         )
     };
     if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
-        return Vec::new();
+        return None;
     }
 
-    let mut buf = vec![0u8; size as usize + 64];
-    let ret = unsafe {
-        GetExtendedTcpTable(
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            0,
-            AF_INET as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
+    for _ in 0..MAX_ATTEMPTS {
+        // Allocate as Vec<u64> to guarantee >= 8-byte alignment (MIB_TCP*TABLE_OWNER_PID require 4-byte alignment).
+        let alloc_bytes = (size as usize).saturating_add(64);
+        let words = alloc_bytes.div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let mut call_size = (words * std::mem::size_of::<u64>()) as u32;
+        let ret = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut call_size,
+                0,
+                family,
+                TCP_TABLE_OWNER_PID_LISTENER,
+                0,
+            )
+        };
+        if ret == NO_ERROR {
+            let valid_bytes = (call_size as usize).min(words * std::mem::size_of::<u64>());
+            return Some((buf, valid_bytes));
+        }
+        if ret == ERROR_INSUFFICIENT_BUFFER && call_size > 0 {
+            size = call_size;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn list_tcp_v4() -> Vec<ListeningPort> {
+    let Some((buf, valid_bytes)) = fetch_tcp_table(AF_INET as u32) else {
+        return Vec::new();
     };
-    if ret != NO_ERROR {
+    if valid_bytes < std::mem::size_of::<u32>() {
         return Vec::new();
     }
 
     let mut results = Vec::new();
-    // SAFETY: Buffer is allocated for at least `size` bytes returned by GetExtendedTcpTable.
+    // SAFETY: `buf` is 8-byte aligned (`Vec<u64>`), and we verify `dwNumEntries` fits inside `valid_bytes`.
     unsafe {
         let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let count = table.dwNumEntries as usize;
+        let row_size = std::mem::size_of::<
+            windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCPROW_OWNER_PID,
+        >();
+        let header_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let max_rows = valid_bytes.saturating_sub(header_offset) / row_size;
+        let safe_count = count.min(max_rows);
+        if safe_count == 0 {
+            return results;
+        }
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), safe_count);
         for row in rows {
             let ip = Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes());
             let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
@@ -101,40 +136,28 @@ fn list_tcp_v4() -> Vec<ListeningPort> {
 }
 
 fn list_tcp_v6() -> Vec<ListeningPort> {
-    let mut size: u32 = 0;
-    let first = unsafe {
-        GetExtendedTcpTable(
-            std::ptr::null_mut(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
-    };
-    if first != ERROR_INSUFFICIENT_BUFFER || size == 0 {
+    let Some((buf, valid_bytes)) = fetch_tcp_table(AF_INET6 as u32) else {
         return Vec::new();
-    }
-
-    let mut buf = vec![0u8; size as usize + 64];
-    let ret = unsafe {
-        GetExtendedTcpTable(
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            0,
-            AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
-            0,
-        )
     };
-    if ret != NO_ERROR {
+    if valid_bytes < std::mem::size_of::<u32>() {
         return Vec::new();
     }
 
     let mut results = Vec::new();
+    // SAFETY: `buf` is 8-byte aligned (`Vec<u64>`), and we verify `dwNumEntries` fits inside `valid_bytes`.
     unsafe {
         let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let count = table.dwNumEntries as usize;
+        let row_size = std::mem::size_of::<
+            windows_sys::Win32::NetworkManagement::IpHelper::MIB_TCP6ROW_OWNER_PID,
+        >();
+        let header_offset = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        let max_rows = valid_bytes.saturating_sub(header_offset) / row_size;
+        let safe_count = count.min(max_rows);
+        if safe_count == 0 {
+            return results;
+        }
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), safe_count);
         for row in rows {
             let ip = Ipv6Addr::from(row.ucLocalAddr);
             let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
