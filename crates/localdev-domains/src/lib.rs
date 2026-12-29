@@ -10,8 +10,9 @@ pub mod validate;
 
 pub use apply::{
     EXIT_CONCURRENT_MOD, EXIT_CONFLICT, EXIT_DNS_FLUSH_WARN, EXIT_IO_ERROR, EXIT_MALFORMED_MARKERS,
-    EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_VALIDATION, SIBLING_BACKUP_NAME,
-    apply_hosts_request_to_target, error_to_exit_code, secure_unlink_file, system_hosts_path,
+    EXIT_OK, EXIT_REPARSE_POINT, EXIT_REQUEST_HASH, EXIT_VALIDATION, MAX_HELPER_RESPONSE_BYTES,
+    SIBLING_BACKUP_NAME, apply_hosts_request_to_target, error_to_exit_code, secure_unlink_file,
+    system_hosts_path, validate_helper_request_path, write_response_no_reparse,
 };
 pub use backup::{
     HOSTS_BACKUP_KIND, HOSTS_BACKUP_TARGET_ID, backup_hosts_snapshot, list_hosts_backups,

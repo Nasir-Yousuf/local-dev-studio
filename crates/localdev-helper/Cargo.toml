@@ -12,3 +12,6 @@ localdev-domains = { path = "../localdev-domains" }
 localdev-win = { path = "../localdev-win" }
 serde_json.workspace = true
 chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,14 +1,15 @@
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::FromRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use localdev_core::paths::{is_protected_system_path, is_reparse_point};
 use localdev_win::ensure_not_reparse_point;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -35,12 +36,149 @@ pub const EXIT_DNS_FLUSH_WARN: i32 = 16;
 pub const EXIT_CONFLICT: i32 = 17;
 
 pub const SIBLING_BACKUP_NAME: &str = "hosts.localdev.last.bak";
+pub const MAX_HELPER_RESPONSE_BYTES: usize = 16 * 1024;
+const HELPER_REQ_PREFIX: &str = "localdev-hosts-";
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Strictly validates the `--request <path>` passed to the elevated `localdev-helper.exe`.
+///
+/// Ensures an unprivileged caller cannot use the elevated helper to probe, overwrite (`.resp`),
+/// or delete arbitrary files outside LocalDev Studio's `<DataRoot>\cache\ipc\` boundary.
+pub fn validate_helper_request_path(req_path: &Path) -> Result<(), DomainError> {
+    let raw = req_path.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(DomainError::InvalidRequest(
+            "Request path is empty or contains invalid characters.".into(),
+        ));
+    }
+    if !req_path.is_absolute() {
+        return Err(DomainError::InvalidRequest(
+            "Request path must be absolute.".into(),
+        ));
+    }
+    if req_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(DomainError::InvalidRequest(
+            "Request path must not contain parent traversal ('..').".into(),
+        ));
+    }
+
+    let file_name = req_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            DomainError::InvalidRequest("Request file name must be valid UTF-8.".into())
+        })?;
+    if !file_name.starts_with(HELPER_REQ_PREFIX)
+        || !file_name.ends_with(".json")
+        || file_name.len() > 128
+        || !file_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(DomainError::InvalidRequest(format!(
+            "Request file name must match '{HELPER_REQ_PREFIX}*.json' (got '{file_name}')."
+        )));
+    }
+
+    let ipc_dir = req_path.parent().ok_or_else(|| {
+        DomainError::InvalidRequest("Request path has no parent directory.".into())
+    })?;
+    let ipc_name = ipc_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let cache_dir = ipc_dir.parent().ok_or_else(|| {
+        DomainError::InvalidRequest(
+            "Request path must reside inside a cache\\ipc directory.".into(),
+        )
+    })?;
+    let cache_name = cache_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if !ipc_name.eq_ignore_ascii_case("ipc") || !cache_name.eq_ignore_ascii_case("cache") {
+        return Err(DomainError::InvalidRequest(
+            "Request file must reside directly inside <DataRoot>\\cache\\ipc\\.".into(),
+        ));
+    }
+
+    // Check every existing ancestor up to root for symlinks / junctions / reparse points.
+    let mut anc = Some(ipc_dir);
+    while let Some(dir) = anc {
+        if dir.symlink_metadata().is_ok() && is_reparse_point(dir).unwrap_or(true) {
+            return Err(DomainError::ReparsePoint(format!(
+                "Refused symlink/reparse point in request path: {}",
+                dir.display()
+            )));
+        }
+        anc = dir.parent();
+    }
+
+    if !ipc_dir.is_dir() {
+        return Err(DomainError::InvalidRequest(
+            "Request IPC directory does not exist.".into(),
+        ));
+    }
+
+    let canon_ipc = ipc_dir.canonicalize().map_err(|source| DomainError::Io {
+        path: ipc_dir.display().to_string(),
+        source,
+    })?;
+    if is_protected_system_path(&canon_ipc) {
+        return Err(DomainError::InvalidRequest(format!(
+            "Refused helper request inside protected OS directory: {}",
+            canon_ipc.display()
+        )));
+    }
+
+    if req_path.symlink_metadata().is_ok() {
+        check_no_reparse(req_path)?;
+        let meta = fs::symlink_metadata(req_path).map_err(|source| DomainError::Io {
+            path: req_path.display().to_string(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(DomainError::InvalidRequest(
+                "Request path is not a regular file.".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Safely creates a brand-new `<req_path>.resp` file using `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`.
+/// Never overwrites an existing file and never follows symlinks or reparse points.
+pub fn write_response_no_reparse(
+    req_path: &Path,
+    resp: &HelperResponse,
+) -> Result<(), DomainError> {
+    let ipc_dir = req_path.parent().ok_or_else(|| {
+        DomainError::InvalidRequest("Request path has no parent directory.".into())
+    })?;
+    check_no_reparse(ipc_dir)?;
+
+    let mut name = req_path.as_os_str().to_os_string();
+    name.push(".resp");
+    let resp_path = PathBuf::from(name);
+
+    let json = serde_json::to_vec(resp)
+        .map_err(|e| DomainError::InvalidRequest(format!("Failed to serialize response: {e}")))?;
+    if json.len() > MAX_HELPER_RESPONSE_BYTES {
+        return Err(DomainError::InvalidRequest(
+            "Helper response exceeded maximum allowed size.".into(),
+        ));
+    }
+    write_temp_no_reparse(&resp_path, &json)
 }
 
 /// Resolves the canonical Windows `hosts` path (`%SystemRoot%\System32\drivers\etc\hosts`).
@@ -90,11 +228,38 @@ fn read_capped_no_reparse(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Doma
         )));
     }
 
-    let mut file = File::open(path).map_err(|source| DomainError::Io {
+    // Open with FILE_FLAG_OPEN_REPARSE_POINT and verify attributes on the open handle
+    // so a symlink swap between stat and open cannot redirect the read.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| DomainError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let handle_meta = file.metadata().map_err(|source| DomainError::Io {
         path: path.display().to_string(),
         source,
     })?;
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    if handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(DomainError::ReparsePoint(format!(
+            "Refused symlink/reparse point: {}",
+            path.display()
+        )));
+    }
+    if !handle_meta.is_file() {
+        return Err(DomainError::InvalidRequest(format!(
+            "Request path is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if handle_meta.len() > max_bytes as u64 {
+        return Err(DomainError::InvalidRequest(format!(
+            "Request file exceeds maximum size ({max_bytes} bytes)."
+        )));
+    }
+    let mut buf = Vec::with_capacity(handle_meta.len() as usize);
     (&mut file)
         .take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
@@ -395,10 +560,15 @@ pub fn secure_unlink_file(path: &Path) {
     if !path.is_file() || check_no_reparse(path).is_err() {
         return;
     }
-    if let Ok(len) = fs::metadata(path).map(|m| m.len())
-        && let Ok(mut f) = OpenOptions::new().write(true).open(path)
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        && let Ok(meta) = f.metadata()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && meta.is_file()
     {
-        let zeros = vec![0u8; len.min(MAX_HELPER_REQUEST_BYTES as u64) as usize];
+        let zeros = vec![0u8; meta.len().min(MAX_HELPER_REQUEST_BYTES as u64) as usize];
         let _ = f.write_all(&zeros);
         let _ = f.sync_all();
     }

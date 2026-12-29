@@ -7,15 +7,15 @@
 //! - Sibling backup is ALWAYS fixed `hosts.localdev.last.bak`.
 //! - Flushes DNS exclusively via official `%SystemRoot%\System32\ipconfig.exe /flushdns`.
 
-use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 use chrono::Utc;
 use localdev_domains::{
-    EXIT_VALIDATION, HelperResponse, apply_hosts_request_to_target, secure_unlink_file,
-    system_hosts_path,
+    EXIT_VALIDATION, HelperResponse, apply_hosts_request_to_target, error_to_exit_code,
+    secure_unlink_file, system_hosts_path, validate_helper_request_path, validate_sha256_hex,
+    write_response_no_reparse,
 };
 use localdev_win::CREATE_NO_WINDOW;
 
@@ -43,15 +43,6 @@ fn flush_dns_ipconfig() -> Result<(), String> {
     }
 }
 
-fn write_response_best_effort(req_path: &Path, resp: &HelperResponse) {
-    let mut name = req_path.as_os_str().to_os_string();
-    name.push(".resp");
-    let resp_path = PathBuf::from(name);
-    if let Ok(json) = serde_json::to_vec(resp) {
-        let _ = fs::write(&resp_path, json);
-    }
-}
-
 fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--version" {
@@ -67,6 +58,18 @@ fn run() -> i32 {
     let req_path = PathBuf::from(&args[2]);
     let expected_sha = &args[4];
 
+    // CRITICAL: Validate the request path and SHA-256 format BEFORE any file read,
+    // `.resp` write, or unlink so an unprivileged caller cannot use the elevated helper
+    // to overwrite or delete arbitrary files outside `<DataRoot>\cache\ipc\`.
+    if let Err(e) = validate_helper_request_path(&req_path) {
+        eprintln!("Refused request path: {e}");
+        return error_to_exit_code(&e);
+    }
+    if let Err(e) = validate_sha256_hex(expected_sha, "request sha256") {
+        eprintln!("Refused request sha256: {e}");
+        return EXIT_VALIDATION;
+    }
+
     let hosts_path = match system_hosts_path() {
         Ok(p) => p,
         Err(e) => {
@@ -79,7 +82,7 @@ fn run() -> i32 {
                 dns_flushed: false,
                 message: e.to_string(),
             };
-            write_response_best_effort(&req_path, &resp);
+            let _ = write_response_no_reparse(&req_path, &resp);
             return resp.exit_code;
         }
     };
@@ -91,7 +94,7 @@ fn run() -> i32 {
         Utc::now(),
         flush_dns_ipconfig,
     );
-    write_response_best_effort(&req_path, &resp);
+    let _ = write_response_no_reparse(&req_path, &resp);
     // Zero-wipe & remove the ephemeral request file regardless of outcome.
     secure_unlink_file(&req_path);
     resp.exit_code
