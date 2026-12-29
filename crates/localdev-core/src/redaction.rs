@@ -174,7 +174,10 @@ fn is_horiz_ws(b: u8) -> bool {
 
 fn is_unquoted_value_stop(b: u8) -> bool {
     b.is_ascii_whitespace()
-        || matches!(b, b',' | b';' | b'&' | b'}' | b']' | b')' | b'>' | b'"' | b'\'')
+        || matches!(
+            b,
+            b',' | b';' | b'&' | b'}' | b']' | b')' | b'>' | b'"' | b'\''
+        )
 }
 
 /// Scans for `scheme://userinfo@host` and redacts credentials inside `userinfo`
@@ -367,7 +370,9 @@ fn redact_key_value_and_json(input: &str) -> String {
         // Match optional closing quote of the key.
         let after_key = match quote_kind {
             b'E' => {
-                if key_end + 1 < bytes.len() && bytes[key_end] == b'\\' && bytes[key_end + 1] == b'"'
+                if key_end + 1 < bytes.len()
+                    && bytes[key_end] == b'\\'
+                    && bytes[key_end + 1] == b'"'
                 {
                     key_end + 2
                 } else {
@@ -619,7 +624,7 @@ fn redact_bearer_and_basic_tokens(input: &str) -> String {
             let mut matched = false;
             for scheme in ["bearer", "basic"] {
                 if i + scheme.len() < bytes.len()
-                    && input[i..i + scheme.len()].eq_ignore_ascii_case(scheme)
+                    && bytes[i..i + scheme.len()].eq_ignore_ascii_case(scheme.as_bytes())
                     && is_horiz_ws(bytes[i + scheme.len()])
                 {
                     let mut p = i + scheme.len();
@@ -676,7 +681,7 @@ fn redact_cli_sensitive_flags(input: &str) -> String {
             let mut matched = false;
             for flag in CLI_SENSITIVE_LONG_FLAGS {
                 if i + flag.len() <= bytes.len()
-                    && input[i..i + flag.len()].eq_ignore_ascii_case(flag)
+                    && bytes[i..i + flag.len()].eq_ignore_ascii_case(flag.as_bytes())
                 {
                     let after = i + flag.len();
                     if after < bytes.len() && bytes[after] == b'=' {
@@ -779,7 +784,7 @@ fn write_redacted_cli_arg(raw_arg: &str, out: &mut String) {
         out.push(bytes[0] as char);
         out.push_str(REDACTED_MARKER);
         out.push(bytes[bytes.len() - 1] as char);
-    } else if bytes.len() >= 1 && (bytes[0] == b'"' || bytes[0] == b'\'') {
+    } else if !bytes.is_empty() && (bytes[0] == b'"' || bytes[0] == b'\'') {
         out.push(bytes[0] as char);
         out.push_str(REDACTED_MARKER);
     } else {
@@ -906,11 +911,24 @@ mod tests {
     #[test]
     fn high10_redacts_whitespace_variants_and_multiple_secrets() {
         let r = SecretRedactor::new();
-        let line = format!(
-            "DB_PASSWORD=\t{S}_1\tAPI_KEY: \t{S}_2\r\nAuthorization:\tBearer\t{S}_3"
-        );
+        let line =
+            format!("DB_PASSWORD=\t{S}_1\tAPI_KEY: \t{S}_2\r\nAuthorization:\tBearer\t{S}_3");
         let out = r.redact(&line);
         assert!(!out.contains(S), "leaked whitespace variant: {out}");
+    }
+
+    #[test]
+    fn high10_handles_multibyte_utf8_and_replacement_chars_without_panic() {
+        let r = SecretRedactor::new();
+        let line = format!(
+            "err b\u{FFFD}xyz \u{1F512} Bearer {S} --\u{FFFD}test password={S}_u2 mysql -p{S}_u3"
+        );
+        let out = r.redact(&line);
+        assert!(
+            !out.contains(S),
+            "leaked secret near multibyte UTF-8: {out}"
+        );
+        assert!(out.contains("b\u{FFFD}xyz"));
     }
 
     #[test]

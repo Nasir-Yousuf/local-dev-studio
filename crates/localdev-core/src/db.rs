@@ -2186,8 +2186,8 @@ mod tests {
     }
 
     fn read_task_ids(sqlite_path: &Path) -> Vec<String> {
-        let conn = Connection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap();
+        let conn =
+            Connection::open_with_flags(sqlite_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let mut stmt = conn
             .prepare("SELECT id FROM tasks ORDER BY id ASC")
             .unwrap();
@@ -2340,7 +2340,10 @@ mod tests {
                 succeeded += 1;
             }
         }
-        assert!(succeeded >= 1, "at least one concurrent backup must succeed");
+        assert!(
+            succeeded >= 1,
+            "at least one concurrent backup must succeed"
+        );
         assert_eq!(read_task_ids(&bak_path), vec!["t1"]);
         assert_eq!(count_tmp_files(tmp.path()), 0);
     }

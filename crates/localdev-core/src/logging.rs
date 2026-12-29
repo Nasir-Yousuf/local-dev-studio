@@ -75,12 +75,7 @@ impl<W: Write> RedactingWriter<W> {
             let search_start = self.pending.len() / 4;
             let split_idx = self.pending[search_start..search_end]
                 .iter()
-                .rposition(|&b| {
-                    matches!(
-                        b,
-                        b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&'
-                    )
-                })
+                .rposition(|&b| matches!(b, b' ' | b'\t' | b',' | b';' | b'}' | b']' | b'&'))
                 .map(|rel| search_start + rel);
 
             if let Some(idx) = split_idx {
