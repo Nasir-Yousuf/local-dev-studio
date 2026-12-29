@@ -13,8 +13,8 @@ use std::process::{Command, ExitCode, Stdio};
 
 use chrono::Utc;
 use localdev_domains::{
-    EXIT_VALIDATION, HelperResponse, apply_hosts_request_to_target, error_to_exit_code,
-    secure_unlink_file, system_hosts_path, validate_helper_request_path, validate_sha256_hex,
+    EXIT_VALIDATION, apply_hosts_request_to_target, error_to_exit_code, system_hosts_path,
+    validate_helper_request_path, validate_sha256_hex, verify_helper_request_file,
     write_response_no_reparse,
 };
 use localdev_win::CREATE_NO_WINDOW;
@@ -58,9 +58,10 @@ fn run() -> i32 {
     let req_path = PathBuf::from(&args[2]);
     let expected_sha = &args[4];
 
-    // CRITICAL: Validate the request path and SHA-256 format BEFORE any file read,
-    // `.resp` write, or unlink so an unprivileged caller cannot use the elevated helper
-    // to overwrite or delete arbitrary files outside `<DataRoot>\cache\ipc\`.
+    // CRITICAL: The elevated helper NEVER deletes or wipes any request file.
+    // Cleanup is owned exclusively by the unelevated caller's RAII `SecureTempFile::drop`.
+    // Furthermore, `.resp` is ONLY written after path, SHA-256, open-handle reparse/hardlink,
+    // JSON schema, TTL, `*.test`, and loopback IP validations ALL pass.
     if let Err(e) = validate_helper_request_path(&req_path) {
         eprintln!("Refused request path: {e}");
         return error_to_exit_code(&e);
@@ -70,20 +71,17 @@ fn run() -> i32 {
         return EXIT_VALIDATION;
     }
 
+    let now = Utc::now();
+    if let Err((code, msg)) = verify_helper_request_file(&req_path, expected_sha, now) {
+        eprintln!("Refused helper request ({code}): {msg}");
+        return code;
+    }
+
     let hosts_path = match system_hosts_path() {
         Ok(p) => p,
         Err(e) => {
-            let resp = HelperResponse {
-                ok: false,
-                exit_code: EXIT_VALIDATION,
-                previous_hosts_sha256: None,
-                new_hosts_sha256: None,
-                entry_count: 0,
-                dns_flushed: false,
-                message: e.to_string(),
-            };
-            let _ = write_response_no_reparse(&req_path, &resp);
-            return resp.exit_code;
+            eprintln!("Failed to resolve Windows hosts path: {e}");
+            return EXIT_VALIDATION;
         }
     };
 
@@ -91,12 +89,10 @@ fn run() -> i32 {
         &req_path,
         expected_sha,
         &hosts_path,
-        Utc::now(),
+        now,
         flush_dns_ipconfig,
     );
     let _ = write_response_no_reparse(&req_path, &resp);
-    // Zero-wipe & remove the ephemeral request file regardless of outcome.
-    secure_unlink_file(&req_path);
     resp.exit_code
 }
 

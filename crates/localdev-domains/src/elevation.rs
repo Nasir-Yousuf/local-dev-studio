@@ -8,7 +8,7 @@ use localdev_core::StoragePaths;
 use localdev_win::{SecureTempFile, ensure_not_reparse_point};
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 
 use crate::apply::{EXIT_OK, secure_unlink_file};
@@ -153,8 +153,15 @@ pub fn invoke_elevated_helper(
         )));
     }
 
+    let mut os_exit_code: Option<i32> = None;
     if !sei.hProcess.is_null() {
         let wait = unsafe { WaitForSingleObject(sei.hProcess, HELPER_WAIT_TIMEOUT_MS) };
+        if wait != WAIT_TIMEOUT {
+            let mut code: u32 = 0;
+            if unsafe { GetExitCodeProcess(sei.hProcess, &mut code) } != 0 {
+                os_exit_code = Some(code as i32);
+            }
+        }
         unsafe { CloseHandle(sei.hProcess) };
         if wait == WAIT_TIMEOUT {
             return Err(DomainError::Io {
@@ -174,14 +181,19 @@ pub fn invoke_elevated_helper(
 
     match response {
         Some(r) => Ok(r),
-        None => Ok(HelperResponse {
-            ok: false,
-            exit_code: EXIT_OK.max(15),
-            previous_hosts_sha256: None,
-            new_hosts_sha256: None,
-            entry_count: 0,
-            dns_flushed: false,
-            message: "Elevated helper exited without writing a readable response.".into(),
-        }),
+        None => {
+            let code = os_exit_code.unwrap_or(EXIT_OK.max(15));
+            Ok(HelperResponse {
+                ok: false,
+                exit_code: if code == EXIT_OK { 15 } else { code },
+                previous_hosts_sha256: None,
+                new_hosts_sha256: None,
+                entry_count: 0,
+                dns_flushed: false,
+                message: format!(
+                    "Elevated helper exited without writing a response file (exit code {code})."
+                ),
+            })
+        }
     }
 }

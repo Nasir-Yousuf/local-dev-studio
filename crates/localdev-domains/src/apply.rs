@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -14,8 +14,9 @@ use localdev_win::ensure_not_reparse_point;
 use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY,
-    FILE_FLAG_OPEN_REPARSE_POINT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
 use crate::error::DomainError;
@@ -77,15 +78,27 @@ pub fn validate_helper_request_path(req_path: &Path) -> Result<(), DomainError> 
         .ok_or_else(|| {
             DomainError::InvalidRequest("Request file name must be valid UTF-8.".into())
         })?;
-    if !file_name.starts_with(HELPER_REQ_PREFIX)
-        || !file_name.ends_with(".json")
-        || file_name.len() > 128
-        || !file_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    let stem = file_name.strip_suffix(".json").ok_or_else(|| {
+        DomainError::InvalidRequest("Request file name must end with '.json'.".into())
+    })?;
+    // SecureTempFile::create formats `{prefix}-{uuid}.{ext}`; accept `localdev-hosts--<uuid>`
+    // (current caller) and `localdev-hosts-<uuid>` (normalized), strictly requiring UUID v4.
+    let uuid_part = stem
+        .strip_prefix("localdev-hosts--")
+        .or_else(|| stem.strip_prefix(HELPER_REQ_PREFIX))
+        .ok_or_else(|| {
+            DomainError::InvalidRequest(format!(
+                "Request file name must match '{HELPER_REQ_PREFIX}[-]<uuid-v4>.json' (got '{file_name}')."
+            ))
+        })?;
+    let parsed_uuid = Uuid::parse_str(uuid_part).map_err(|_| {
+        DomainError::InvalidRequest(format!(
+            "Request file name must contain a valid UUID v4 (got '{file_name}')."
+        ))
+    })?;
+    if parsed_uuid.get_version_num() != 4 || uuid_part != parsed_uuid.hyphenated().to_string() {
         return Err(DomainError::InvalidRequest(format!(
-            "Request file name must match '{HELPER_REQ_PREFIX}*.json' (got '{file_name}')."
+            "Request file name must use lowercase hyphenated UUID v4 (got '{file_name}')."
         )));
     }
 
@@ -259,6 +272,23 @@ fn read_capped_no_reparse(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Doma
             "Request file exceeds maximum size ({max_bytes} bytes)."
         )));
     }
+    // Reject NTFS hardlinks (nNumberOfLinks != 1) so a request filename cannot alias another file.
+    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let got_info =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut file_info) };
+    if got_info == 0 {
+        return Err(DomainError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    if file_info.nNumberOfLinks != 1 {
+        return Err(DomainError::ReparsePoint(format!(
+            "Refused hardlinked request file (link count {}): {}",
+            file_info.nNumberOfLinks,
+            path.display()
+        )));
+    }
     let mut buf = Vec::with_capacity(handle_meta.len() as usize);
     (&mut file)
         .take((max_bytes as u64) + 1)
@@ -350,6 +380,33 @@ pub fn error_to_exit_code(err: &DomainError) -> i32 {
         DomainError::PermissionDenied(_) | DomainError::Io { .. } => EXIT_IO_ERROR,
         DomainError::ElevationCancelled => EXIT_VALIDATION,
     }
+}
+
+/// Verifies a helper request file (reparse/hardlink/size checks, SHA-256 integrity, JSON parse,
+/// schema, TTL, `*.test`-only domains, and loopback-only IPs) **without** touching `hosts` or
+/// writing any response file. Used by `localdev-helper.exe` to gate `.resp` creation.
+pub fn verify_helper_request_file(
+    req_path: &Path,
+    expected_req_sha256: &str,
+    now: DateTime<Utc>,
+) -> Result<HelperRequest, (i32, String)> {
+    let norm_expected_req = validate_sha256_hex(expected_req_sha256, "request sha256")
+        .map_err(|e| (EXIT_VALIDATION, e.to_string()))?;
+
+    let raw_req = read_capped_no_reparse(req_path, MAX_HELPER_REQUEST_BYTES)
+        .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
+    let actual_req_sha = compute_bytes_sha256(&raw_req);
+    if actual_req_sha != norm_expected_req {
+        return Err((
+            EXIT_REQUEST_HASH,
+            "Request file SHA-256 mismatch (file changed after approval).".into(),
+        ));
+    }
+
+    let req: HelperRequest = serde_json::from_slice(&raw_req)
+        .map_err(|e| (EXIT_VALIDATION, format!("Invalid helper request JSON: {e}")))?;
+    validate_helper_request(&req, now).map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
+    Ok(req)
 }
 
 /// Core validated atomic hosts-update pipeline shared by `localdev-helper.exe` (targeting

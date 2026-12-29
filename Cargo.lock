@@ -2127,10 +2127,12 @@ name = "localdev-helper"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "localdev-core",
  "localdev-domains",
  "localdev-win",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]

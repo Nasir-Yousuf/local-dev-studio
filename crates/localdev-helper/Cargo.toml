@@ -15,3 +15,5 @@ chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+uuid.workspace = true
+localdev-core = { path = "../localdev-core" }
