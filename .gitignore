@@ -12,6 +12,7 @@
 # Tauri generated / bundler outputs
 /src-tauri/target/
 /src-tauri/gen/schemas/
+/src-tauri/binaries/
 
 # LocalDev Studio secrets, metadata, databases, logs, and runtime data
 *.env
