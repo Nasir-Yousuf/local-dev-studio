@@ -79,7 +79,8 @@ use crate::domains_ipc::{
 };
 use crate::orchestrator::{
     StackOperationReport, StackStatus, active_managed_services, build_stack_status,
-    execute_stack_start_all, execute_stack_stop_all, recover_persisted_services,
+    execute_stack_start_all, execute_stack_stop_all, persist_service_identity,
+    recover_persisted_services,
 };
 use crate::projects_ipc::{
     ProjectDbProvisionRequest, ProjectDetailView, ProjectEnvApplyRequest, ProjectHealthCheckResult,
@@ -128,6 +129,7 @@ pub struct AppState {
     redactor: SecretRedactor,
     process_manager: ProcessManager,
     stack_op_lock: tokio::sync::Mutex<()>,
+    hosts_op_lock: tokio::sync::Mutex<()>,
     task_registry: TaskRegistry,
     allow_exit: AtomicBool,
     _logging_guard: LoggingGuard,
@@ -469,6 +471,7 @@ async fn process_start(
     state: State<'_, AppState>,
     process_id: String,
 ) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     state
         .process_manager
         .start(&process_id)
@@ -481,6 +484,7 @@ async fn process_stop(
     state: State<'_, AppState>,
     process_id: String,
 ) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     state
         .process_manager
         .stop(&process_id)
@@ -493,6 +497,7 @@ async fn process_restart(
     state: State<'_, AppState>,
     process_id: String,
 ) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     state
         .process_manager
         .restart(&process_id)
@@ -1368,7 +1373,7 @@ async fn apache_validate_fastcgi(
 }
 
 #[tauri::command]
-async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
+async fn apache_start_inner(state: &AppState) -> Result<ProcessSummary, ApiError> {
     let (paths, db_path) = {
         let db = state
             .db
@@ -1378,6 +1383,7 @@ async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiE
         let db_path = paths.metadata_db_path();
         (paths, db_path)
     };
+    let db_path_persist = db_path.clone();
     let (settings, info) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         resolve_active_apache_info(&paths, &db)
@@ -1399,7 +1405,7 @@ async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiE
             "Configure Apache before starting it (managed httpd.conf missing).",
         ));
     }
-    start_managed_apache(
+    let summary = start_managed_apache(
         &state.process_manager,
         &info,
         &conf_path,
@@ -1407,26 +1413,61 @@ async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiE
         settings.apache_port,
     )
     .await
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+
+    // Persist PID/creation-time/exe/config identity for crash recovery (HIGH-22).
+    if let Some(ref ident) = summary.identity {
+        let pid = ident.pid;
+        let rt_id = info.runtime_id.clone().unwrap_or_else(|| "apache".into());
+        let bind_c = settings.bind_address.clone();
+        let port = settings.apache_port;
+        let exe_c = PathBuf::from(&info.httpd_exe);
+        let conf_c = conf_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = MetadataDb::open(&db_path_persist) {
+                persist_service_identity(
+                    &db, "apache", &rt_id, &bind_c, port, pid, &exe_c, &conf_c, None,
+                );
+            }
+        })
+        .await;
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+async fn apache_start(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    apache_start_inner(&state).await
 }
 
 #[tauri::command]
 async fn apache_stop(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
-    state
+    let _op_guard = state.stack_op_lock.lock().await;
+    let summary = state
         .process_manager
         .stop(APACHE_PROCESS_ID)
         .await
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.clear_service_process_identity("apache", true);
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
 async fn apache_restart(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
-    let _ = state.process_manager.stop(APACHE_PROCESS_ID).await;
-    apache_start(state).await
+    let _op_guard = state.stack_op_lock.lock().await;
+    match state.process_manager.stop(APACHE_PROCESS_ID).await {
+        Ok(_) | Err(localdev_process::ProcessError::NotRegistered(_)) => {}
+        Err(e) => return Err(ApiError::from(e)),
+    }
+    apache_start_inner(&state).await
 }
 
 #[tauri::command]
 async fn apache_reload(state: State<'_, AppState>) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -1436,6 +1477,7 @@ async fn apache_reload(state: State<'_, AppState>) -> Result<ProcessSummary, Api
         let db_path = paths.metadata_db_path();
         (paths, db_path)
     };
+    let db_path_persist = db_path.clone();
     let (settings, info) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         resolve_active_apache_info(&paths, &db)
@@ -1451,7 +1493,7 @@ async fn apache_reload(state: State<'_, AppState>) -> Result<ProcessSummary, Api
         current_paths(&db)?
     };
     let conf_path = managed_httpd_conf_path(&paths);
-    reload_managed_apache(
+    let summary = reload_managed_apache(
         &state.process_manager,
         &info,
         &conf_path,
@@ -1459,7 +1501,24 @@ async fn apache_reload(state: State<'_, AppState>) -> Result<ProcessSummary, Api
         settings.apache_port,
     )
     .await
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+    if let Some(ref ident) = summary.identity {
+        let pid = ident.pid;
+        let rt_id = info.runtime_id.clone().unwrap_or_else(|| "apache".into());
+        let bind_c = settings.bind_address.clone();
+        let port = settings.apache_port;
+        let exe_c = PathBuf::from(&info.httpd_exe);
+        let conf_c = conf_path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = MetadataDb::open(&db_path_persist) {
+                persist_service_identity(
+                    &db, "apache", &rt_id, &bind_c, port, pid, &exe_c, &conf_c, None,
+                );
+            }
+        })
+        .await;
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1646,6 +1705,7 @@ async fn mysql_start(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (settings, paths, db_path) = {
         let db = state
             .db
@@ -1655,6 +1715,7 @@ async fn mysql_start(
         let db_path = paths.metadata_db_path();
         (settings, paths, db_path)
     };
+    let db_path_persist = db_path.clone();
     let paths_clone = paths.clone();
     let (row, info) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
@@ -1663,13 +1724,14 @@ async fn mysql_start(
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
 
-    start_managed_mysql(
+    let data_dir = PathBuf::from(&row.data_dir);
+    let summary = start_managed_mysql(
         &state.process_manager,
         &paths,
         MysqlStartParams {
             info: &info,
             instance_id: &row.id,
-            data_dir: &PathBuf::from(&row.data_dir),
+            data_dir: &data_dir,
             bind_address: &row.bind_address,
             port: row.port,
             graceful_timeout_secs: settings
@@ -1678,7 +1740,35 @@ async fn mysql_start(
         },
     )
     .await
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+
+    // Persist PID/creation-time/exe/config/datadir identity for crash recovery (HIGH-22).
+    if let Some(ref ident) = summary.identity {
+        let pid = ident.pid;
+        let id_c = row.id.clone();
+        let bind_c = row.bind_address.clone();
+        let port = row.port;
+        let exe_c = PathBuf::from(&info.mysqld_exe);
+        let ini_c = localdev_mysql::managed_my_ini_path(&paths, &row.id);
+        let dd_c = data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = MetadataDb::open(&db_path_persist) {
+                persist_service_identity(
+                    &db,
+                    "mysql",
+                    &id_c,
+                    &bind_c,
+                    port,
+                    pid,
+                    &exe_c,
+                    &ini_c,
+                    Some(&dd_c),
+                );
+            }
+        })
+        .await;
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -1686,6 +1776,7 @@ async fn mysql_stop(
     state: State<'_, AppState>,
     instance_id: String,
 ) -> Result<ProcessSummary, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (settings, paths, db_path, redactor) = {
         let db = state
             .db
@@ -1703,7 +1794,7 @@ async fn mysql_stop(
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
 
-    stop_managed_mysql(
+    let summary = stop_managed_mysql(
         &state.process_manager,
         &paths,
         &redactor,
@@ -1719,7 +1810,12 @@ async fn mysql_stop(
         },
     )
     .await
-    .map_err(ApiError::from)
+    .map_err(ApiError::from)?;
+    if let Ok(db) = state.db.lock() {
+        let _ = db.clear_service_process_identity("mysql", true);
+        let _ = db.clear_mysql_process_identity(&row.id, true);
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -2296,6 +2392,7 @@ async fn apache_upsert_vhost(
     state: State<'_, AppState>,
     spec: VirtualHostSpec,
 ) -> Result<VirtualHostApplyResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -2336,6 +2433,7 @@ async fn apache_set_vhost_enabled(
     id: String,
     enabled: bool,
 ) -> Result<VirtualHostApplyResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -2359,6 +2457,7 @@ async fn apache_remove_vhost(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<String>, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -2387,16 +2486,30 @@ type MysqlStackTarget = (
 );
 type ApacheStackTarget = (ApacheBuildInfo, String, u16);
 
+/// Shared MySQL instance selector used by both `resolve_stack_targets` and `stack_get_status`
+/// so status and start/stop always agree (HIGH-21).
+fn select_active_mysql_row(
+    rows: Vec<localdev_core::MysqlInstanceDbRow>,
+    preferred_id: Option<&str>,
+) -> Option<localdev_core::MysqlInstanceDbRow> {
+    let is_init = |r: &localdev_core::MysqlInstanceDbRow| {
+        r.initialized_at.is_some() || is_instance_initialized(PathBuf::from(&r.data_dir).as_path())
+    };
+    if let Some(pref) = preferred_id.filter(|s| !s.trim().is_empty())
+        && let Some(matched) = rows.iter().find(|r| r.id == pref && is_init(r))
+    {
+        return Some(matched.clone());
+    }
+    rows.into_iter().find(is_init)
+}
+
 fn resolve_stack_targets(
     paths: &StoragePaths,
     db: &MetadataDb,
 ) -> (Option<MysqlStackTarget>, Option<ApacheStackTarget>) {
     let settings = db.get_settings().unwrap_or_default();
     let mysql_target = db.list_mysql_instances().ok().and_then(|rows| {
-        let chosen = rows.into_iter().find(|r| {
-            r.initialized_at.is_some()
-                || is_instance_initialized(PathBuf::from(&r.data_dir).as_path())
-        })?;
+        let chosen = select_active_mysql_row(rows, settings.active_mysql_instance_id.as_deref())?;
         let (_, info) = resolve_mysql_instance_and_info(paths, db, &chosen.id).ok()?;
         Some((
             chosen.id,
@@ -2415,34 +2528,33 @@ fn resolve_stack_targets(
 
 #[tauri::command]
 async fn stack_get_status(state: State<'_, AppState>) -> Result<StackStatus, ApiError> {
-    let (settings, paths, db_path, redactor) = {
+    // Strictly read-only (HIGH-20): do NOT run active MySQL TCP/TLS recovery probes or SQLite writes
+    // on UI refreshes. Explicit crash recovery runs only via `stack_recover_processes`.
+    let (settings, paths, db_path) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (settings, paths) = current_paths(&db)?;
         let db_path = paths.metadata_db_path();
-        (settings, paths, db_path, state.redactor.clone())
+        (settings, paths, db_path)
     };
+    let preferred_mysql = settings.active_mysql_instance_id.clone();
     let mysql_pair = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).ok()?;
-        let row = db
-            .list_mysql_instances()
-            .ok()?
-            .into_iter()
-            .find(|r| r.initialized_at.is_some())?;
+        let rows = db.list_mysql_instances().ok()?;
+        let row = select_active_mysql_row(rows, preferred_mysql.as_deref())?;
         Some((row.id, row.port))
     })
     .await
     .unwrap_or(None);
 
-    let db_path2 = paths.metadata_db_path();
-    let recoveries = recover_persisted_services(&paths, &db_path2, &redactor).await;
+    let _ = &paths;
     Ok(build_stack_status(
         &state.process_manager,
         mysql_pair,
         Some(settings.apache_port),
-        recoveries,
+        Vec::new(),
     )
     .await)
 }
@@ -2542,6 +2654,21 @@ async fn app_quit_with_mode(
             if !report.succeeded {
                 return Ok(Some(report));
             }
+            // Refuse to exit silently if any other managed service (e.g. a second MySQL instance)
+            // is still active (HIGH-21).
+            let still_active = active_managed_services(&state.process_manager).await;
+            if !still_active.is_empty() {
+                return Ok(Some(StackOperationReport {
+                    operation: "stop_all".into(),
+                    succeeded: false,
+                    partial_failure: true,
+                    steps: report.steps,
+                    message: format!(
+                        "Primary stack stopped, but other managed service(s) are still running: {}. Stop them before quitting.",
+                        still_active.join(", ")
+                    ),
+                }));
+            }
             state.allow_exit.store(true, Ordering::SeqCst);
             app.exit(0);
             Ok(Some(report))
@@ -2607,20 +2734,15 @@ async fn domain_apply_hosts_diff(
     state: State<'_, AppState>,
     request: DomainApplyRequest,
 ) -> Result<HostsApplyResult, ApiError> {
-    let db_path = {
+    let _hosts_guard = state.hosts_op_lock.lock().await;
+    let (paths, db_path) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (_, paths) = current_paths(&db)?;
-        paths.metadata_db_path()
-    };
-    let paths = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
-        current_paths(&db)?.1
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
     };
     tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
@@ -2636,20 +2758,15 @@ async fn domain_remove_managed_hosts(
     expected_hosts_sha256: String,
     confirmed: bool,
 ) -> Result<HostsApplyResult, ApiError> {
-    let db_path = {
+    let _hosts_guard = state.hosts_op_lock.lock().await;
+    let (paths, db_path) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (_, paths) = current_paths(&db)?;
-        paths.metadata_db_path()
-    };
-    let paths = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
-        current_paths(&db)?.1
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
     };
     let request = DomainApplyRequest {
         expected_hosts_sha256,
@@ -2866,11 +2983,13 @@ async fn project_create(
 }
 
 #[tauri::command]
-fn project_rename(
+async fn project_rename(
     state: State<'_, AppState>,
     project_id: String,
     name: String,
 ) -> Result<ProjectDbRow, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let mut db = state
         .db
         .lock()
@@ -2886,12 +3005,14 @@ fn project_rename(
 }
 
 #[tauri::command]
-fn project_update_runtimes(
+async fn project_update_runtimes(
     state: State<'_, AppState>,
     project_id: String,
     php_runtime_id: Option<String>,
     composer_runtime_id: Option<String>,
 ) -> Result<ProjectDbRow, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let mut db = state
         .db
         .lock()
@@ -2913,6 +3034,8 @@ async fn project_sync_vhost(
     request: ProjectSyncVhostRequest,
 ) -> Result<VirtualHostApplyResult, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    let proj_lock = state.task_registry.project_lock(&request.project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let (paths, db_path, apache_port) = {
         let db = state
             .db
@@ -2941,6 +3064,8 @@ async fn project_set_enabled(
     enabled: bool,
 ) -> Result<VirtualHostApplyResult, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    let proj_lock = state.task_registry.project_lock(&project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -2992,6 +3117,8 @@ async fn project_unregister(
     request: ProjectUnregisterRequest,
 ) -> Result<ProjectUnregisterResult, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
+    let proj_lock = state.task_registry.project_lock(&request.project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let (paths, db_path) = {
         let db = state
             .db
@@ -3200,10 +3327,12 @@ fn project_env_preview_update(
 }
 
 #[tauri::command]
-fn project_env_apply_update(
+async fn project_env_apply_update(
     state: State<'_, AppState>,
     request: ProjectEnvApplyRequest,
 ) -> Result<EnvApplyResult, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&request.project_id).await;
+    let _proj_guard = proj_lock.lock().await;
     let db = state
         .db
         .lock()
@@ -3419,6 +3548,7 @@ pub fn run() {
             redactor,
             process_manager,
             stack_op_lock: tokio::sync::Mutex::new(()),
+            hosts_op_lock: tokio::sync::Mutex::new(()),
             task_registry,
             allow_exit: AtomicBool::new(false),
             _logging_guard: logging_guard,
@@ -3429,12 +3559,21 @@ pub fn run() {
                 if state.allow_exit.load(Ordering::SeqCst) {
                     return;
                 }
-                let active =
-                    tauri::async_runtime::block_on(active_managed_services(&state.process_manager));
-                if !active.is_empty() {
-                    api.prevent_close();
-                    let _ = window.emit("localdev://exit-requested", active);
-                }
+                // Never call `block_on` on the Win32 UI thread! Check active services
+                // asynchronously and either close cleanly or emit the Exit Safety prompt.
+                api.prevent_close();
+                let pm = state.process_manager.clone();
+                let win = window.clone();
+                tauri::async_runtime::spawn(async move {
+                    let active = active_managed_services(&pm).await;
+                    if active.is_empty() {
+                        let st = win.state::<AppState>();
+                        st.allow_exit.store(true, Ordering::SeqCst);
+                        let _ = win.close();
+                    } else {
+                        let _ = win.emit("localdev://exit-requested", active);
+                    }
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -3548,4 +3687,48 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running LocalDev Studio");
+}
+
+#[cfg(test)]
+mod m1_stack_tests {
+    use super::*;
+
+    fn mk_mysql_row(id: &str, initialized: bool) -> localdev_core::MysqlInstanceDbRow {
+        localdev_core::MysqlInstanceDbRow {
+            id: id.into(),
+            runtime_id: "rt-1".into(),
+            data_dir: format!(r"C:\nonexistent-localdev-m1\{id}"),
+            port: 3307,
+            bind_address: "127.0.0.1".into(),
+            pipe_name: None,
+            credential_ref: None,
+            initialized_at: initialized.then(|| "2026-12-29T00:00:00Z".into()),
+            last_clean_stop_at: None,
+            last_pid: None,
+            last_pid_start_time: None,
+        }
+    }
+
+    #[test]
+    fn select_active_mysql_row_prefers_configured_active_instance() {
+        let rows = vec![
+            mk_mysql_row("mysql-a", true),
+            mk_mysql_row("mysql-b", true),
+            mk_mysql_row("mysql-uninit", false),
+        ];
+        assert_eq!(
+            select_active_mysql_row(rows.clone(), Some("mysql-b"))
+                .unwrap()
+                .id,
+            "mysql-b"
+        );
+        // Uninitialized preferred ID falls back safely to first initialized instance.
+        assert_eq!(
+            select_active_mysql_row(rows.clone(), Some("mysql-uninit"))
+                .unwrap()
+                .id,
+            "mysql-a"
+        );
+        assert_eq!(select_active_mysql_row(rows, None).unwrap().id, "mysql-a");
+    }
 }
