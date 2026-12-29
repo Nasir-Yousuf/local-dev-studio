@@ -611,8 +611,12 @@ pub async fn execute_stack_start_all(
     let db_p2 = db_path.to_path_buf();
     let mysql_exe = PathBuf::from(&mysql_info.mysqld_exe);
     let apache_exe = PathBuf::from(&apache_info.httpd_exe);
+    // Tracks whether MySQL was spawned before a subsequent persistence failure so
+    // `partial_failure` accurately reflects a live running MySQL process (M1.2-R2).
+    let mysql_spawned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mysql_spawned_c = mysql_spawned.clone();
 
-    run_ordered_start(
+    let mut report = run_ordered_start(
         || async {
             let summary = start_managed_mysql(
                 manager,
@@ -628,6 +632,7 @@ pub async fn execute_stack_start_all(
             )
             .await
             .map_err(|e| e.to_string())?;
+            mysql_spawned_c.store(true, std::sync::atomic::Ordering::SeqCst);
             let pid = summary.identity.as_ref().map(|i| i.pid);
             if let Some(pid) = pid {
                 let id_c = inst_id.clone();
@@ -756,7 +761,11 @@ pub async fn execute_stack_start_all(
             }
         },
     )
-    .await
+    .await;
+    if !report.succeeded && mysql_spawned.load(std::sync::atomic::Ordering::SeqCst) {
+        report.partial_failure = true;
+    }
+    report
 }
 
 #[allow(clippy::too_many_arguments)]
