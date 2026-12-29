@@ -1315,6 +1315,40 @@ impl MetadataDb {
         Ok(())
     }
 
+    /// Reads per-instance persisted MySQL process identity rows (`mysql_instances` where
+    /// `last_pid IS NOT NULL`) without altering `services`'s `CHECK (name IN ('apache','mysql'))`
+    /// constraint or requiring a schema migration (Phase 6 M1.1 / M1-R1 / M1-R3).
+    pub fn list_mysql_process_identities(&self) -> Result<Vec<ServiceDbRow>, CoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, port, bind_address, last_clean_stop_at, last_pid, last_pid_start_time,
+                    exe_path, config_path, data_dir
+             FROM mysql_instances
+             WHERE last_pid IS NOT NULL
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let port: i64 = row.get(1)?;
+                let pid: Option<i64> = row.get(4)?;
+                Ok(ServiceDbRow {
+                    name: format!("mysql:{id}"),
+                    desired_port: port.clamp(0, i64::from(u16::MAX)) as u16,
+                    bind_address: row.get(2)?,
+                    auto_start: false,
+                    last_clean_stop_at: row.get(3)?,
+                    last_pid: pid.map(|p| p.max(0) as u32),
+                    last_pid_start_time: row.get(5)?,
+                    exe_path: row.get(6)?,
+                    runtime_id: Some(id),
+                    config_path: row.get(7)?,
+                    data_dir: row.get(8)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn clear_mysql_process_identity(
         &self,
         instance_id: &str,
