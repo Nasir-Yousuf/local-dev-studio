@@ -71,6 +71,7 @@ export interface AppSettings {
   apache_document_root?: string | null;
   default_mysql_runtime_id?: string | null;
   active_mysql_instance_id?: string | null;
+  onboarding_completed?: boolean;
 }
 
 export interface PathWarnings {
@@ -924,4 +925,95 @@ export interface MysqlLogResult {
   file_path: string;
   lines: string[];
   truncated: boolean;
+}
+
+export interface DataRootMarker {
+  schema: number;
+  root_id: string;
+  created_at: string;
+  app_version: string;
+}
+
+export interface DataRootInspection {
+  path: string;
+  exists: boolean;
+  is_directory: boolean;
+  has_marker: boolean;
+  marker: DataRootMarker | null;
+  marker_error: string | null;
+  has_existing_layout: boolean;
+  detected_subdirs: string[];
+  warnings: PathWarnings;
+  valid: boolean;
+  validation_error: string | null;
+}
+
+export type HelperStatusState =
+  | "ready"
+  | "missing"
+  | "incompatible_version"
+  | "invalid_binary";
+
+export interface HelperStatus {
+  state: HelperStatusState;
+  path: string | null;
+  expected_version: string;
+  detected_version: string | null;
+  message: string;
+  remediation?: string;
+}
+
+export type RuntimeReadinessState =
+  | "ready"
+  | "warning"
+  | "incomplete"
+  | "not_installed";
+
+export interface RuntimeReadinessItem {
+  kind: RuntimeKind;
+  label: string;
+  required_for: string;
+  optional: boolean;
+  state: RuntimeReadinessState;
+  managed_count: number;
+  incomplete_count: number;
+  external_count: number;
+  active_label: string | null;
+  detail: string;
+  remediation?: string;
+}
+
+export interface CaBundleReadinessItem {
+  state: RuntimeReadinessState;
+  certificate_count: number;
+  detail: string;
+  remediation?: string;
+}
+
+export interface OnboardingStatus {
+  app_version: string;
+  needs_onboarding: boolean;
+  has_saved_settings: boolean;
+  onboarding_completed: boolean;
+  data_root: string;
+  metadata_dir: string;
+  data_root_missing: boolean;
+  data_root_inspection: DataRootInspection;
+  existing_root_detected: boolean;
+  helper: HelperStatus;
+  prerequisites: PrerequisiteCheck[];
+  port_conflicts: PortConflictReport[];
+  runtimes: RuntimeReadinessItem[];
+  ca_bundle: CaBundleReadinessItem;
+  detected_archives_count: number;
+  setup_warnings: string[];
+}
+
+export interface OnboardingCompleteResult {
+  settings: AppSettings;
+  marker: DataRootMarker;
+  inspection: DataRootInspection;
+  discovered_runtimes_count: number;
+  incomplete_runtimes_count: number;
+  helper: HelperStatus;
 }

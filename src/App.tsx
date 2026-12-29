@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
@@ -21,6 +22,7 @@ import {
   applyHostsDiff,
   checkDomainResolution,
   clearProcessOutput,
+  completeOnboarding,
   createMysqlBackup,
   createMysqlDatabase,
   createMysqlInstance,
@@ -33,6 +35,7 @@ import {
   getApacheLogs,
   getDoctorSnapshot,
   getMysqlLogs,
+  getOnboardingStatus,
   getProcessDiagnostics,
   getSettings,
   getStackStatus,
@@ -43,6 +46,7 @@ import {
   importRuntimeArchive,
   initializeMysqlInstance,
   inspectCaBundle,
+  inspectDataRoot,
   installComposerPhar,
   listApacheInstallations,
   listApacheVhosts,
@@ -98,6 +102,11 @@ import {
 } from "./api/client";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { DomainsPanel } from "./features/domains/DomainsPanel";
+import {
+  HelperStatusBadge,
+  OnboardingWizard,
+  RuntimeReadinessBadge,
+} from "./features/onboarding/OnboardingWizard";
 import { ProjectsContainer } from "./features/projects/ProjectsContainer";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
 import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
@@ -129,6 +138,7 @@ import type {
   MysqlOverview,
   MysqlUserInfo,
   OfficialVendorGuide,
+  OnboardingStatus,
   PhpOverview,
   PortConflictReport,
   PrerequisiteState,
@@ -213,6 +223,11 @@ export default function App() {
   const [diffMode, setDiffMode] = useState<"apply" | "remove" | null>(null);
   const [domainChecks, setDomainChecks] = useState<Record<string, DomainCheckResult>>({});
   const [exitPromptServices, setExitPromptServices] = useState<string[] | null>(null);
+  const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4>(1);
+  const [wizardError, setWizardError] = useState<string | null>(null);
+  const [wizardBusy, setWizardBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -242,6 +257,7 @@ export default function App() {
         stkData,
         domData,
         hbakData,
+        onboardData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -260,6 +276,7 @@ export default function App() {
         getStackStatus(),
         listDomains(),
         listHostsBackups(),
+        getOnboardingStatus(),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -279,6 +296,11 @@ export default function App() {
       setStackStatus(stkData);
       setDomains(domData);
       setHostsBackups(hbakData);
+      setOnboardingStatus(onboardData);
+      if (onboardData.needs_onboarding) {
+        setWizardStep(1);
+        setWizardOpen(true);
+      }
       if (selectedProcess) {
         const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
           ? await getProcessDiagnostics(selectedProcess.summary.id)
@@ -496,8 +518,128 @@ export default function App() {
             </div>
           )}
 
+          {onboardingStatus?.data_root_missing && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded border border-red-300 bg-red-50 p-3 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  Configured Data Root is missing or inaccessible
+                </div>
+                <p className="text-[11px]">
+                  LocalDev Studio could not access{" "}
+                  <code className="font-mono">{onboardingStatus.data_root}</code> and will{" "}
+                  <strong>not</strong> recreate an empty folder automatically. Reconnect the drive
+                  or locate your moved Data Root.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void refreshAll()}
+                  className="rounded border border-red-300 bg-white px-2.5 py-1 text-[11px] font-medium text-red-800 hover:bg-red-100 disabled:opacity-50 dark:border-red-700 dark:bg-red-950 dark:text-red-200"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWizardError(null);
+                    setWizardStep(2);
+                    setWizardOpen(true);
+                  }}
+                  className="rounded bg-red-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-800"
+                >
+                  Locate / Choose Data Root
+                </button>
+              </div>
+            </div>
+          )}
+
           {section === "overview" && doctor && (
             <>
+              {onboardingStatus && (
+                <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+                    <span className="text-xs font-semibold">Setup, Helper & Runtime Readiness</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSection("runtimes")}
+                        className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                      >
+                        Manage Runtimes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setWizardError(null);
+                          setWizardStep(1);
+                          setWizardOpen(true);
+                        }}
+                        className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                      >
+                        Setup Wizard…
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-2 p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-medium">Elevated Helper</span>
+                        <span className="ml-2 text-[11px] text-slate-500">
+                          {onboardingStatus.helper.message}
+                        </span>
+                      </div>
+                      <HelperStatusBadge status={onboardingStatus.helper} />
+                    </div>
+                    {onboardingStatus.helper.remediation && (
+                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                        {onboardingStatus.helper.remediation}
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-2 lg:grid-cols-4">
+                      {onboardingStatus.runtimes.map((rt) => (
+                        <div
+                          key={rt.kind}
+                          className="rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate text-[11px] font-medium">{rt.label}</span>
+                            <RuntimeReadinessBadge state={rt.state} />
+                          </div>
+                          <div className="mt-0.5 truncate text-[10px] text-slate-500">
+                            {rt.active_label ??
+                              (rt.incomplete_count > 0
+                                ? `${rt.incomplete_count} incomplete`
+                                : rt.external_count > 0
+                                  ? `${rt.external_count} external (read-only)`
+                                  : "Not imported")}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Data Root marker (<code>.localdev-root.json</code>):{" "}
+                      {onboardingStatus.data_root_inspection.marker_error ? (
+                        <span className="text-red-700 dark:text-red-300">
+                          {onboardingStatus.data_root_inspection.marker_error}
+                        </span>
+                      ) : onboardingStatus.data_root_inspection.marker ? (
+                        <span className="font-mono">
+                          present ({onboardingStatus.data_root_inspection.marker.root_id.slice(0, 8)}…)
+                        </span>
+                      ) : (
+                        <span>not created yet</span>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
               {/* Compact Managed Stack Orchestrator Card */}
               <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
@@ -1581,6 +1723,45 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {onboardingStatus && (
+        <OnboardingWizard
+          open={wizardOpen}
+          initialStep={wizardStep}
+          status={onboardingStatus}
+          busy={wizardBusy}
+          error={wizardError}
+          canClose={!onboardingStatus.needs_onboarding}
+          onInspectPath={inspectDataRoot}
+          onPickFolder={async () => {
+            const picked = await openDialog({ directory: true, multiple: false });
+            return typeof picked === "string" ? picked : null;
+          }}
+          onOpenOfficialUrl={requestOpenUrl}
+          onComplete={async (dataRoot, useExisting) => {
+            setWizardBusy(true);
+            setWizardError(null);
+            try {
+              const res = await completeOnboarding(dataRoot, useExisting);
+              setWizardOpen(false);
+              setNotice(
+                useExisting
+                  ? `Connected existing Data Root (${res.settings.data_root}). Discovered ${res.discovered_runtimes_count} runtime(s)${res.incomplete_runtimes_count > 0 ? ` (${res.incomplete_runtimes_count} incomplete — open Runtimes to recover)` : ""}.`
+                  : `Initialized Data Root (${res.settings.data_root}). Open Runtimes anytime to import official PHP, Composer, Apache, or MySQL archives.`,
+              );
+              await refreshAll();
+            } catch (err) {
+              setWizardError(formatError(err));
+            } finally {
+              setWizardBusy(false);
+            }
+          }}
+          onClose={() => {
+            setWizardError(null);
+            setWizardOpen(false);
+          }}
+        />
+      )}
 
       <ConfirmDialog
         open={pending !== null}

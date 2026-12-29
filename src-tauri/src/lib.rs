@@ -1,4 +1,5 @@
 pub mod domains_ipc;
+pub mod onboarding;
 pub mod orchestrator;
 pub mod projects_ipc;
 pub mod tasks;
@@ -30,8 +31,9 @@ use localdev_composer::{
 };
 use localdev_core::logging::{LogTailResult, LoggingGuard, init_logging, read_latest_app_log_tail};
 use localdev_core::{
-    ApiError, AppSettings, DEFAULT_DATA_ROOT, ErrorCode, MetadataDb, MysqlInstanceDbRow,
-    PathWarnings, SecretRedactor, StoragePaths, VirtualHostDbRow,
+    ApiError, AppSettings, DEFAULT_DATA_ROOT, DataRootInspection, ErrorCode, MetadataDb,
+    MysqlInstanceDbRow, PathWarnings, SecretRedactor, StoragePaths, VirtualHostDbRow,
+    inspect_data_root, write_data_root_marker,
 };
 use localdev_mysql::{
     BackupRecord, DEFAULT_MYSQL_GRACEFUL_TIMEOUT_SECS, DatabaseInfo, MysqlBackupParams,
@@ -76,6 +78,9 @@ use crate::domains_ipc::{
     apply_hosts_diff_impl, build_domain_status_list, check_resolution_impl, list_backups_impl,
     preview_backup_restore_impl, preview_hosts_diff_impl, read_live_hosts_bytes,
     validate_domain_name_dto,
+};
+use crate::onboarding::{
+    OnboardingCompleteResult, OnboardingStatus, build_onboarding_status, complete_onboarding_impl,
 };
 use crate::orchestrator::{
     StackOperationReport, StackStatus, active_managed_services, build_stack_status,
@@ -379,7 +384,18 @@ fn settings_update(
         .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
     let paths = StoragePaths::from_env_with_data_root(PathBuf::from(&settings.data_root))
         .map_err(ApiError::from)?;
+    let existing = inspect_data_root(paths.data_root());
+    if let Some(marker_err) = existing.marker_error {
+        return Err(
+            ApiError::new(ErrorCode::ConfigError, marker_err).with_remediation(
+                "Inspect or back up .localdev-root.json before changing Data Root.",
+            ),
+        );
+    }
     paths.ensure_layout().map_err(ApiError::from)?;
+    let root_id = uuid::Uuid::new_v4().to_string();
+    write_data_root_marker(paths.data_root(), env!("CARGO_PKG_VERSION"), &root_id)
+        .map_err(ApiError::from)?;
     db.save_settings(&settings).map_err(ApiError::from)?;
     tracing::info!(
         apache_port = settings.apache_port,
@@ -388,6 +404,68 @@ fn settings_update(
         "Settings updated by user"
     );
     Ok(settings)
+}
+
+#[tauri::command]
+async fn onboarding_get_status(state: State<'_, AppState>) -> Result<OnboardingStatus, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        build_onboarding_status(&paths, &db)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+#[tauri::command]
+fn onboarding_inspect_data_root(path: String) -> Result<DataRootInspection, ApiError> {
+    Ok(inspect_data_root(Path::new(path.trim())))
+}
+
+#[tauri::command]
+async fn onboarding_complete(
+    state: State<'_, AppState>,
+    data_root: String,
+    use_existing: bool,
+) -> Result<OnboardingCompleteResult, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    let active = active_managed_services(&state.process_manager).await;
+    let (prev_root, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (settings.data_root, paths.metadata_db_path())
+    };
+    let changing_root = !localdev_core::paths::normalize_path_key(Path::new(data_root.trim())).eq(
+        &localdev_core::paths::normalize_path_key(Path::new(&prev_root)),
+    );
+    if changing_root && !active.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "Cannot change Data Root while managed services are running ({}).",
+                active.join(", ")
+            ),
+        )
+        .with_remediation("Stop all managed services first, then retry Data Root setup."));
+    }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let mut db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        complete_onboarding_impl(&mut db, data_root, use_existing)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3752,28 +3830,74 @@ fn project_open_terminal(state: State<'_, AppState>, project_id: String) -> Resu
 pub fn run() {
     let bootstrap_paths = StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
         .expect("Failed to resolve LOCALAPPDATA path");
+    // Create only replaceable app metadata dir on bootstrap — never prematurely create
+    // C:\LocalDev before onboarding completes or when a custom/moved Data Root is missing.
     bootstrap_paths
-        .ensure_layout()
-        .expect("Failed to initialize LocalDev Studio directories");
+        .ensure_metadata_dir()
+        .expect("Failed to initialize LocalDev Studio metadata directory");
 
     let db = MetadataDb::open(&bootstrap_paths.metadata_db_path())
         .expect("Failed to open LocalDev Studio metadata database");
+    let has_saved_settings = db.has_saved_settings().unwrap_or(false);
     let settings = db.get_settings().unwrap_or_default();
     let active_paths = StoragePaths::from_env_with_data_root(PathBuf::from(&settings.data_root))
-        .unwrap_or(bootstrap_paths);
-    let _ = active_paths.ensure_layout();
+        .unwrap_or_else(|_| bootstrap_paths.clone());
+
+    let initialized = has_saved_settings || settings.onboarding_completed;
+    let data_root_present = active_paths.data_root().is_dir();
+    let mut startup_marker_warning: Option<String> = None;
+
+    if initialized && data_root_present {
+        let _ = active_paths.ensure_layout();
+        let root_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = write_data_root_marker(
+            active_paths.data_root(),
+            env!("CARGO_PKG_VERSION"),
+            &root_id,
+        ) {
+            startup_marker_warning = Some(err.to_string());
+        }
+    }
+
+    let log_dir = if initialized && data_root_present {
+        active_paths.app_logs_dir()
+    } else {
+        let fallback = bootstrap_paths.metadata_dir().join("logs");
+        let _ = std::fs::create_dir_all(&fallback);
+        fallback
+    };
 
     let redactor = SecretRedactor::new();
     let process_manager = ProcessManager::new(redactor.clone());
     let task_registry = TaskRegistry::new(redactor.clone());
-    let logging_guard = init_logging(&active_paths.app_logs_dir(), redactor.clone())
-        .expect("Failed to initialize tracing logs");
+    let logging_guard =
+        init_logging(&log_dir, redactor.clone()).expect("Failed to initialize tracing logs");
 
+    let helper_status = localdev_domains::check_bundled_helper(env!("CARGO_PKG_VERSION"));
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         data_root = %active_paths.data_root().display(),
+        initialized,
+        data_root_present,
+        helper_state = ?helper_status.state,
         "LocalDev Studio started"
     );
+    if initialized && !data_root_present {
+        tracing::warn!(
+            data_root = %active_paths.data_root().display(),
+            "Configured Data Root is missing; refusing to recreate it automatically"
+        );
+    }
+    if let Some(msg) = startup_marker_warning {
+        tracing::warn!(error = %msg, "Data Root marker check reported a warning at startup");
+    }
+    if helper_status.state != localdev_domains::HelperStatusState::Ready {
+        tracing::warn!(
+            state = ?helper_status.state,
+            detail = %helper_status.message,
+            "Bundled localdev-helper.exe verification did not pass"
+        );
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {
@@ -3820,6 +3944,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             settings_get,
             settings_update,
+            onboarding_get_status,
+            onboarding_inspect_data_root,
+            onboarding_complete,
             system_get_doctor,
             system_get_port_conflicts,
             logs_read_app_tail,

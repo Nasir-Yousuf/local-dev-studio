@@ -16,6 +16,7 @@ import type {
   ComposerInstallation,
   ComposerOverview,
   DatabaseInfo,
+  DataRootInspection,
   DetectedArchive,
   DoctorSnapshot,
   DomainCheckResult,
@@ -37,6 +38,8 @@ import type {
   MysqlOverview,
   MysqlUserInfo,
   OfficialVendorGuide,
+  OnboardingCompleteResult,
+  OnboardingStatus,
   PhpCliSelection,
   PhpOverview,
   PortConflictReport,
@@ -67,6 +70,24 @@ export async function getSettings(): Promise<AppSettings> {
 
 export async function updateSettings(settings: AppSettings): Promise<AppSettings> {
   return invoke<AppSettings>("settings_update", { settings });
+}
+
+export async function getOnboardingStatus(): Promise<OnboardingStatus> {
+  return invoke<OnboardingStatus>("onboarding_get_status");
+}
+
+export async function inspectDataRoot(path: string): Promise<DataRootInspection> {
+  return invoke<DataRootInspection>("onboarding_inspect_data_root", { path });
+}
+
+export async function completeOnboarding(
+  dataRoot: string,
+  useExisting: boolean,
+): Promise<OnboardingCompleteResult> {
+  return invoke<OnboardingCompleteResult>("onboarding_complete", {
+    dataRoot,
+    useExisting,
+  });
 }
 
 export async function getDoctorSnapshot(): Promise<DoctorSnapshot> {
