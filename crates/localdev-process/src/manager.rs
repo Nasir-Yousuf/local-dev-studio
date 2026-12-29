@@ -42,6 +42,16 @@ struct ManagedEntry {
     stderr: VecDeque<String>,
     transitions: VecDeque<StateTransition>,
     stop_requested: bool,
+    /// Set when a stop timed out, was cancelled, or failed force-kill while the process
+    /// remained alive. Prevents background health probes from flipping `Degraded` back to
+    /// `Healthy` until the process exits or is explicitly restarted/stopped (M1-R2).
+    stop_timeout_degraded: bool,
+    /// Original process start instant — preserved across `monitor_loop` respawns so
+    /// `HealthEvaluator`'s startup grace period is never reset (M1-R9).
+    started_at: Option<Instant>,
+    /// Monotonically incremented whenever a new `monitor_loop` owns supervision so any
+    /// obsolete monitor finishing an in-flight probe cannot mutate state (M1-R2).
+    monitor_gen: u64,
     run_cancel: Option<CancellationToken>,
     op_lock: Arc<Mutex<()>>,
 }
@@ -66,9 +76,51 @@ impl ManagedEntry {
             stderr: VecDeque::new(),
             transitions: VecDeque::new(),
             stop_requested: false,
+            stop_timeout_degraded: false,
+            started_at: None,
+            monitor_gen: 0,
             run_cancel: None,
             op_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Restores a still-live child handle into `Degraded` state with a fresh monitor
+    /// generation and preserved `started_at` instant (shared by all non-exit `stop_locked` arms).
+    fn prepare_monitor_respawn(
+        &mut self,
+        child: Option<tokio::process::Child>,
+        job: Option<Arc<JobObject>>,
+        reason: String,
+        fallback_started_at: Instant,
+    ) -> Option<(
+        Option<HealthCheckConfig>,
+        ProcessIdentity,
+        Instant,
+        u64,
+        CancellationToken,
+    )> {
+        self.child = child;
+        if job.is_some() {
+            self.job = job;
+        }
+        self.stop_requested = false;
+        self.stop_timeout_degraded = true;
+        let fresh_cancel = CancellationToken::new();
+        self.monitor_gen = self.monitor_gen.wrapping_add(1);
+        let monitor_gen = self.monitor_gen;
+        let started = self.started_at.unwrap_or(fallback_started_at);
+        self.run_cancel = Some(fresh_cancel.clone());
+        self.last_failure_reason = Some(reason.clone());
+        let _ = self.set_state(ProcessState::Degraded, reason);
+        self.identity.clone().map(|id| {
+            (
+                self.health_config.clone(),
+                id,
+                started,
+                monitor_gen,
+                fresh_cancel,
+            )
+        })
     }
 
     fn set_state(
@@ -289,6 +341,8 @@ impl ProcessManager {
                 guard.restart_count = 0;
             }
             guard.stop_requested = false;
+            guard.stop_timeout_degraded = false;
+            guard.started_at = None;
             guard.exit_code = None;
             guard.last_failure_reason = None;
             guard.last_health = None;
@@ -408,20 +462,24 @@ impl ProcessManager {
         let cancel_token = CancellationToken::new();
         let startup_ms = start_instant.elapsed().as_millis() as u64;
 
-        {
+        let monitor_gen = {
             let mut guard = arc.write().await;
             guard.identity = Some(identity.clone());
             guard.job = Some(job);
             guard.child = Some(child);
             guard.stdin = stdin;
             guard.startup_duration_ms = Some(startup_ms);
+            guard.started_at = Some(start_instant);
+            guard.stop_timeout_degraded = false;
+            guard.monitor_gen = guard.monitor_gen.wrapping_add(1);
             guard.run_cancel = Some(cancel_token.clone());
             // Key invariant: spawned process transitions to `Running`, NEVER directly to `Healthy`!
             guard.set_state(
                 ProcessState::Running,
                 format!("Spawned PID {} in {startup_ms} ms", identity.pid),
             )?;
-        }
+            guard.monitor_gen
+        };
 
         // Spawn bounded, secret-redacting stdout/stderr reader tasks.
         if let Some(stdout) = stdout_pipe {
@@ -457,6 +515,7 @@ impl ProcessManager {
             health_cfg,
             identity,
             start_instant,
+            monitor_gen,
             cancel_token,
         ));
 
@@ -469,6 +528,7 @@ impl ProcessManager {
         health_cfg: Option<HealthCheckConfig>,
         identity: ProcessIdentity,
         started_at: Instant,
+        generation: u64,
         cancel: CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(async move {
@@ -481,9 +541,15 @@ impl ProcessManager {
                 .unwrap_or_else(|| Duration::from_millis(150));
 
             let exit_code = loop {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 // Check child exit non-blockingly without holding the lock across awaits.
                 let exited = {
                     let mut guard = arc.write().await;
+                    if guard.monitor_gen != generation || cancel.is_cancelled() {
+                        return;
+                    }
                     if let Some(ref mut child) = guard.child {
                         match child.try_wait() {
                             Ok(Some(status)) => Some(status.code()),
@@ -501,19 +567,31 @@ impl ProcessManager {
 
                 if let (Some(cfg), Some(ev)) = (&health_cfg, evaluator.as_mut()) {
                     let result = run_health_probe(cfg, Some(&identity)).await;
+                    // CRITICAL (M1-R2): Check cancellation immediately after async probe so an
+                    // obsolete monitor cannot overwrite a stop-timed-out `Degraded` state!
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     let (outcome, snapshot) = ev.record(&result);
                     let mut guard = arc.write().await;
-                    // Do not overwrite terminal or Stopping states.
+                    if guard.monitor_gen != generation || cancel.is_cancelled() {
+                        return;
+                    }
+                    // Do not overwrite terminal, Stopping, or stop-timeout Degraded states.
                     if guard.state.is_active() && guard.state != ProcessState::Stopping {
                         guard.last_health = Some(snapshot);
-                        match outcome {
-                            HealthOutcome::Healthy if guard.state != ProcessState::Healthy => {
-                                let _ = guard.set_state(ProcessState::Healthy, result.message);
+                        if !guard.stop_timeout_degraded {
+                            match outcome {
+                                HealthOutcome::Healthy if guard.state != ProcessState::Healthy => {
+                                    let _ = guard.set_state(ProcessState::Healthy, result.message);
+                                }
+                                HealthOutcome::Degraded
+                                    if guard.state != ProcessState::Degraded =>
+                                {
+                                    let _ = guard.set_state(ProcessState::Degraded, result.message);
+                                }
+                                _ => {}
                             }
-                            HealthOutcome::Degraded if guard.state != ProcessState::Degraded => {
-                                let _ = guard.set_state(ProcessState::Degraded, result.message);
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -527,9 +605,13 @@ impl ProcessManager {
             // Process exited outside `stop()`. Determine terminal state and optional restart.
             let restart_decision = {
                 let mut guard = arc.write().await;
+                if guard.monitor_gen != generation {
+                    return;
+                }
                 guard.child = None;
                 guard.stdin = None;
                 guard.job = None;
+                guard.stop_timeout_degraded = false;
                 guard.exit_code = exit_code;
 
                 if guard.stop_requested {
@@ -660,8 +742,10 @@ impl ProcessManager {
                     Ok(graceful_child) => {
                         let proc_id = spec.id.clone();
                         let redactor = self.redactor.clone();
-                        let cmd_timeout =
-                            Duration::from_millis(spec.shutdown_timeout_ms.min(15_000));
+                        // Match the service's full graceful shutdown budget (e.g. 60 s for MySQL)
+                        // instead of cutting off prematurely at 15 s (M1-R5). Dropping on timeout
+                        // intentionally leaves `kill_on_drop(false)` so `mysqladmin` is never killed.
+                        let cmd_timeout = Duration::from_millis(spec.shutdown_timeout_ms);
                         // Reap the graceful helper command asynchronously with a bounded wait and
                         // redacted stderr diagnostics instead of fire-and-forget.
                         tokio::spawn(async move {
@@ -724,6 +808,7 @@ impl ProcessManager {
                 let mut guard = arc.write().await;
                 guard.exit_code = status.code();
                 guard.job = None;
+                guard.stop_timeout_degraded = false;
                 guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
                 let _ = guard.set_state(
                     ProcessState::Stopped,
@@ -733,38 +818,46 @@ impl ProcessManager {
             }
             None => {
                 // Stop wait was cancelled while child is still alive; restore handle, keep active
-                // (`Degraded`), and resume `monitor_loop` so it is never left untracked.
-                let (health_cfg, respawn_identity) = {
+                // (`Degraded`), preserve `started_at`, and resume `monitor_loop` with new generation.
+                let respawn = {
                     let mut guard = arc.write().await;
-                    guard.child = child;
-                    guard.stop_requested = false;
-                    let fresh_cancel = CancellationToken::new();
-                    guard.run_cancel = Some(fresh_cancel.clone());
-                    guard.last_failure_reason = Some("Shutdown wait cancelled".into());
-                    let _ = guard.set_state(
-                        ProcessState::Degraded,
-                        "Shutdown wait cancelled; process still tracked",
-                    );
-                    (
-                        guard.health_config.clone(),
-                        guard.identity.clone().map(|i| (i, fresh_cancel)),
+                    guard.prepare_monitor_respawn(
+                        child,
+                        job,
+                        "Shutdown wait cancelled; process still tracked".into(),
+                        stop_start,
                     )
                 };
-                if let Some((id, fresh_cancel)) = respawn_identity {
+                if let Some((hc, id, started, monitor_gen, fresh_cancel)) = respawn {
                     tokio::spawn(self.clone().monitor_loop(
                         arc.clone(),
-                        health_cfg,
+                        hc,
                         id,
-                        stop_start,
+                        started,
+                        monitor_gen,
                         fresh_cancel,
                     ));
                 }
                 Err(ProcessError::Cancelled(spec.id))
             }
             Some(Ok(Err(e))) => {
-                let mut guard = arc.write().await;
-                guard.last_failure_reason = Some(e.to_string());
-                let _ = guard.set_state(ProcessState::Failed, format!("Wait error: {e}"));
+                // CRITICAL (M1-R7): Restore `child` handle & keep state active (`Degraded`)
+                // on wait error so a potentially live child is never dropped or marked inactive.
+                let msg = format!("Wait error during shutdown (process remains tracked): {e}");
+                let respawn = {
+                    let mut guard = arc.write().await;
+                    guard.prepare_monitor_respawn(child, job, msg, stop_start)
+                };
+                if let Some((hc, id, started, monitor_gen, fresh_cancel)) = respawn {
+                    tokio::spawn(self.clone().monitor_loop(
+                        arc.clone(),
+                        hc,
+                        id,
+                        started,
+                        monitor_gen,
+                        fresh_cancel,
+                    ));
+                }
                 Err(ProcessError::Internal(e.to_string()))
             }
             Some(Err(_elapsed)) => {
@@ -778,29 +871,20 @@ impl ProcessManager {
                         "Graceful shutdown timed out after {} ms; force termination disabled — process remains running and tracked.{detail_suffix}",
                         spec.shutdown_timeout_ms
                     );
-                    // CRITICAL (HIGH-6): Keep state active (`Degraded`), restore child handle,
-                    // clear `stop_requested`, and restart `monitor_loop` so duplicate `start()` or
-                    // `unregister()` cannot abandon a still-running MySQL process!
-                    let (health_cfg, respawn_identity) = {
+                    // CRITICAL (HIGH-6 / M1-R2 / M1-R9): Keep state active (`Degraded`), restore
+                    // child handle, preserve `started_at`, bump `monitor_gen`, and restart `monitor_loop`.
+                    let respawn = {
                         let mut guard = arc.write().await;
-                        guard.child = child;
-                        guard.stop_requested = false;
-                        let fresh_cancel = CancellationToken::new();
-                        guard.run_cancel = Some(fresh_cancel.clone());
                         guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
-                        guard.last_failure_reason = Some(msg.clone());
-                        let _ = guard.set_state(ProcessState::Degraded, msg);
-                        (
-                            guard.health_config.clone(),
-                            guard.identity.clone().map(|i| (i, fresh_cancel)),
-                        )
+                        guard.prepare_monitor_respawn(child, job, msg, stop_start)
                     };
-                    if let Some((id, fresh_cancel)) = respawn_identity {
+                    if let Some((hc, id, started, monitor_gen, fresh_cancel)) = respawn {
                         tokio::spawn(self.clone().monitor_loop(
                             arc.clone(),
-                            health_cfg,
+                            hc,
                             id,
-                            stop_start,
+                            started,
+                            monitor_gen,
                             fresh_cancel,
                         ));
                     }
@@ -834,6 +918,7 @@ impl ProcessManager {
                         let mut guard = arc.write().await;
                         guard.exit_code = status.code();
                         guard.job = None;
+                        guard.stop_timeout_degraded = false;
                         guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
                         let _ = guard.set_state(
                             ProcessState::Stopped,
@@ -851,28 +936,19 @@ impl ProcessManager {
                             "Force termination did not confirm process exit ({})",
                             term_err.as_deref().unwrap_or("wait timed out")
                         );
-                        let (health_cfg, respawn_identity) = {
+                        let respawn = {
                             let mut guard = arc.write().await;
-                            guard.child = child;
-                            guard.job = job;
-                            guard.stop_requested = false;
-                            let fresh_cancel = CancellationToken::new();
-                            guard.run_cancel = Some(fresh_cancel.clone());
                             guard.shutdown_duration_ms =
                                 Some(stop_start.elapsed().as_millis() as u64);
-                            guard.last_failure_reason = Some(reason.clone());
-                            let _ = guard.set_state(ProcessState::Degraded, reason.clone());
-                            (
-                                guard.health_config.clone(),
-                                guard.identity.clone().map(|i| (i, fresh_cancel)),
-                            )
+                            guard.prepare_monitor_respawn(child, job, reason.clone(), stop_start)
                         };
-                        if let Some((id, fresh_cancel)) = respawn_identity {
+                        if let Some((hc, id, started, monitor_gen, fresh_cancel)) = respawn {
                             tokio::spawn(self.clone().monitor_loop(
                                 arc.clone(),
-                                health_cfg,
+                                hc,
                                 id,
-                                stop_start,
+                                started,
+                                monitor_gen,
                                 fresh_cancel,
                             ));
                         }

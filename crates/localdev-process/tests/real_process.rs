@@ -483,3 +483,70 @@ async fn graceful_command_spawn_failure_surfaces_reason_and_keeps_process_degrad
         "monitor should transition to Stopped after exit"
     );
 }
+
+#[tokio::test]
+async fn passing_health_probe_cannot_overwrite_stop_timeout_degraded_state() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mgr = ProcessManager::new(SecretRedactor::new());
+    let mut spec = ProcessSpec::new("mysql-m1r2", "MySQL M1-R2", fixture_exe());
+    spec.args = vec!["hang".into()];
+    spec.shutdown_timeout_ms = 200;
+    spec.kill_on_job_close = false;
+    spec.allow_force_kill_on_timeout = false;
+
+    let health = HealthCheckConfig {
+        kind: localdev_process::HealthCheckKind::TcpPort {
+            host: "127.0.0.1".into(),
+            port,
+        },
+        interval_ms: 50,
+        timeout_ms: 200,
+        startup_grace_ms: 0,
+        success_threshold: 1,
+        failure_threshold: 1,
+    };
+
+    mgr.register(spec, Some(health)).await.unwrap();
+    let started = mgr.start("mysql-m1r2").await.unwrap();
+    let identity = started.identity.unwrap();
+    assert!(
+        wait_for_state(
+            &mgr,
+            "mysql-m1r2",
+            ProcessState::Healthy,
+            Duration::from_millis(3000),
+        )
+        .await,
+        "process should become Healthy before stop timeout"
+    );
+
+    let err = mgr.stop("mysql-m1r2").await.unwrap_err();
+    assert!(matches!(err, ProcessError::ShutdownTimeout { .. }));
+    assert_eq!(
+        mgr.diagnostics("mysql-m1r2").await.unwrap().summary.state,
+        ProcessState::Degraded
+    );
+
+    // Wait across multiple passing TCP probe ticks — state MUST stay Degraded (M1-R2)!
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(
+        mgr.diagnostics("mysql-m1r2").await.unwrap().summary.state,
+        ProcessState::Degraded,
+        "health probe must NOT flip stop-timed-out Degraded back to Healthy"
+    );
+
+    drop(listener);
+    terminate_verified_process(&identity, 0).unwrap();
+    assert!(
+        wait_for_state(
+            &mgr,
+            "mysql-m1r2",
+            ProcessState::Stopped,
+            Duration::from_millis(3000),
+        )
+        .await,
+        "monitor should still detect clean exit"
+    );
+}
