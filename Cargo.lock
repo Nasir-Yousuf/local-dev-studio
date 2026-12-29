@@ -2130,6 +2130,7 @@ dependencies = [
  "localdev-domains",
  "localdev-win",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
