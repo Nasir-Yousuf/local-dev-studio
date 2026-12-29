@@ -207,14 +207,22 @@ impl ProcessManager {
     }
 
     /// Unregisters a stopped process definition. Refuses to remove an active process.
+    /// Acquires `op_lock` so unregister cannot race with concurrent `start`/`stop`/`restart`.
     pub async fn unregister(&self, id: &str) -> Result<(), ProcessError> {
         let entry_arc = self.get_entry(id).await?;
+        let op_lock = entry_arc.read().await.op_lock.clone();
+        let _op_guard = op_lock.lock().await;
+
         let state = entry_arc.read().await.state;
         if state.is_active() {
             return Err(ProcessError::StillActive(id.to_string()));
         }
         let mut map = self.entries.write().await;
-        map.remove(id);
+        if let Some(existing) = map.get(id)
+            && Arc::ptr_eq(existing, &entry_arc)
+        {
+            map.remove(id);
+        }
         Ok(())
     }
 
@@ -614,6 +622,7 @@ impl ProcessManager {
         };
 
         // 1. Trigger configured graceful shutdown mechanism.
+        let mut graceful_cmd_error: Option<String> = None;
         match &spec.shutdown_strategy {
             ShutdownStrategy::StandardClose => {
                 drop(stdin.take());
@@ -646,9 +655,55 @@ impl ProcessManager {
                     .creation_flags(CREATE_NO_WINDOW)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                if let Err(e) = cmd.spawn() {
-                    tracing::warn!(process_id = %spec.id, error = %e, "Graceful command failed to start");
+                    .stderr(Stdio::piped());
+                match cmd.spawn() {
+                    Ok(graceful_child) => {
+                        let proc_id = spec.id.clone();
+                        let redactor = self.redactor.clone();
+                        let cmd_timeout =
+                            Duration::from_millis(spec.shutdown_timeout_ms.min(15_000));
+                        // Reap the graceful helper command asynchronously with a bounded wait and
+                        // redacted stderr diagnostics instead of fire-and-forget.
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(
+                                cmd_timeout,
+                                graceful_child.wait_with_output(),
+                            )
+                            .await
+                            {
+                                Ok(Ok(out)) if !out.status.success() => {
+                                    let stderr =
+                                        redactor.redact(&String::from_utf8_lossy(&out.stderr));
+                                    tracing::warn!(
+                                        process_id = %proc_id,
+                                        exit_code = ?out.status.code(),
+                                        stderr = %stderr.trim(),
+                                        "Graceful shutdown command exited with non-zero status"
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::warn!(
+                                        process_id = %proc_id,
+                                        error = %e,
+                                        "Failed waiting for graceful shutdown command"
+                                    );
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        process_id = %proc_id,
+                                        timeout_ms = cmd_timeout.as_millis() as u64,
+                                        "Graceful shutdown command did not complete before timeout"
+                                    );
+                                }
+                                Ok(Ok(_)) => {}
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("Graceful command failed to start: {e}");
+                        tracing::warn!(process_id = %spec.id, error = %e, "Graceful command failed to start");
+                        graceful_cmd_error = Some(msg);
+                    }
                 }
             }
         }
@@ -677,11 +732,33 @@ impl ProcessManager {
                 Ok(guard.summary())
             }
             None => {
-                // Stop wait was cancelled; restore child handle so it remains tracked.
-                let mut guard = arc.write().await;
-                guard.child = child;
-                guard.last_failure_reason = Some("Shutdown wait cancelled".into());
-                let _ = guard.set_state(ProcessState::Failed, "Shutdown wait cancelled");
+                // Stop wait was cancelled while child is still alive; restore handle, keep active
+                // (`Degraded`), and resume `monitor_loop` so it is never left untracked.
+                let (health_cfg, respawn_identity) = {
+                    let mut guard = arc.write().await;
+                    guard.child = child;
+                    guard.stop_requested = false;
+                    let fresh_cancel = CancellationToken::new();
+                    guard.run_cancel = Some(fresh_cancel.clone());
+                    guard.last_failure_reason = Some("Shutdown wait cancelled".into());
+                    let _ = guard.set_state(
+                        ProcessState::Degraded,
+                        "Shutdown wait cancelled; process still tracked",
+                    );
+                    (
+                        guard.health_config.clone(),
+                        guard.identity.clone().map(|i| (i, fresh_cancel)),
+                    )
+                };
+                if let Some((id, fresh_cancel)) = respawn_identity {
+                    tokio::spawn(self.clone().monitor_loop(
+                        arc.clone(),
+                        health_cfg,
+                        id,
+                        stop_start,
+                        fresh_cancel,
+                    ));
+                }
                 Err(ProcessError::Cancelled(spec.id))
             }
             Some(Ok(Err(e))) => {
@@ -693,15 +770,40 @@ impl ProcessManager {
             Some(Err(_elapsed)) => {
                 // Graceful shutdown timed out! Check explicit policy before touching the process.
                 if !spec.allow_force_kill_on_timeout {
+                    let detail_suffix = graceful_cmd_error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
                     let msg = format!(
-                        "Graceful shutdown timed out after {} ms; force termination disabled.",
+                        "Graceful shutdown timed out after {} ms; force termination disabled — process remains running and tracked.{detail_suffix}",
                         spec.shutdown_timeout_ms
                     );
-                    let mut guard = arc.write().await;
-                    guard.child = child;
-                    guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
-                    guard.last_failure_reason = Some(msg.clone());
-                    let _ = guard.set_state(ProcessState::Failed, msg);
+                    // CRITICAL (HIGH-6): Keep state active (`Degraded`), restore child handle,
+                    // clear `stop_requested`, and restart `monitor_loop` so duplicate `start()` or
+                    // `unregister()` cannot abandon a still-running MySQL process!
+                    let (health_cfg, respawn_identity) = {
+                        let mut guard = arc.write().await;
+                        guard.child = child;
+                        guard.stop_requested = false;
+                        let fresh_cancel = CancellationToken::new();
+                        guard.run_cancel = Some(fresh_cancel.clone());
+                        guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
+                        guard.last_failure_reason = Some(msg.clone());
+                        let _ = guard.set_state(ProcessState::Degraded, msg);
+                        (
+                            guard.health_config.clone(),
+                            guard.identity.clone().map(|i| (i, fresh_cancel)),
+                        )
+                    };
+                    if let Some((id, fresh_cancel)) = respawn_identity {
+                        tokio::spawn(self.clone().monitor_loop(
+                            arc.clone(),
+                            health_cfg,
+                            id,
+                            stop_start,
+                            fresh_cancel,
+                        ));
+                    }
                     return Err(ProcessError::ShutdownTimeout {
                         id: spec.id,
                         timeout_ms: spec.shutdown_timeout_ms,
@@ -709,36 +811,74 @@ impl ProcessManager {
                 }
 
                 // Force-terminate ONLY verified owned identity / owned Job Object.
-                if let Some(ref j) = job
+                let term_err = if let Some(ref j) = job
                     && j.kill_on_close()
                 {
-                    let _ = j.terminate(1);
+                    j.terminate(1).err().map(|e| e.to_string())
                 } else if let Some(ref id) = identity {
-                    let _ = terminate_verified_process(id, 1);
-                }
-
-                let exit_code = if let Some(ref mut c) = child {
-                    tokio::time::timeout(Duration::from_secs(5), c.wait())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .and_then(|s| s.code())
+                    terminate_verified_process(id, 1)
+                        .err()
+                        .map(|e| e.to_string())
                 } else {
-                    None
+                    Some("No owned job or process identity available for force termination.".into())
                 };
 
-                let mut guard = arc.write().await;
-                guard.exit_code = exit_code;
-                guard.job = None;
-                guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
-                let _ = guard.set_state(
-                    ProcessState::Stopped,
-                    format!(
-                        "Force-terminated owned process after {} ms graceful timeout",
-                        spec.shutdown_timeout_ms
-                    ),
-                );
-                Ok(guard.summary())
+                let waited = if let Some(ref mut c) = child {
+                    tokio::time::timeout(Duration::from_secs(5), c.wait()).await
+                } else {
+                    return Ok(arc.read().await.summary());
+                };
+
+                match waited {
+                    Ok(Ok(status)) => {
+                        let mut guard = arc.write().await;
+                        guard.exit_code = status.code();
+                        guard.job = None;
+                        guard.shutdown_duration_ms = Some(stop_start.elapsed().as_millis() as u64);
+                        let _ = guard.set_state(
+                            ProcessState::Stopped,
+                            format!(
+                                "Force-terminated owned process after {} ms graceful timeout",
+                                spec.shutdown_timeout_ms
+                            ),
+                        );
+                        Ok(guard.summary())
+                    }
+                    _ => {
+                        // CRITICAL (HIGH-7): Never report `Stopped` if force-kill failed or the
+                        // process did not actually exit! Keep it active (`Degraded`) and tracked.
+                        let reason = format!(
+                            "Force termination did not confirm process exit ({})",
+                            term_err.as_deref().unwrap_or("wait timed out")
+                        );
+                        let (health_cfg, respawn_identity) = {
+                            let mut guard = arc.write().await;
+                            guard.child = child;
+                            guard.job = job;
+                            guard.stop_requested = false;
+                            let fresh_cancel = CancellationToken::new();
+                            guard.run_cancel = Some(fresh_cancel.clone());
+                            guard.shutdown_duration_ms =
+                                Some(stop_start.elapsed().as_millis() as u64);
+                            guard.last_failure_reason = Some(reason.clone());
+                            let _ = guard.set_state(ProcessState::Degraded, reason.clone());
+                            (
+                                guard.health_config.clone(),
+                                guard.identity.clone().map(|i| (i, fresh_cancel)),
+                            )
+                        };
+                        if let Some((id, fresh_cancel)) = respawn_identity {
+                            tokio::spawn(self.clone().monitor_loop(
+                                arc.clone(),
+                                health_cfg,
+                                id,
+                                stop_start,
+                                fresh_cancel,
+                            ));
+                        }
+                        Err(ProcessError::Internal(reason))
+                    }
+                }
             }
         }
     }

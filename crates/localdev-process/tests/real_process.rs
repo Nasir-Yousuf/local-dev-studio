@@ -141,14 +141,34 @@ async fn shutdown_timeout_preserves_process_when_force_kill_disabled() {
     let err = mgr.stop("hang-safe").await.unwrap_err();
     assert!(matches!(err, ProcessError::ShutdownTimeout { .. }));
 
-    // Process MUST still be alive because force-kill is explicitly disabled (MySQL safety mode).
+    // Process MUST still be alive AND stay active (`Degraded`), blocking duplicate `start()` and
+    // `unregister()` because force-kill is explicitly disabled (MySQL safety mode — HIGH-6).
     assert!(is_pid_alive(identity.pid));
     let diag = mgr.diagnostics("hang-safe").await.unwrap();
-    assert_eq!(diag.summary.state, ProcessState::Failed);
+    assert_eq!(diag.summary.state, ProcessState::Degraded);
+    assert!(diag.summary.state.is_active());
     assert!(diag.summary.last_failure_reason.is_some());
+    assert!(matches!(
+        mgr.start("hang-safe").await,
+        Err(ProcessError::InvalidTransition { .. })
+    ));
+    assert!(matches!(
+        mgr.unregister("hang-safe").await,
+        Err(ProcessError::StillActive(_))
+    ));
 
-    // Explicit test cleanup using verified identity.
+    // Explicit test cleanup using verified identity — respawned monitor_loop must detect exit.
     terminate_verified_process(&identity, 0).unwrap();
+    assert!(
+        wait_for_state(
+            &mgr,
+            "hang-safe",
+            ProcessState::Stopped,
+            Duration::from_millis(3000),
+        )
+        .await,
+        "respawned monitor_loop should detect exit after timeout"
+    );
 }
 
 #[tokio::test]
@@ -394,7 +414,72 @@ async fn cancel_interrupts_graceful_shutdown_wait() {
 
     let err = mgr.stop("cancel-stop").await.unwrap_err();
     assert!(matches!(err, ProcessError::Cancelled(_)));
+    let diag = mgr.diagnostics("cancel-stop").await.unwrap();
+    assert_eq!(diag.summary.state, ProcessState::Degraded);
+    assert!(diag.summary.state.is_active());
+    assert!(matches!(
+        mgr.unregister("cancel-stop").await,
+        Err(ProcessError::StillActive(_))
+    ));
 
-    // Clean up test child safely using verified identity.
+    // Clean up test child safely using verified identity; respawned monitor observes exit.
     terminate_verified_process(&identity, 0).unwrap();
+    assert!(
+        wait_for_state(
+            &mgr,
+            "cancel-stop",
+            ProcessState::Stopped,
+            Duration::from_millis(3000),
+        )
+        .await,
+        "respawned monitor_loop should detect exit after cancelled stop"
+    );
+}
+
+#[tokio::test]
+async fn graceful_command_spawn_failure_surfaces_reason_and_keeps_process_degraded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gone_exe = tmp.path().join("vanished-shutdown.exe");
+    std::fs::write(&gone_exe, b"placeholder").unwrap();
+
+    let mgr = ProcessManager::new(SecretRedactor::new());
+    let mut spec = ProcessSpec::new("graceful-cmd-fail", "Graceful Cmd Fail", fixture_exe());
+    spec.args = vec!["hang".into()];
+    spec.shutdown_timeout_ms = 200;
+    spec.kill_on_job_close = false;
+    spec.allow_force_kill_on_timeout = false;
+    spec.shutdown_strategy = localdev_process::ShutdownStrategy::GracefulCommand {
+        executable: gone_exe.clone(),
+        args: vec![],
+    };
+
+    mgr.register(spec, None).await.unwrap();
+    let started = mgr.start("graceful-cmd-fail").await.unwrap();
+    let identity = started.identity.unwrap();
+
+    // Remove the helper executable after registration so spawn fails at stop time.
+    std::fs::remove_file(&gone_exe).unwrap();
+
+    let err = mgr.stop("graceful-cmd-fail").await.unwrap_err();
+    assert!(matches!(err, ProcessError::ShutdownTimeout { .. }));
+    let diag = mgr.diagnostics("graceful-cmd-fail").await.unwrap();
+    assert_eq!(diag.summary.state, ProcessState::Degraded);
+    assert!(
+        diag.summary
+            .last_failure_reason
+            .as_deref()
+            .is_some_and(|m| m.contains("Graceful command failed to start"))
+    );
+
+    terminate_verified_process(&identity, 0).unwrap();
+    assert!(
+        wait_for_state(
+            &mgr,
+            "graceful-cmd-fail",
+            ProcessState::Stopped,
+            Duration::from_millis(3000),
+        )
+        .await,
+        "monitor should transition to Stopped after exit"
+    );
 }

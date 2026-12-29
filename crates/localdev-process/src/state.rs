@@ -51,8 +51,9 @@ impl ProcessState {
             // Graceful stop requests, clean external exits (e.g. mysqladmin shutdown), and unexpected exits.
             (Running | Healthy | Degraded, Stopping | Stopped | Crashed | Failed) => true,
 
-            // Stopping resolves to Stopped, Failed (e.g. non-killable timeout), or Crashed.
-            (Stopping, Stopped | Crashed | Failed) => true,
+            // Stopping resolves to Stopped, Crashed, Failed, or Degraded (when a non-force-killable
+            // or unkillable process remains alive after stop timeout and stays actively tracked).
+            (Stopping, Stopped | Crashed | Failed | Degraded) => true,
 
             // Restart policy may move Crashed directly back into Starting.
             // (Already covered by the first arm.)
@@ -87,6 +88,9 @@ mod tests {
         assert!(Healthy.can_transition_to(Stopping));
         assert!(Healthy.can_transition_to(Stopped));
         assert!(Stopping.can_transition_to(Stopped));
+        assert!(Stopping.can_transition_to(Degraded));
+        assert!(Degraded.is_active());
+        assert!(!Failed.is_active());
     }
 
     #[test]

@@ -111,6 +111,8 @@ fn read_identity_from_handle(handle: HANDLE, pid: u32) -> Result<ProcessIdentity
 }
 
 /// Checks whether a numeric PID is still running (has not exited).
+/// Treats `ERROR_ACCESS_DENIED` (5) as **alive** because Windows denies `OpenProcess`
+/// only when an existing process (e.g., elevated) occupies that PID.
 /// Note: prefer `verify_process_identity` whenever ownership matters.
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
@@ -118,7 +120,9 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     let handle = unsafe { OpenProcess(SYNCHRONIZATION_SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
-        return false;
+        let err = std::io::Error::last_os_error();
+        // ERROR_ACCESS_DENIED (5) means the PID exists under a higher-integrity/other token.
+        return err.raw_os_error() == Some(5);
     }
     let wait = unsafe { WaitForSingleObject(handle, 0) };
     unsafe { CloseHandle(handle) };
@@ -415,6 +419,9 @@ mod tests {
     #[test]
     fn captures_and_verifies_current_process_identity() {
         let pid = std::process::id();
+        assert!(is_pid_alive(pid));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(u32::MAX - 1));
         let id = capture_process_identity(pid).expect("capture self identity");
         assert_eq!(id.pid, pid);
         assert!(id.creation_time_100ns > 0);
