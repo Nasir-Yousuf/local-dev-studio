@@ -14,7 +14,7 @@ use uuid::Uuid;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
 };
@@ -67,7 +67,7 @@ fn check_no_reparse(path: &Path) -> Result<(), DomainError> {
 fn open_regular_no_reparse_handle(
     path: &Path,
     desired_access: u32,
-) -> Result<fs::File, DomainError> {
+) -> Result<(fs::File, BY_HANDLE_FILE_INFORMATION), DomainError> {
     let wide = to_wide_null(&path.to_string_lossy());
     let handle = unsafe {
         CreateFileW(
@@ -116,7 +116,7 @@ fn open_regular_no_reparse_handle(
             path.display()
         )));
     }
-    Ok(file)
+    Ok((file, info))
 }
 
 /// Safely inspects `path` without calling `Path::exists()` (which follows dangling symlinks!).
@@ -155,7 +155,23 @@ pub fn validate_regular_no_reparse_entry(path: &Path) -> Result<bool, DomainErro
 
 /// Reads a regular, non-reparse, single-link file via a single open handle with a hard size cap.
 pub fn read_regular_no_reparse_file(path: &Path) -> Result<Vec<u8>, DomainError> {
-    let mut file = open_regular_no_reparse_handle(path, GENERIC_READ)?;
+    read_regular_no_reparse_with_info(path, false)
+}
+
+fn read_regular_no_reparse_with_info(
+    path: &Path,
+    reject_readonly: bool,
+) -> Result<Vec<u8>, DomainError> {
+    let (mut file, info) = open_regular_no_reparse_handle(path, GENERIC_READ)?;
+    if reject_readonly && info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(DomainError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Target hosts file is marked read-only. Refusing to strip attributes automatically.",
+            ),
+        });
+    }
     let meta = file.metadata().map_err(|source| DomainError::Io {
         path: path.display().to_string(),
         source,
@@ -225,7 +241,7 @@ fn write_temp_no_reparse_with_attrs(
 }
 
 fn write_temp_no_reparse(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
-    write_temp_no_reparse_with_attrs(path, bytes, FILE_ATTRIBUTE_TEMPORARY)
+    write_temp_no_reparse_with_attrs(path, bytes, FILE_ATTRIBUTE_NORMAL)
 }
 
 fn move_no_replace(src: &Path, dst: &Path) -> Result<(), DomainError> {
@@ -271,6 +287,53 @@ fn move_replace_with_retry(src: &Path, dst: &Path) -> Result<(), DomainError> {
     })
 }
 
+/// Publishes a staged temp file to `dst_path`, re-validating `dst_path` immediately before
+/// replacement and guaranteeing `tmp_path` is removed on **every** failure path (including
+/// re-validation errors — `HIGH4-R1` / `HIGH4-R2`).
+fn publish_staged_file_atomic(
+    tmp_path: &Path,
+    dst_path: &Path,
+    existed: bool,
+    allow_create_if_absent: bool,
+) -> Result<(), DomainError> {
+    let publish_res = (|| -> Result<(), DomainError> {
+        if existed {
+            // Re-verify immediately before atomic replace to narrow any concurrent swap window.
+            let still_valid = validate_regular_no_reparse_entry(dst_path)?;
+            if still_valid {
+                move_replace_with_retry(tmp_path, dst_path)
+            } else if allow_create_if_absent {
+                move_no_replace(tmp_path, dst_path)
+            } else {
+                Err(DomainError::Io {
+                    path: dst_path.display().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "Target file disappeared before atomic replace; refusing to recreate blindly.",
+                    ),
+                })
+            }
+        } else if allow_create_if_absent {
+            // Fail closed if anything appeared at `dst_path` while writing the temp file!
+            move_no_replace(tmp_path, dst_path)
+        } else {
+            Err(DomainError::Io {
+                path: dst_path.display().to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Target file does not exist; refusing to create.",
+                ),
+            })
+        }
+    })();
+
+    if let Err(e) = publish_res {
+        let _ = fs::remove_file(tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Securely and atomically publishes `live_bytes` into `sibling_bak` (Phase 6 `HIGH-4`).
 ///
 /// Guarantees:
@@ -282,7 +345,7 @@ fn move_replace_with_retry(src: &Path, dst: &Path) -> Result<(), DomainError> {
 ///   `MOVEFILE_REPLACE_EXISTING`), failing closed if an unexpected entry appeared concurrently.
 /// - If `sibling_bak` was a verified regular single-link file, re-validates immediately before
 ///   atomic replacement (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`).
-/// - Always removes its own temp file on any write or publish failure.
+/// - Always removes its own temp file on any write, re-validation, or publish failure.
 pub fn write_sibling_backup_atomic(
     etc_dir: &Path,
     sibling_bak: &Path,
@@ -293,25 +356,7 @@ pub fn write_sibling_backup_atomic(
 
     let bak_tmp = etc_dir.join(format!("hosts.localdev.bak.{}.tmp", Uuid::new_v4()));
     write_temp_no_reparse_with_attrs(&bak_tmp, live_bytes, FILE_ATTRIBUTE_NORMAL)?;
-
-    let publish_res = if existed {
-        // Re-verify immediately before atomic replace to narrow any concurrent swap window.
-        let still_valid = validate_regular_no_reparse_entry(sibling_bak)?;
-        if still_valid {
-            move_replace_with_retry(&bak_tmp, sibling_bak)
-        } else {
-            move_no_replace(&bak_tmp, sibling_bak)
-        }
-    } else {
-        // Fail closed if anything appeared at `sibling_bak` while writing the temp file!
-        move_no_replace(&bak_tmp, sibling_bak)
-    };
-
-    if let Err(e) = publish_res {
-        let _ = fs::remove_file(&bak_tmp);
-        return Err(e);
-    }
-    Ok(())
+    publish_staged_file_atomic(&bak_tmp, sibling_bak, existed, true)
 }
 
 /// Explicitly rolls back `hosts_path` from a verified `backup_path` without deleting or
@@ -357,10 +402,7 @@ pub fn restore_hosts_from_backup(
 
     let restore_tmp = etc_dir.join(format!("hosts.localdev.restore.{}.tmp", Uuid::new_v4()));
     write_temp_no_reparse_with_attrs(&restore_tmp, &backup_bytes, FILE_ATTRIBUTE_NORMAL)?;
-    if let Err(e) = move_replace_with_retry(&restore_tmp, hosts_path) {
-        let _ = fs::remove_file(&restore_tmp);
-        return Err(e);
-    }
+    publish_staged_file_atomic(&restore_tmp, hosts_path, true, false)?;
 
     let restored_bytes = read_regular_no_reparse_file(hosts_path)?;
     let restored_sha = compute_bytes_sha256(&restored_bytes);
@@ -480,21 +522,7 @@ where
             ));
         }
 
-        let meta = fs::symlink_metadata(hosts_path).map_err(|e| {
-            (
-                EXIT_IO_ERROR,
-                format!("Failed to stat {}: {e}", hosts_path.display()),
-            )
-        })?;
-        if meta.permissions().readonly() {
-            return Err((
-                EXIT_IO_ERROR,
-                "Target hosts file is marked read-only. Refusing to strip attributes automatically."
-                    .into(),
-            ));
-        }
-
-        let live_bytes = read_regular_no_reparse_file(hosts_path)
+        let live_bytes = read_regular_no_reparse_with_info(hosts_path, true)
             .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
         let live_sha = compute_bytes_sha256(&live_bytes);
         if live_sha != req.expected_hosts_sha256.to_ascii_lowercase() {
@@ -563,10 +591,8 @@ where
         let tmp_path = etc_dir.join(format!("hosts.localdev.{}.tmp", Uuid::new_v4()));
         write_temp_no_reparse(&tmp_path, &candidate_bytes)
             .map_err(|e| (EXIT_IO_ERROR, e.to_string()))?;
-        if let Err(e) = move_replace_with_retry(&tmp_path, hosts_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err((EXIT_IO_ERROR, e.to_string()));
-        }
+        publish_staged_file_atomic(&tmp_path, hosts_path, true, false)
+            .map_err(|e| (error_to_exit_code(&e), e.to_string()))?;
 
         let verify_res = read_regular_no_reparse_file(hosts_path);
         let verified_ok = verify_res
@@ -634,5 +660,90 @@ where
             dns_flushed: false,
             message: msg,
         },
+    }
+}
+
+#[cfg(test)]
+mod high4_followup_tests {
+    use super::*;
+
+    #[test]
+    fn publish_staged_cleans_up_tmp_on_revalidation_failure_and_vanished_target() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Re-validation fails (directory replaced target) -> ReparsePoint error AND tmp deleted!
+        let dir_dst = tmp.path().join("dir_target");
+        fs::create_dir_all(&dir_dst).unwrap();
+        let stage1 = tmp.path().join("stage1.tmp");
+        write_temp_no_reparse(&stage1, b"new").unwrap();
+        let err1 = publish_staged_file_atomic(&stage1, &dir_dst, true, true);
+        assert!(matches!(err1, Err(DomainError::ReparsePoint(_))));
+        assert!(
+            !stage1.exists(),
+            "stage1.tmp must be cleaned up on re-validation error (HIGH4-R1)"
+        );
+
+        // 2. Re-validation fails (hardlink replaced target) -> ReparsePoint error AND tmp deleted!
+        let real = tmp.path().join("real.txt");
+        fs::write(&real, b"keep").unwrap();
+        let link_dst = tmp.path().join("hardlink_target");
+        fs::hard_link(&real, &link_dst).unwrap();
+        let stage2 = tmp.path().join("stage2.tmp");
+        write_temp_no_reparse(&stage2, b"new").unwrap();
+        let err2 = publish_staged_file_atomic(&stage2, &link_dst, true, false);
+        assert!(matches!(err2, Err(DomainError::ReparsePoint(_))));
+        assert!(!stage2.exists(), "stage2.tmp must be cleaned up");
+        assert_eq!(fs::read(&real).unwrap(), b"keep");
+
+        // 3. Target vanished with allow_create_if_absent=false -> NotFound AND tmp deleted!
+        let missing_dst = tmp.path().join("vanished_hosts");
+        let stage3 = tmp.path().join("stage3.tmp");
+        write_temp_no_reparse(&stage3, b"new").unwrap();
+        let err3 = publish_staged_file_atomic(&stage3, &missing_dst, true, false);
+        assert!(matches!(
+            err3,
+            Err(DomainError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!missing_dst.exists());
+        assert!(!stage3.exists(), "stage3.tmp must be cleaned up (HIGH4-R2)");
+
+        // 4. existed=false, allow_create_if_absent=true, entry appeared concurrently -> no clobber!
+        let appeared = tmp.path().join("appeared.bak");
+        fs::write(&appeared, b"ORIGINAL").unwrap();
+        let stage4 = tmp.path().join("stage4.tmp");
+        write_temp_no_reparse(&stage4, b"NEW").unwrap();
+        let err4 = publish_staged_file_atomic(&stage4, &appeared, false, true);
+        assert!(err4.is_err());
+        assert_eq!(fs::read(&appeared).unwrap(), b"ORIGINAL");
+        assert!(!stage4.exists(), "stage4.tmp must be cleaned up");
+    }
+
+    #[test]
+    fn write_temp_uses_normal_attrs_and_open_handle_rejects_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("hosts.tmp");
+        write_temp_no_reparse(&stage, b"127.0.0.1 localhost\r\n").unwrap();
+        let attrs = fs::symlink_metadata(&stage).unwrap().file_attributes();
+        assert_eq!(
+            attrs & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY,
+            0,
+            "staged hosts temp file must not carry FILE_ATTRIBUTE_TEMPORARY (HIGH4-I1)"
+        );
+
+        let mut perms = fs::symlink_metadata(&stage).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&stage, perms).unwrap();
+        let err = read_regular_no_reparse_with_info(&stage, true);
+        assert!(matches!(
+            err,
+            Err(DomainError::Io { ref source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        // Clear readonly on Windows so TempDir cleans up smoothly.
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms2 = fs::symlink_metadata(&stage).unwrap().permissions();
+            perms2.set_readonly(false);
+            fs::set_permissions(&stage, perms2).unwrap();
+        }
     }
 }
