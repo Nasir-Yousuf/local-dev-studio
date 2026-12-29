@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::paths::DEFAULT_DATA_ROOT;
+use crate::paths::{
+    DEFAULT_DATA_ROOT, default_metadata_dir, is_protected_system_path, is_reparse_point,
+    is_within_normalized, resolve_candidate_path,
+};
 
 pub const DEFAULT_APACHE_PORT: u16 = 80;
 pub const SUGGESTED_ALT_APACHE_PORT: u16 = 8080;
@@ -78,10 +81,45 @@ impl AppSettings {
     /// Validates user-supplied settings before persisting.
     /// Does not silently modify ports — callers must confirm conflicts explicitly (OQ-5).
     pub fn validate(&self) -> Result<(), CoreError> {
-        let data_root_path = PathBuf::from(&self.data_root);
-        if self.data_root.trim().is_empty() || !data_root_path.is_absolute() {
+        if self.data_root.trim().is_empty()
+            || self.data_root.contains('\0')
+            || self.data_root.contains('\r')
+            || self.data_root.contains('\n')
+        {
             return Err(CoreError::Validation(
                 "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
+            ));
+        }
+        let data_root_path = PathBuf::from(&self.data_root);
+        if !data_root_path.is_absolute() {
+            return Err(CoreError::Validation(
+                "Data root must be a valid absolute Windows path (e.g., C:\\LocalDev).".into(),
+            ));
+        }
+        let resolved_root = resolve_candidate_path(&data_root_path).map_err(|_| {
+            CoreError::Validation(
+                "Data root cannot contain parent traversal ('..'), invalid characters, or dangling symlinks.".into(),
+            )
+        })?;
+        if is_protected_system_path(&resolved_root) {
+            return Err(CoreError::Validation(format!(
+                "Data root cannot be a drive root or protected Windows system directory ({}).",
+                resolved_root.display()
+            )));
+        }
+        if let Some(meta_dir) = default_metadata_dir()
+            && is_within_normalized(&resolved_root, &meta_dir)
+        {
+            return Err(CoreError::Validation(
+                "Data root cannot reside inside the LocalDev Studio AppData metadata directory."
+                    .into(),
+            ));
+        }
+        if data_root_path.symlink_metadata().is_ok()
+            && is_reparse_point(&data_root_path).unwrap_or(true)
+        {
+            return Err(CoreError::Validation(
+                "Data root cannot be a symlink or Windows reparse point.".into(),
             ));
         }
 
@@ -173,6 +211,42 @@ mod tests {
             ..Default::default()
         };
         assert!(s2.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_protected_traversal_control_char_and_metadata_data_roots() {
+        for bad in [
+            r"C:\",
+            r"C:\Windows",
+            r"C:\Windows\System32\LocalDev",
+            r"C:\Program Files\LocalDev",
+            r"C:\Program Files (x86)\LocalDev",
+            r"C:\ProgramData\LocalDev",
+            r"C:\Users",
+            r"C:\LocalDev\..\Other",
+            "C:\\LocalDev\0bad",
+            "C:\\LocalDev\r\nbad",
+        ] {
+            let s = AppSettings {
+                data_root: bad.into(),
+                ..Default::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "expected data_root '{bad}' to be rejected"
+            );
+        }
+
+        if let Some(meta_dir) = default_metadata_dir() {
+            let s = AppSettings {
+                data_root: meta_dir.join("nested").display().to_string(),
+                ..Default::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "data_root inside AppData metadata directory must be rejected"
+            );
+        }
     }
 
     #[test]

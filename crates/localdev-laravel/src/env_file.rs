@@ -433,19 +433,22 @@ fn backup_env_file(
     project_id: &str,
     env_path: &Path,
 ) -> Result<PathBuf, LaravelError> {
+    let clean_id = crate::create::validate_project_id(project_id)?;
     let backup_dir = paths.backups_config_dir().join("env");
     fs::create_dir_all(&backup_dir).map_err(|source| LaravelError::Io {
         path: backup_dir.display().to_string(),
         source,
     })?;
     let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
-    let dest = backup_dir.join(format!("{project_id}.env.{stamp}.bak"));
+    let dest = backup_dir.join(format!("{clean_id}.env.{stamp}.bak"));
+    StoragePaths::ensure_within(&backup_dir, &dest)
+        .map_err(|e| LaravelError::UnsafePath(e.to_string()))?;
     fs::copy(env_path, &dest).map_err(|source| LaravelError::Io {
         path: dest.display().to_string(),
         source,
     })?;
 
-    let prefix = format!("{project_id}.env.");
+    let prefix = format!("{clean_id}.env.");
     if let Ok(entries) = fs::read_dir(&backup_dir) {
         let mut files: Vec<PathBuf> = entries
             .flatten()

@@ -198,7 +198,40 @@ pub async fn create_user(
         .map_err(|e| MysqlError::QueryFailed(e.to_string()))
 }
 
+/// Escapes MySQL LIKE wildcard characters (`\`, `%`, `_`) inside a validated database identifier
+/// for database-level `GRANT ... ON \`<db>\`.*` statements.
+///
+/// Without escaping `_` (which `validate_sql_identifier` allows), MySQL treats `_` as a
+/// single-character wildcard — so granting on `laravel_app` would also match `laravelXapp`!
+pub fn escape_mysql_grant_db_name(clean_db: &str) -> String {
+    let mut out = String::with_capacity(clean_db.len());
+    for ch in clean_db.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn ensure_not_protected_account(
+    clean_user: &str,
+    clean_host: &str,
+    action: &str,
+) -> Result<(), MysqlError> {
+    if clean_user.eq_ignore_ascii_case("root") || clean_user.starts_with("mysql.") {
+        return Err(MysqlError::Validation(format!(
+            "Refused to {action} protected account '{clean_user}'@'{clean_host}'."
+        )));
+    }
+    Ok(())
+}
+
 /// Grants scoped privileges on a single non-system database (never global `*.*`).
+/// Escapes `_` / `%` / `\` wildcards so database-level grants cover only the exact schema.
 pub async fn grant_database_privileges(
     conn: &mut Conn,
     username: &str,
@@ -207,19 +240,21 @@ pub async fn grant_database_privileges(
 ) -> Result<(), MysqlError> {
     let clean_user = validate_mysql_username(username)?;
     let clean_host = validate_mysql_host(host)?;
+    ensure_not_protected_account(&clean_user, &clean_host, "modify privileges for")?;
     let clean_db = validate_sql_identifier(db_name, "database")?;
     if is_system_database(&clean_db) {
         return Err(MysqlError::ProtectedSystemDatabase(clean_db));
     }
+    let grant_db = escape_mysql_grant_db_name(&clean_db);
     let sql = format!(
-        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES ON `{clean_db}`.* TO '{clean_user}'@'{clean_host}'"
+        "GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES ON `{grant_db}`.* TO '{clean_user}'@'{clean_host}'"
     );
     conn.query_drop(sql)
         .await
         .map_err(|e| MysqlError::QueryFailed(e.to_string()))
 }
 
-/// Updates an existing user's password safely.
+/// Updates an existing non-root user's password safely.
 pub async fn update_user_password(
     conn: &mut Conn,
     username: &str,
@@ -228,6 +263,7 @@ pub async fn update_user_password(
 ) -> Result<(), MysqlError> {
     let clean_user = validate_mysql_username(username)?;
     let clean_host = validate_mysql_host(host)?;
+    ensure_not_protected_account(&clean_user, &clean_host, "change password for")?;
     let escaped_pw = validate_password_for_ddl(new_password)?;
     let sql = format!("ALTER USER '{clean_user}'@'{clean_host}' IDENTIFIED BY '{escaped_pw}'");
     conn.query_drop(sql)
@@ -239,11 +275,7 @@ pub async fn update_user_password(
 pub async fn delete_user(conn: &mut Conn, username: &str, host: &str) -> Result<(), MysqlError> {
     let clean_user = validate_mysql_username(username)?;
     let clean_host = validate_mysql_host(host)?;
-    if clean_user.eq_ignore_ascii_case("root") || clean_user.starts_with("mysql.") {
-        return Err(MysqlError::Validation(format!(
-            "Refused to delete protected account '{clean_user}'@'{clean_host}'."
-        )));
-    }
+    ensure_not_protected_account(&clean_user, &clean_host, "delete")?;
     let sql = format!("DROP USER '{clean_user}'@'{clean_host}'");
     conn.query_drop(sql)
         .await
@@ -272,5 +304,18 @@ mod tests {
         let db_65 = "d".repeat(MAX_MYSQL_DB_NAME_LEN + 1);
         assert_eq!(validate_sql_identifier(&db_64, "database").unwrap(), db_64);
         assert!(validate_sql_identifier(&db_65, "database").is_err());
+    }
+
+    #[test]
+    fn escapes_mysql_grant_wildcards_and_blocks_protected_accounts() {
+        assert_eq!(escape_mysql_grant_db_name("laravel_app"), r"laravel\_app");
+        assert_eq!(escape_mysql_grant_db_name("app_1_test"), r"app\_1\_test");
+        assert_eq!(escape_mysql_grant_db_name("a%b\\c_d"), r"a\%b\\c\_d");
+        assert_eq!(escape_mysql_grant_db_name("plain"), "plain");
+
+        assert!(ensure_not_protected_account("root", "127.0.0.1", "modify").is_err());
+        assert!(ensure_not_protected_account("ROOT", "localhost", "modify").is_err());
+        assert!(ensure_not_protected_account("mysql.sys", "localhost", "modify").is_err());
+        assert!(ensure_not_protected_account("app_usr", "127.0.0.1", "modify").is_ok());
     }
 }

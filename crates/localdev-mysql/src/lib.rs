@@ -11,8 +11,9 @@ pub mod supervision;
 
 pub use admin::{
     MAX_MYSQL_DB_NAME_LEN, MAX_MYSQL_USERNAME_LEN, create_database, create_user, delete_user,
-    drop_database, grant_database_privileges, list_databases, list_tables, list_users,
-    update_user_password, validate_mysql_host, validate_mysql_username, validate_sql_identifier,
+    drop_database, escape_mysql_grant_db_name, grant_database_privileges, list_databases,
+    list_tables, list_users, update_user_password, validate_mysql_host, validate_mysql_username,
+    validate_sql_identifier,
 };
 pub use backup::{
     MysqlBackupParams, MysqlRestoreParams, create_mysql_backup, list_mysql_backups,

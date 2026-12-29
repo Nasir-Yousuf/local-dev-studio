@@ -370,6 +370,8 @@ fn settings_update(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, ApiError> {
+    // Validate BEFORE touching the filesystem so rejected data_root values never create directories.
+    settings.validate().map_err(ApiError::from)?;
     let db = state
         .db
         .lock()

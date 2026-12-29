@@ -3,8 +3,9 @@ use std::path::Path;
 use localdev_core::{MetadataDb, ProjectUpdate, SecretRedactor, StoragePaths};
 use localdev_mysql::{
     MAX_MYSQL_DB_NAME_LEN, MAX_MYSQL_USERNAME_LEN, connect_instance, create_database, create_user,
-    generate_strong_password, grant_database_privileges, is_system_database, validate_mysql_host,
-    validate_mysql_username, validate_sql_identifier, verify_instance_identity,
+    escape_mysql_grant_db_name, generate_strong_password, grant_database_privileges,
+    is_system_database, validate_mysql_host, validate_mysql_username, validate_sql_identifier,
+    verify_instance_identity,
 };
 use localdev_win::store_secret;
 use serde::{Deserialize, Serialize};
@@ -163,7 +164,8 @@ pub fn preview_project_db_provisioning(
         db_port,
         credential_ref: project_db_credential_target(project_id),
         privileges: format!(
-            "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES ON `{clean_db}`.* TO '{clean_user}'@'{clean_host}' (loopback only, NO global privileges)"
+            "SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES ON `{}`.* TO '{clean_user}'@'{clean_host}' (loopback only, NO global privileges)",
+            escape_mysql_grant_db_name(&clean_db)
         ),
         env_preview,
     })

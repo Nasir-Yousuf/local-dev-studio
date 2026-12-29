@@ -85,6 +85,36 @@ fn folder_name_and_create_target_validation_block_unsafe_paths() {
         );
     }
 
+    // Validate project_id traversal rejection in both validator and .env backup path (HIGH-16).
+    for bad_id in ["../escape", r"..\escape", "a/b", "a:b", "CON", "bad.id", ""] {
+        assert!(
+            localdev_laravel::validate_project_id(bad_id).is_err(),
+            "Expected project ID '{bad_id}' to be rejected"
+        );
+    }
+    let app_dir = paths.default_projects_dir().join("env-id-guard");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(app_dir.join(".env"), "APP_NAME=Safe\n").unwrap();
+    let env_edit = localdev_laravel::EnvEdit {
+        key: "APP_NAME".into(),
+        value: "Changed".into(),
+        remove: false,
+    };
+    let env_prev =
+        localdev_laravel::preview_env_updates(&app_dir, std::slice::from_ref(&env_edit)).unwrap();
+    assert!(
+        localdev_laravel::apply_env_updates(
+            &paths,
+            r"..\escape",
+            &app_dir,
+            &env_prev.current_sha256,
+            std::slice::from_ref(&env_edit),
+            true,
+        )
+        .is_err(),
+        "apply_env_updates must reject path-traversal project_id"
+    );
+
     let ok_req = CreateLaravelProjectRequest {
         id: None,
         name: "My Blog".into(),
@@ -388,7 +418,7 @@ fn db_identifier_suggestions_and_preview_enforce_mysql_84_limits() {
         3307,
     )
     .unwrap();
-    assert!(prev.privileges.contains("`laravel_demo`.*"));
+    assert!(prev.privileges.contains(r"`laravel\_demo`.*"));
     assert!(prev.privileges.contains("NO global privileges"));
     let env_prev = prev.env_preview.unwrap();
     let json = serde_json::to_string(&env_prev).unwrap();
@@ -592,7 +622,28 @@ async fn real_mysql_84_scoped_project_provisioning_and_env_update() {
     let sqlite_bytes = fs::read(paths.metadata_db_path()).unwrap();
     assert!(!String::from_utf8_lossy(&sqlite_bytes).contains(&stored_pw));
 
-    // Verify scoped user can access its own DB and CANNOT access mysql.user or CREATE DATABASE.
+    // Create a sibling database matching the unescaped `_` wildcard pattern (`laravelXm3shop`)
+    // and prove the scoped user CANNOT read or write it!
+    {
+        let root_opts =
+            localdev_mysql::build_opts("127.0.0.1", port, "root", "M3RootPass!99", Some(&data_dir));
+        let mut root_conn = mysql_async::Conn::new(root_opts).await.unwrap();
+        mysql_async::prelude::Queryable::query_drop(
+            &mut root_conn,
+            "CREATE DATABASE laravelXm3shop CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci",
+        )
+        .await
+        .unwrap();
+        mysql_async::prelude::Queryable::query_drop(
+            &mut root_conn,
+            "CREATE TABLE laravelXm3shop.secrets (id INT PRIMARY KEY, note VARCHAR(64))",
+        )
+        .await
+        .unwrap();
+        let _ = root_conn.disconnect().await;
+    }
+
+    // Verify scoped user can access its own DB and CANNOT access sibling wildcard DB, mysql.user, or CREATE DATABASE.
     use mysql_async::prelude::*;
     let opts =
         localdev_mysql::build_opts("127.0.0.1", port, "m3shop_usr", &stored_pw, Some(&data_dir))
@@ -602,6 +653,25 @@ async fn real_mysql_84_scoped_project_provisioning_and_env_update() {
         .query_drop("CREATE TABLE items (id INT PRIMARY KEY)")
         .await
         .unwrap();
+    let grants: Vec<String> = user_conn.query("SHOW GRANTS").await.unwrap();
+    assert!(
+        grants.iter().any(|g| g.contains(r"`laravel\_m3shop`.*")),
+        "expected escaped literal grant, got: {grants:?}"
+    );
+    assert!(
+        user_conn
+            .query_drop("SELECT * FROM laravelXm3shop.secrets")
+            .await
+            .is_err(),
+        "scoped user for laravel_m3shop must NOT access laravelXm3shop!"
+    );
+    assert!(
+        user_conn
+            .query_drop("CREATE TABLE laravelXm3shop.evil (id INT PRIMARY KEY)")
+            .await
+            .is_err(),
+        "scoped user for laravel_m3shop must NOT create tables in laravelXm3shop!"
+    );
     assert!(
         user_conn
             .query_drop("SELECT user FROM mysql.user")

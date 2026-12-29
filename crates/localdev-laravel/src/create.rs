@@ -107,11 +107,34 @@ pub fn plan_create_project_target(
         .map_err(|e| LaravelError::UnsafePath(e.to_string()))
 }
 
-fn generate_project_id(req: &CreateLaravelProjectRequest) -> String {
+/// Strictly validates a project ID before using it in SQLite or backup filenames.
+/// Allows 1–64 ASCII letters, digits, `-`, or `_` (blocks traversal, slashes, colons, dots).
+pub fn validate_project_id(raw: &str) -> Result<String, LaravelError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(LaravelError::Validation(format!(
+            "Invalid project ID '{raw}'. Use 1–64 ASCII letters, digits, '-', or '_'."
+        )));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if RESERVED_WIN_NAMES.contains(&upper.as_str()) {
+        return Err(LaravelError::Validation(format!(
+            "Project ID '{raw}' is a reserved Windows device name."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn generate_project_id(req: &CreateLaravelProjectRequest) -> Result<String, LaravelError> {
     if let Some(ref raw) = req.id
         && !raw.trim().is_empty()
     {
-        return raw.trim().to_string();
+        return validate_project_id(raw);
     }
     let slug: String = req
         .folder_name
@@ -124,7 +147,7 @@ fn generate_project_id(req: &CreateLaravelProjectRequest) -> String {
     let head = if prefix.is_empty() { "laravel" } else { prefix };
     let max_head = 50usize;
     let trimmed_head: String = head.chars().take(max_head).collect();
-    format!("{trimmed_head}-{}", &short[..8])
+    Ok(format!("{trimmed_head}-{}", &short[..8]))
 }
 
 /// Full guarded Laravel project creation using the existing `localdev-composer` execution engine.
@@ -171,6 +194,7 @@ pub async fn create_laravel_project_with_context(
     redactor: &SecretRedactor,
     cancel: &CancellationToken,
 ) -> Result<CreateLaravelProjectResult, LaravelError> {
+    let project_id = generate_project_id(req)?;
     let target = plan_create_project_target(paths, req)?;
     let target_str = target.display().to_string();
 
@@ -224,7 +248,6 @@ pub async fn create_laravel_project_with_context(
         )));
     }
 
-    let project_id = generate_project_id(req);
     let laravel_ver = discovery
         .laravel_installed_version
         .clone()

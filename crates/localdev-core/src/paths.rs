@@ -152,7 +152,8 @@ pub fn resolve_candidate_path(target: &Path) -> Result<PathBuf, CoreError> {
 
     let mut ancestor = target.to_path_buf();
     let mut tail = Vec::new();
-    while !ancestor.exists() {
+    // Use symlink_metadata() instead of exists() so dangling symlinks/junctions are NOT skipped!
+    while ancestor.symlink_metadata().is_err() {
         let Some(name) = ancestor.file_name() else {
             return Err(CoreError::PathBoundary(format!(
                 "Cannot resolve existing ancestor for {}",
@@ -168,9 +169,25 @@ pub fn resolve_candidate_path(target: &Path) -> Result<PathBuf, CoreError> {
         }
     }
 
-    let mut resolved = ancestor.canonicalize().map_err(|source| CoreError::Io {
-        path: ancestor.display().to_string(),
-        source,
+    if is_reparse_point(&ancestor)? && !ancestor.exists() {
+        return Err(CoreError::PathBoundary(format!(
+            "Refused dangling symlink or reparse point: {}",
+            ancestor.display()
+        )));
+    }
+
+    let mut resolved = ancestor.canonicalize().map_err(|source| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            CoreError::PathBoundary(format!(
+                "Refused dangling symlink or missing ancestor: {}",
+                ancestor.display()
+            ))
+        } else {
+            CoreError::Io {
+                path: ancestor.display().to_string(),
+                source,
+            }
+        }
     })?;
     for seg in tail.into_iter().rev() {
         resolved.push(seg);
@@ -516,16 +533,45 @@ impl StoragePaths {
             source,
         })?;
 
-        let norm_target = if joined.exists() {
+        // Reject reparse points / dangling symlinks at any existing segment below `base`
+        // (checked via symlink_metadata so dangling junctions are never climbed past).
+        let joined_base_key = normalize_path_key(base);
+        let norm_base_key = normalize_path_key(&norm_base);
+        let mut check_seg = joined.as_path();
+        loop {
+            let key = normalize_path_key(check_seg);
+            if key == joined_base_key || key == norm_base_key {
+                break;
+            }
+            if check_seg.symlink_metadata().is_ok() && is_reparse_point(check_seg)? {
+                return Err(CoreError::PathBoundary(format!(
+                    "Symlink or reparse point is not allowed: {}",
+                    check_seg.display()
+                )));
+            }
+            match check_seg.parent() {
+                Some(p) => check_seg = p,
+                None => break,
+            }
+        }
+
+        let norm_target = if joined.symlink_metadata().is_ok() {
+            if is_reparse_point(&joined)? {
+                return Err(CoreError::PathBoundary(format!(
+                    "Symlink or reparse point is not allowed: {}",
+                    joined.display()
+                )));
+            }
             joined.canonicalize().map_err(|source| CoreError::Io {
                 path: joined.display().to_string(),
                 source,
             })?
         } else {
-            // Walk up to the nearest existing ancestor and verify it stays inside base.
+            // Walk up to the nearest existing ancestor (stopping at dangling symlinks!)
+            // and verify it stays inside base.
             let mut ancestor = joined.as_path();
             let mut remainder = Vec::new();
-            while !ancestor.exists() {
+            while ancestor.symlink_metadata().is_err() {
                 let name = ancestor.file_name().ok_or_else(|| {
                     CoreError::PathBoundary(format!(
                         "Cannot validate path boundary for {}",
@@ -539,6 +585,12 @@ impl StoragePaths {
                         joined.display()
                     ))
                 })?;
+            }
+            if is_reparse_point(ancestor)? {
+                return Err(CoreError::PathBoundary(format!(
+                    "Symlink or reparse point is not allowed: {}",
+                    ancestor.display()
+                )));
             }
             let mut resolved = ancestor.canonicalize().map_err(|source| CoreError::Io {
                 path: ancestor.display().to_string(),
@@ -721,5 +773,57 @@ mod tests {
         // Clean up junction without deleting `outside`.
         let _ = std::fs::remove_dir(&junction);
         assert!(outside.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_dangling_junction_in_ensure_within_and_resolve_candidate_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let outside_target = tmp.path().join("temp_outside_target");
+        let dangling_junc = base.join("dangling_link");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside_target).unwrap();
+
+        let status = std::process::Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &dangling_junc.display().to_string(),
+                &outside_target.display().to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        // Remove the target so `dangling_link` becomes a dangling junction
+        // (`exists()` == false, `symlink_metadata()` == Ok with REPARSE_POINT).
+        std::fs::remove_dir(&outside_target).unwrap();
+        assert!(!dangling_junc.exists());
+        assert!(dangling_junc.symlink_metadata().is_ok());
+
+        let r1 = resolve_candidate_path(&dangling_junc);
+        let r2 = resolve_candidate_path(&dangling_junc.join("child"));
+        let r3 = StoragePaths::ensure_within(&base, &dangling_junc);
+        let r4 = StoragePaths::ensure_within(&base, &dangling_junc.join("nested.txt"));
+
+        let _ = std::fs::remove_dir(&dangling_junc);
+
+        assert!(
+            r1.is_err(),
+            "resolve_candidate_path must reject dangling junction"
+        );
+        assert!(
+            r2.is_err(),
+            "resolve_candidate_path must reject child under dangling junction"
+        );
+        assert!(r3.is_err(), "ensure_within must reject dangling junction");
+        assert!(
+            r4.is_err(),
+            "ensure_within must reject child under dangling junction"
+        );
     }
 }

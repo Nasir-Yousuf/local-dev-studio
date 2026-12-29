@@ -16,6 +16,7 @@ pub use compat::{evaluate_project_compatibility, matches_php_constraint, parse_s
 pub use create::{
     CreateLaravelProjectRequest, CreateLaravelProjectResult, create_laravel_project,
     create_laravel_project_with_context, plan_create_project_target, validate_project_folder_name,
+    validate_project_id,
 };
 pub use discover::{discover_laravel_project, scan_projects_directory};
 pub use env_file::{
