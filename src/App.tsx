@@ -329,13 +329,24 @@ export default function App() {
     void refreshAll();
     if (!bridgeAvailable) return;
     let unlisten: (() => void) | undefined;
+    let unlistenBundled: (() => void) | undefined;
     void listen<string[]>("localdev://exit-requested", (event) => {
       setExitPromptServices(Array.isArray(event.payload) ? event.payload : ["Managed services"]);
     }).then((fn) => {
       unlisten = fn;
     });
+    void listen<string[]>("localdev://bundled-ready", (event) => {
+      const items = Array.isArray(event.payload) ? event.payload : [];
+      if (items.length > 0) {
+        setNotice(`Ready to use! Auto-installed bundled runtimes: ${items.join(", ")}.`);
+        void refreshAll();
+      }
+    }).then((fn) => {
+      unlistenBundled = fn;
+    });
     return () => {
       if (unlisten) unlisten();
+      if (unlistenBundled) unlistenBundled();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

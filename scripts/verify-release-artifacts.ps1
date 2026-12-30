@@ -108,18 +108,35 @@ if ($NsisText -notmatch '"/oname=localdev-helper\.exe"') {
 if ($NsisText -notmatch 'INSTALLWEBVIEW2MODE\s+"downloadBootstrapper"') {
     throw "Generated installer.nsi missing downloadBootstrapper WebView2 configuration"
 }
-$ForbiddenPatterns = @('php\.exe', 'httpd\.exe', 'mysqld\.exe', 'composer\.phar', '\.pdb"')
+$ForbiddenPatterns = @('php\.exe', 'httpd\.exe', 'mysqld\.exe', '\.pdb"')
 foreach ($pat in $ForbiddenPatterns) {
     if ($NsisText -match "(?i)$pat") {
         throw "Forbidden runtime or debug artifact pattern '$pat' matched inside installer.nsi"
     }
 }
+$BundledDir = Join-Path $RepoRoot "src-tauri\bundled-runtimes"
+$BundleManifest = Join-Path $BundledDir "bundle-manifest.json"
+if (-not (Test-Path -LiteralPath $BundleManifest -PathType Leaf)) {
+    throw "Missing bundled runtime manifest: $BundleManifest"
+}
+$ManifestJson = Get-Content -LiteralPath $BundleManifest -Raw | ConvertFrom-Json
+foreach ($entry in $ManifestJson.items) {
+    $fp = Join-Path $BundledDir $entry.filename
+    if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {
+        throw "Missing bundled runtime file: $fp"
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $fp).Hash.ToLowerInvariant()
+    if ($actual -ne $entry.sha256.ToLowerInvariant()) {
+        throw "Bundled runtime SHA-256 mismatch for $($entry.filename): expected $($entry.sha256), got $actual"
+    }
+}
+Write-Host "[verify-release] Bundled core runtimes verified (PHP + Composer + CA bundle SHA-256 OK)."
 $UnexpectedSidecars = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "src-tauri\binaries") -File |
     Where-Object { $_.Name -ne "localdev-helper-x86_64-pc-windows-msvc.exe" })
 if ($UnexpectedSidecars.Count -gt 0) {
     throw "Unexpected file(s) in src-tauri/binaries/: $($UnexpectedSidecars.Name -join ', ')"
 }
-Write-Host "[verify-release] NSIS bundle boundary check OK (no runtimes/PDBs)."
+Write-Host "[verify-release] NSIS bundle boundary check OK (no MySQL/Apache/PDBs)."
 
 # 8. Collect checksums, Authenticode status, and emit SHA256SUMS.txt + release-metadata.json
 $GitSha = (& git -C $RepoRoot rev-parse HEAD).Trim()

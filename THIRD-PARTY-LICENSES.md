@@ -6,20 +6,20 @@
 
 ---
 
-## 1. Managed Developer Runtimes (Not Bundled in v1.0)
+## 1. Managed Developer Runtimes
 
-LocalDev Studio v1.0 does **not** bundle, mirror, or redistribute third-party runtime binaries. Users install them via the **guided official download & import workflow** (see [RUNTIME-DISTRIBUTIONS.md](./RUNTIME-DISTRIBUTIONS.md)).
+LocalDev Studio bundles **only permissive-licensed core runtimes** (`PHP 8.4.29 NTS x64`, `Composer 2.11.4`, and `Mozilla cacert.pem`) via `scripts/prepare-runtimes.ps1` (gitignored; SHA-256 verified at build time and first launch) so new users can create Laravel projects immediately without manual downloads. **MySQL 8.4 LTS (GPLv2)** and **Apache 2.4 + `mod_fcgid`** are **not** bundled and use guided official download & import (see [RUNTIME-DISTRIBUTIONS.md](./RUNTIME-DISTRIBUTIONS.md)).
 
-| Component | Upstream Source | License | Key Terms & Restrictions |
-| :--- | :--- | :--- | :--- |
-| **PHP for Windows** | `windows.php.net` (The PHP Group) | PHP License v3.01 | Redistributable with copyright/license notices retained. Respect "PHP" trademark rules; do not imply endorsement. |
-| **MySQL Community Server** | `dev.mysql.com/downloads/mysql/` (Oracle) | **GPLv2** (dual-licensed with Oracle Commercial) | Strong copyleft for binary redistribution. Oracle's FOSS Exception covers client connectors, **not** server binaries. Do **not** bundle in non-GPL packages. Avoid automated CDN scraping/hotlinking. |
-| **Apache HTTP Server (Windows) & `mod_fcgid`** | Apache Lounge (`apachelounge.com`); source by Apache Software Foundation | Apache License 2.0 | Permissive under Apache 2.0 (include `LICENSE`, `NOTICE`, attribution, modification notes). Respect Apache Lounge's policy against automated bulk scraping and hotlinking. |
-| **Composer** | `getcomposer.org` | MIT License | Permissive with copyright & MIT notice. Verify installer SHA-384 and `composer.phar.sig`. |
-| **Laravel Framework** | Packagist (`laravel/framework`) | MIT License | Installed directly into user projects via Composer. |
-| **Microsoft Visual C++ Redistributable (x64)** | Microsoft official downloads | Microsoft Software License Terms | Users install from Microsoft directly when missing; never silently installed or bundled by LocalDev Studio. |
-| **Microsoft Visual Studio C++ Build Tools** *(developer/contributor build prerequisite only)* | `visualstudio.microsoft.com/downloads/` | Microsoft Software License Terms | Required only to compile LocalDev Studio from source with MSVC; never silently installed or bundled. |
-| **Mozilla CA Bundle (`cacert.pem`)** *(planned Phase 3)* | `curl.se/docs/caextract.html` | MPL-2.0 | Maintain attribution and upstream URL; check terms before bundling vs downloading. |
+| Component | Bundled? | Upstream Source | License | Key Terms & Restrictions |
+| :--- | :---: | :--- | :--- | :--- |
+| **PHP for Windows (8.4.29 NTS x64)** | **Yes** *(staged archive)* | `windows.php.net` (The PHP Group) | PHP License v3.01 | Redistributable with copyright/license notices retained. Respect "PHP" trademark rules; do not imply endorsement. |
+| **Composer (2.11.4)** | **Yes** *(staged PHAR)* | `getcomposer.org` | MIT License | Permissive with copyright & MIT notice. SHA-256 verified from `getcomposer.org`. |
+| **Mozilla CA Bundle (`cacert.pem`)** | **Yes** *(staged PEM)* | `curl.se/docs/caextract.html` | MPL-2.0 | Attribution and upstream URL retained; SHA-256 verified from `curl.se`. |
+| **MySQL Community Server (8.4 LTS)** | **No** | `dev.mysql.com/downloads/mysql/` (Oracle) | **GPLv2** (dual-licensed with Oracle Commercial) | Strong copyleft for binary redistribution. Oracle's FOSS Exception covers client connectors, **not** server binaries. Do **not** bundle in non-GPL packages. |
+| **Apache HTTP Server (Windows) & `mod_fcgid`** | **No** | Apache Lounge (`apachelounge.com`); source by Apache Software Foundation | Apache License 2.0 | Permissive under Apache 2.0. Respect Apache Lounge's policy against automated bulk scraping and hotlinking. |
+| **Laravel Framework** | **No** | Packagist (`laravel/framework`) | MIT License | Installed directly into user projects via Composer. |
+| **Microsoft Visual C++ Redistributable (x64)** | **No** | Microsoft official downloads | Microsoft Software License Terms | Users install from Microsoft directly when missing; never silently installed or bundled by LocalDev Studio. |
+| **Microsoft Visual Studio C++ Build Tools** *(developer/contributor build prerequisite only)* | **No** | `visualstudio.microsoft.com/downloads/` | Microsoft Software License Terms | Required only to compile LocalDev Studio from source with MSVC; never silently installed or bundled. |
 
 ---
 

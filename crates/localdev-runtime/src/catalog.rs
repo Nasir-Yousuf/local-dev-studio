@@ -24,7 +24,48 @@ pub const MAX_PHP_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
 pub const MAX_COMPOSER_DOWNLOAD_BYTES: u64 = 15 * 1024 * 1024;
 pub const MAX_CA_BUNDLE_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FETCH_ATTEMPTS: usize = 3;
+
+/// Formats a `reqwest::Error` including its underlying source chain so users see actionable
+/// diagnostics (DNS, TLS, timeout, reset) instead of a bare "error sending request" message.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
+async fn get_text_with_retry(
+    client: &Client,
+    url: &str,
+    label: &str,
+) -> Result<String, RuntimeError> {
+    validate_allowed_download_url(url)?;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_FETCH_ATTEMPTS {
+        match client.get(url).send().await {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => match ok.text().await {
+                    Ok(text) => return Ok(text),
+                    Err(e) => last_err = format_reqwest_error(&e),
+                },
+                Err(e) => last_err = format_reqwest_error(&e),
+            },
+            Err(e) => last_err = format_reqwest_error(&e),
+        }
+        if attempt < MAX_FETCH_ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+        }
+    }
+    Err(RuntimeError::Validation(format!(
+        "Failed to reach {label} after {MAX_FETCH_ATTEMPTS} attempts: {last_err}"
+    )))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AvailableRuntimeOffer {
@@ -189,52 +230,15 @@ pub fn parse_composer_versions_json(
 
 pub async fn fetch_php_latest_nts_x64() -> Result<AvailableRuntimeOffer, RuntimeError> {
     let client = build_http_client()?;
-    validate_allowed_download_url(PHP_RELEASES_JSON_URL)?;
-    let text = client
-        .get(PHP_RELEASES_JSON_URL)
-        .send()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed to reach windows.php.net: {e}")))?
-        .error_for_status()
-        .map_err(|e| {
-            RuntimeError::Validation(format!("windows.php.net returned an HTTP error: {e}"))
-        })?
-        .text()
-        .await
-        .map_err(|e| {
-            RuntimeError::Validation(format!("Failed reading PHP releases manifest: {e}"))
-        })?;
+    let text = get_text_with_retry(&client, PHP_RELEASES_JSON_URL, "windows.php.net").await?;
     parse_php_releases_json(&text)
 }
 
 pub async fn fetch_composer_latest() -> Result<AvailableRuntimeOffer, RuntimeError> {
     let client = build_http_client()?;
-    validate_allowed_download_url(COMPOSER_VERSIONS_JSON_URL)?;
-    let text = client
-        .get(COMPOSER_VERSIONS_JSON_URL)
-        .send()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed to reach getcomposer.org: {e}")))?
-        .error_for_status()
-        .map_err(|e| {
-            RuntimeError::Validation(format!("getcomposer.org returned an HTTP error: {e}"))
-        })?
-        .text()
-        .await
-        .map_err(|e| {
-            RuntimeError::Validation(format!("Failed reading Composer versions JSON: {e}"))
-        })?;
+    let text = get_text_with_retry(&client, COMPOSER_VERSIONS_JSON_URL, "getcomposer.org").await?;
     let (version, download_url, sha256_url) = parse_composer_versions_json(&text)?;
-    let sum_text = client
-        .get(&sha256_url)
-        .send()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed fetching Composer SHA-256: {e}")))?
-        .error_for_status()
-        .map_err(|e| RuntimeError::Validation(format!("getcomposer.org checksum HTTP error: {e}")))?
-        .text()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed reading Composer checksum: {e}")))?;
+    let sum_text = get_text_with_retry(&client, &sha256_url, "getcomposer.org checksum").await?;
     let sha256 = parse_sha256_sum_line(&sum_text).ok_or_else(|| {
         RuntimeError::Validation("Could not parse SHA-256 digest from getcomposer.org.".into())
     })?;
@@ -256,17 +260,7 @@ pub async fn fetch_composer_latest() -> Result<AvailableRuntimeOffer, RuntimeErr
 pub async fn fetch_ca_bundle_latest() -> Result<AvailableRuntimeOffer, RuntimeError> {
     let client = build_http_client()?;
     validate_allowed_download_url(CURL_CA_BUNDLE_URL)?;
-    validate_allowed_download_url(CURL_CA_BUNDLE_SHA256_URL)?;
-    let sum_text = client
-        .get(CURL_CA_BUNDLE_SHA256_URL)
-        .send()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed to reach curl.se: {e}")))?
-        .error_for_status()
-        .map_err(|e| RuntimeError::Validation(format!("curl.se checksum HTTP error: {e}")))?
-        .text()
-        .await
-        .map_err(|e| RuntimeError::Validation(format!("Failed reading curl.se checksum: {e}")))?;
+    let sum_text = get_text_with_retry(&client, CURL_CA_BUNDLE_SHA256_URL, "curl.se").await?;
     let sha256 = parse_sha256_sum_line(&sum_text).ok_or_else(|| {
         RuntimeError::Validation("Could not parse SHA-256 digest from curl.se.".into())
     })?;
@@ -314,9 +308,13 @@ pub async fn download_verified_file(
         .get(url)
         .send()
         .await
-        .map_err(|e| RuntimeError::Validation(format!("Download failed: {e}")))?
+        .map_err(|e| {
+            RuntimeError::Validation(format!("Download failed: {}", format_reqwest_error(&e)))
+        })?
         .error_for_status()
-        .map_err(|e| RuntimeError::Validation(format!("Download HTTP error: {e}")))?;
+        .map_err(|e| {
+            RuntimeError::Validation(format!("Download HTTP error: {}", format_reqwest_error(&e)))
+        })?;
 
     if let Some(len) = response.content_length()
         && len > max_bytes

@@ -1,3 +1,4 @@
+pub mod bundled;
 pub mod domains_ipc;
 pub mod onboarding;
 pub mod orchestrator;
@@ -436,6 +437,7 @@ fn onboarding_inspect_data_root(path: String) -> Result<DataRootInspection, ApiE
 
 #[tauri::command]
 async fn onboarding_complete(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     data_root: String,
     use_existing: bool,
@@ -470,6 +472,32 @@ async fn onboarding_complete(
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    // Auto-provision bundled PHP + Composer + CA bundle into the newly connected Data Root.
+    let res_dir = app.path().resource_dir().ok();
+    if let Some(bundle_dir) = crate::bundled::resolve_bundled_runtimes_dir(res_dir.as_deref())
+        && let Ok(paths) =
+            StoragePaths::from_env_with_data_root(PathBuf::from(&result.settings.data_root))
+    {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(db) = MetadataDb::open(&paths.metadata_db_path()) {
+                let rep = crate::bundled::provision_bundled_runtimes_from_dir(
+                    &bundle_dir,
+                    &paths,
+                    &db,
+                    try_wire_ca_into_php,
+                );
+                if !rep.provisioned.is_empty() {
+                    tracing::info!(provisioned = ?rep.provisioned, "Provisioned bundled runtimes after onboarding");
+                    let _ = app_handle.emit("localdev://bundled-ready", rep.provisioned);
+                }
+                if !rep.errors.is_empty() {
+                    tracing::warn!(errors = ?rep.errors, "Bundled runtime provisioning reported errors");
+                }
+            }
+        });
+    }
     Ok(result)
 }
 
@@ -4575,6 +4603,41 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(move |app| {
+            let res_dir = app.path().resource_dir().ok();
+            let app_handle = app.handle().clone();
+            if initialized
+                && data_root_present
+                && let Some(bundle_dir) =
+                    crate::bundled::resolve_bundled_runtimes_dir(res_dir.as_deref())
+            {
+                let paths = active_paths.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Ok(db) = MetadataDb::open(&paths.metadata_db_path()) {
+                        let rep = crate::bundled::provision_bundled_runtimes_from_dir(
+                            &bundle_dir,
+                            &paths,
+                            &db,
+                            try_wire_ca_into_php,
+                        );
+                        if !rep.provisioned.is_empty() {
+                            tracing::info!(
+                                provisioned = ?rep.provisioned,
+                                "Auto-provisioned bundled core runtimes at startup"
+                            );
+                            let _ = app_handle.emit("localdev://bundled-ready", rep.provisioned);
+                        }
+                        if !rep.errors.is_empty() {
+                            tracing::warn!(
+                                errors = ?rep.errors,
+                                "Bundled runtime provisioning reported errors at startup"
+                            );
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
         .manage(AppState {
             db: Mutex::new(db),
             redactor,

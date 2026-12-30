@@ -13,6 +13,7 @@
 /src-tauri/target/
 /src-tauri/gen/schemas/
 /src-tauri/binaries/
+/src-tauri/bundled-runtimes/
 
 # LocalDev Studio secrets, metadata, databases, logs, and runtime data
 *.env

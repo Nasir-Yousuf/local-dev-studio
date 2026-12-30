@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-helper.ps1 && npm run build",
+    "beforeBuildCommand": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-helper.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-runtimes.ps1 && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -31,6 +31,7 @@
     "shortDescription": "Lightweight Windows local development environment for PHP and Laravel",
     "longDescription": "LocalDev Studio manages local PHP, Composer, Apache, MySQL 8.4 LTS, and Laravel development environments on Windows x64 without bundling third-party runtimes.",
     "externalBin": ["binaries/localdev-helper"],
+    "resources": ["bundled-runtimes/*"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
