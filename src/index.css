@@ -2,12 +2,12 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
+  --font-sans: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Code", "Consolas", "JetBrains Mono", ui-monospace, monospace;
 }
 
 /* ============================================================
-   CLEAN NATIVE MACOS DESIGN TOKENS (Image 1 Light / Image 2 Dark)
+   CLEAN WINDOWS FLUENT 2 DESIGN TOKENS (Light / Dark)
    ============================================================ */
 :root {
   --ld-bg-canvas: #f8f9fb;
@@ -221,7 +221,25 @@ html.dark {
   border: 1px solid var(--ld-border);
 }
 
-/* Clean iOS/macOS toggle switch */
+.ld-pill-core {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  border-radius: 999px;
+  padding: 0.14rem 0.55rem;
+  font-size: 11px;
+  font-weight: 500;
+  background-color: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #bae6fd;
+}
+html.dark .ld-pill-core {
+  background-color: rgba(14, 165, 233, 0.14);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.28);
+}
+
+/* Clean Fluent toggle switch */
 .ld-switch {
   position: relative;
   display: inline-flex;

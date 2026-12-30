@@ -53,6 +53,10 @@ impl DevServerRegistry {
             map.remove(project_id);
         }
     }
+
+    pub fn snapshot_ports(&self) -> HashMap<String, u16> {
+        self.ports.lock().map(|m| m.clone()).unwrap_or_default()
+    }
 }
 
 pub fn dev_server_process_id(project_id: &str) -> String {
@@ -86,29 +90,69 @@ pub fn find_free_loopback_port(avoid: &[u16]) -> Result<u16, ApiError> {
 }
 
 /// Validates that a URL opened via `project_open_in_browser` is strictly `http://` targeting
-/// loopback (`127.0.0.1`, `localhost`) or an RFC 2606 `.test` domain.
+/// loopback (`127.0.0.1`, `localhost`) or an RFC 2606 `.test` domain with no embedded credentials.
 pub fn validate_local_browser_url(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
-    let Some(rest) = trimmed.strip_prefix("http://") else {
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Project URL is empty or contains invalid control characters.",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        ApiError::new(
+            ErrorCode::ValidationFailed,
+            format!("Invalid local project URL: {e}"),
+        )
+    })?;
+    if parsed.scheme() != "http" {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "Only local http:// project URLs may be opened from this action.",
         ));
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Refused to open URL containing embedded credentials.",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::ValidationFailed,
+                "Project URL is missing a host.",
+            )
+        })?
         .to_ascii_lowercase();
-    let allowed = host == "127.0.0.1" || host == "localhost" || host.ends_with(".test");
+    let is_valid_test_domain = host.ends_with(".test")
+        && host.len() > ".test".len()
+        && host.strip_suffix(".test").is_some_and(|prefix| {
+            !prefix.is_empty()
+                && !prefix.starts_with('.')
+                && !prefix.ends_with('.')
+                && prefix.split('.').all(|label| {
+                    !label.is_empty()
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        });
+    let allowed = host == "127.0.0.1" || host == "localhost" || is_valid_test_domain;
     if !allowed {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             format!("Refused to open non-local host '{host}'."),
         ));
     }
-    Ok(trimmed.to_string())
+    Ok(parsed.to_string())
 }
 
 fn clean_path_str(p: &Path) -> String {
@@ -324,12 +368,26 @@ mod tests {
         assert!(validate_local_browser_url("http://localhost:8080/home").is_ok());
         assert!(validate_local_browser_url("http://shop.test/").is_ok());
         assert!(validate_local_browser_url("http://shop.test:8080/").is_ok());
+        assert!(validate_local_browser_url("http://sub.shop.test/login").is_ok());
 
         for bad in [
             "https://evil.example/",
             "http://evil.example/",
+            "http://localhost@evil.com/",
+            "http://127.0.0.1:80@evil.com/",
+            "http://user:pass@localhost:8000/",
+            "http://evil.com?x=.test",
+            "http://evil.com#.test",
+            "http://evil.com/.test",
+            "http://.test/",
+            "http://..test/",
+            "http://127.0.0.1.evil.com/",
+            "http://0.0.0.0:8000/",
+            "http:///path",
+            "http://",
             "file:///C:/Windows/System32/cmd.exe",
             "javascript:alert(1)",
+            "http://localhost:8000/\r\nX-Injected: 1",
         ] {
             assert!(
                 validate_local_browser_url(bad).is_err(),

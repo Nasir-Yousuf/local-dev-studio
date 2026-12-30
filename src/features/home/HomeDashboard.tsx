@@ -15,6 +15,7 @@ import {
   MysqlDolphinIcon,
   PhpBadgeIcon,
 } from "../../components/BrandIcons";
+import { EditorPickerButton } from "../../components/EditorPickerButton";
 import type {
   ApacheOverview,
   ComposerOverview,
@@ -135,14 +136,25 @@ export function HomeDashboard(props: HomeDashboardProps) {
     : false;
 
   // Build table rows (live Tauri data or clearly labeled preview sample rows)
-  const previewRows = [
+  type RowStatus = "Running" | "Configured" | "Pending hosts" | "Stopped";
+  const previewRows: {
+    id: string;
+    name: string;
+    framework: string;
+    phpLabel: string;
+    url: string;
+    status: RowStatus;
+    canOpen: boolean;
+    isPreview: boolean;
+  }[] = [
     {
-      id: "preview-myblog",
-      name: "myblog",
+      id: "preview-starter-blog",
+      name: "starter-blog",
       framework: "Laravel 12",
       phpLabel: "PHP 8.4",
-      url: "http://myblog.test",
-      running: true,
+      url: "http://starter-blog.test",
+      status: "Running",
+      canOpen: true,
       isPreview: true,
     },
     {
@@ -151,16 +163,18 @@ export function HomeDashboard(props: HomeDashboardProps) {
       framework: "Laravel 12",
       phpLabel: "PHP 8.4",
       url: "http://ecommerce.test",
-      running: false,
+      status: "Stopped",
+      canOpen: false,
       isPreview: true,
     },
     {
-      id: "preview-blood-donation",
-      name: "blood-donation",
+      id: "preview-demo-shop",
+      name: "demo-shop",
       framework: "Laravel 12",
       phpLabel: "PHP 8.4",
-      url: "http://blood-donation.test",
-      running: true,
+      url: "http://demo-shop.test",
+      status: "Configured",
+      canOpen: true,
       isPreview: true,
     },
   ];
@@ -168,7 +182,15 @@ export function HomeDashboard(props: HomeDashboardProps) {
   const projectRows = props.bridgeAvailable
     ? props.projects.map((p) => {
         const srv = props.projectServers[p.id];
-        const running = Boolean(srv?.running || (p.vhost_enabled && apacheRunning));
+        let status: RowStatus = "Stopped";
+        if (srv?.running) {
+          status = "Running";
+        } else if (p.vhost_enabled && p.domain_state && p.domain_state !== "Active") {
+          status = "Pending hosts";
+        } else if (p.vhost_enabled) {
+          status = "Configured";
+        }
+        const canOpen = Boolean(srv?.running || (p.vhost_enabled && apacheRunning && p.domain_state === "Active"));
         const phpLabel = p.php_runtime_id
           ? p.php_runtime_id.replace(/^php-/, "PHP ").replace(/-nts$/i, "")
           : `PHP ${phpVersion}`;
@@ -181,7 +203,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
           framework: laravelVer,
           phpLabel,
           url: srv?.url ?? p.effective_url ?? (p.domain ? `http://${p.domain}` : "—"),
-          running,
+          status,
+          canOpen,
           isPreview: false,
         };
       })
@@ -195,7 +218,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
       })
     : [
         "Apache 2.4 started on port 80",
-        "PHP-FPM 8.4 initialized successfully",
+        "PHP 8.4 (mod_fcgid / php-cgi.exe) initialized successfully",
         "MySQL 8.4 listening on port 3306",
       ];
 
@@ -266,22 +289,18 @@ export function HomeDashboard(props: HomeDashboardProps) {
           </div>
         </button>
 
-        {/* Apache Card with real toggle */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => props.onOpenRuntimesTab("apache")}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") props.onOpenRuntimesTab("apache");
-          }}
-          className="ld-card flex flex-col justify-between gap-3 p-4 text-left transition hover:border-slate-300 dark:hover:border-white/20 cursor-pointer"
-        >
-          <div className="flex items-center gap-2 text-slate-600 dark:text-zinc-300">
+        {/* Apache Card with sibling interactive controls (no nested buttons/switches) */}
+        <div className="ld-card flex flex-col justify-between gap-3 p-4 text-left transition hover:border-slate-300 dark:hover:border-white/20">
+          <button
+            type="button"
+            onClick={() => props.onOpenRuntimesTab("apache")}
+            className="flex items-center gap-2 text-left text-slate-600 hover:text-blue-600 dark:text-zinc-300 dark:hover:text-blue-400 cursor-pointer"
+          >
             <Server className="h-4 w-4 shrink-0" />
             <span className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-zinc-100">
               Apache {apacheVersion}
             </span>
-          </div>
+          </button>
           <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[12px] font-medium ${
@@ -301,22 +320,18 @@ export function HomeDashboard(props: HomeDashboardProps) {
           </div>
         </div>
 
-        {/* MySQL Card with real toggle */}
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={props.onOpenDatabases}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") props.onOpenDatabases();
-          }}
-          className="ld-card flex flex-col justify-between gap-3 p-4 text-left transition hover:border-slate-300 dark:hover:border-white/20 cursor-pointer"
-        >
-          <div className="flex items-center gap-2 text-slate-600 dark:text-zinc-300">
+        {/* MySQL Card with sibling interactive controls (no nested buttons/switches) */}
+        <div className="ld-card flex flex-col justify-between gap-3 p-4 text-left transition hover:border-slate-300 dark:hover:border-white/20">
+          <button
+            type="button"
+            onClick={props.onOpenDatabases}
+            className="flex items-center gap-2 text-left text-slate-600 hover:text-blue-600 dark:text-zinc-300 dark:hover:text-blue-400 cursor-pointer"
+          >
             <MysqlDolphinIcon className="h-4.5 w-4.5 shrink-0" />
             <span className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-zinc-100">
               MySQL {mysqlVersion}
             </span>
-          </div>
+          </button>
           <div className="flex items-center justify-between gap-2">
             <span
               className={`text-[12px] font-medium ${
@@ -428,25 +443,33 @@ export function HomeDashboard(props: HomeDashboardProps) {
                       <span className="inline-flex items-center gap-1.5 font-medium">
                         <span
                           className={`h-2 w-2 rounded-full ${
-                            row.running
+                            row.status === "Running"
                               ? "bg-emerald-500"
-                              : "bg-slate-300 dark:bg-zinc-600"
+                              : row.status === "Pending hosts"
+                                ? "bg-amber-500"
+                                : row.status === "Configured"
+                                  ? "bg-sky-500"
+                                  : "bg-slate-300 dark:bg-zinc-600"
                           }`}
                         />
                         <span
                           className={
-                            row.running
+                            row.status === "Running"
                               ? "text-emerald-700 dark:text-emerald-400"
-                              : "text-slate-500 dark:text-zinc-400"
+                              : row.status === "Pending hosts"
+                                ? "text-amber-700 dark:text-amber-400"
+                                : row.status === "Configured"
+                                  ? "text-sky-700 dark:text-sky-400"
+                                  : "text-slate-500 dark:text-zinc-400"
                           }
                         >
-                          {row.running ? "Running" : "Stopped"}
+                          {row.status}
                         </span>
                       </span>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5">
-                        {row.running ? (
+                        {row.canOpen ? (
                           <button
                             type="button"
                             onClick={() =>
@@ -482,6 +505,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
                           <Terminal className="h-3 w-3" />
                           Terminal
                         </button>
+                        {!row.isPreview && <EditorPickerButton projectId={row.id} compact />}
                         <button
                           type="button"
                           onClick={() => props.onOpenProjectDetail(row.id)}

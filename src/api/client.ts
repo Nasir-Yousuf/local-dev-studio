@@ -662,3 +662,19 @@ export async function stopPhpMyAdmin(): Promise<PhpMyAdminStatus> {
 export async function openPhpMyAdminInChrome(): Promise<PhpMyAdminStatus> {
   return tauriInvoke<PhpMyAdminStatus>("phpmyadmin_open_in_chrome");
 }
+
+export interface BundledErrorEvent {
+  errors: string[];
+  remediation: string;
+}
+
+export interface BundledProvisionReport {
+  manifest_found: boolean;
+  provisioned: string[];
+  skipped: string[];
+  errors: string[];
+}
+
+export async function retryBundledProvision(): Promise<BundledProvisionReport> {
+  return tauriInvoke<BundledProvisionReport>("bundled_retry_provision");
+}

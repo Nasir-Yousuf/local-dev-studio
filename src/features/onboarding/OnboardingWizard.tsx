@@ -15,6 +15,14 @@ import type {
   RuntimeReadinessState,
 } from "../../types/ipc";
 
+export interface BundledStepProgress {
+  step: number;
+  total: number;
+  label: string;
+  status: string;
+  detail: string;
+}
+
 interface OnboardingWizardProps {
   open: boolean;
   initialStep?: 1 | 2 | 3 | 4;
@@ -22,6 +30,10 @@ interface OnboardingWizardProps {
   busy: boolean;
   error: string | null;
   canClose: boolean;
+  bundledProgress?: BundledStepProgress[];
+  bundledError?: { errors: string[]; remediation: string } | null;
+  onRetryBundled?: () => void;
+  onCreateFirstSqliteProject?: () => void;
   onInspectPath: (path: string) => Promise<DataRootInspection>;
   onPickFolder: () => Promise<string | null>;
   onOpenOfficialUrl: (label: string, url: string) => void;
@@ -101,6 +113,10 @@ export function OnboardingWizard({
   busy,
   error,
   canClose,
+  bundledProgress = [],
+  bundledError = null,
+  onRetryBundled,
+  onCreateFirstSqliteProject,
   onInspectPath,
   onPickFolder,
   onOpenOfficialUrl,
@@ -477,6 +493,68 @@ export function OnboardingWizard({
               {status.helper.state !== "ready" && (
                 <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
                   <strong>Note:</strong> {status.helper.message} Elevated hosts-file updates will stay disabled until resolved. All non-privileged features remain available.
+                </div>
+              )}
+
+              {bundledProgress.length > 0 && (
+                <div className="space-y-1.5 rounded border border-slate-200 p-2.5 text-[11px] dark:border-slate-700" aria-live="polite">
+                  <div className="font-semibold">Core Runtime Provisioning Progress</div>
+                  {bundledProgress.map((p) => (
+                    <div key={`${p.step}-${p.label}`} className="flex items-center justify-between gap-2">
+                      <span>
+                        {p.step}/{p.total} · {p.label}
+                      </span>
+                      <span
+                        className={
+                          p.status === "done" || p.status === "skipped"
+                            ? "text-emerald-700 dark:text-emerald-300"
+                            : p.status === "error"
+                              ? "text-rose-700 dark:text-rose-300"
+                              : "text-sky-700 dark:text-sky-300"
+                        }
+                      >
+                        {p.detail}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {bundledError && (
+                <div role="alert" className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
+                  <div className="font-semibold">Bundled setup reported error(s)</div>
+                  <ul className="mt-1 list-disc pl-4">
+                    {bundledError.errors.map((e, i) => (
+                      <li key={`${i}-${e.slice(0, 12)}`}>{e}</li>
+                    ))}
+                  </ul>
+                  {onRetryBundled && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={onRetryBundled}
+                      className="mt-2 rounded bg-red-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      Retry Setup
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {onCreateFirstSqliteProject && (
+                <div className="rounded border border-emerald-300 bg-emerald-50 p-3 text-[11px] text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+                  <div className="font-semibold">Ready to build right away?</div>
+                  <p className="mt-0.5">
+                    Skip MySQL/Apache for now and launch a Laravel project immediately with SQLite.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onCreateFirstSqliteProject}
+                    className="mt-2 rounded bg-emerald-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    Create Your First Laravel Project (Instant SQLite)
+                  </button>
                 </div>
               )}
             </div>

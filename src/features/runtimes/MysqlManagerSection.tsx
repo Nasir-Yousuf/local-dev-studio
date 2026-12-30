@@ -1,4 +1,8 @@
 import { useState } from "react";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { hasTauriBridge } from "../../api/client";
+import { importMysqlSqlFile } from "../../api/tools";
+import { ErrorExplainerButton } from "../../components/ErrorExplainerButton";
 import {
   AlertTriangle,
   Archive,
@@ -206,6 +210,35 @@ export function MysqlManagerSection({
         activeInst.state === "Healthy" ||
         activeInst.state === "Degraded"),
   );
+
+  const [sqlImportMsg, setSqlImportMsg] = useState<string | null>(null);
+  const [sqlImportErr, setSqlImportErr] = useState<string | null>(null);
+  const [dragDb, setDragDb] = useState<string | null>(null);
+
+  async function handleImportSql(instanceId: string, dbName: string, filePath?: string) {
+    setSqlImportMsg(null);
+    setSqlImportErr(null);
+    try {
+      let targetPath = filePath;
+      if (!targetPath) {
+        if (!hasTauriBridge()) {
+          setSqlImportErr("SQL import requires the desktop app.");
+          return;
+        }
+        const picked = await openFileDialog({
+          multiple: false,
+          filters: [{ name: "SQL dump", extensions: ["sql"] }],
+        });
+        if (typeof picked !== "string") return;
+        targetPath = picked;
+      }
+      const msg = await importMysqlSqlFile(instanceId, dbName, targetPath);
+      setSqlImportMsg(msg);
+      onLoadMetadata(instanceId);
+    } catch (e) {
+      setSqlImportErr(String(e));
+    }
+  }
 
   return (
     <div className="space-y-4 text-xs">
@@ -560,16 +593,48 @@ export function MysqlManagerSection({
               Create DB
             </button>
           </div>
+          {sqlImportMsg && (
+            <div className="rounded border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:text-emerald-300">
+              {sqlImportMsg}
+            </div>
+          )}
+          {sqlImportErr && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-400/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
+              <span>{sqlImportErr}</span>
+              <ErrorExplainerButton errorText={sqlImportErr} />
+            </div>
+          )}
           {databases.length > 0 && (
             <div className="space-y-1">
               <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-500">
-                Databases ({databases.length})
+                Databases ({databases.length}) — drop a .sql file onto any database card to import
               </div>
               <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
                 {databases.map((d) => (
                   <div
                     key={d.name}
-                    className="flex items-center justify-between rounded border border-slate-200 px-2 py-1 text-[11px] dark:border-slate-800"
+                    onDragOver={(e) => {
+                      if (d.is_system) return;
+                      e.preventDefault();
+                      setDragDb(d.name);
+                    }}
+                    onDragLeave={() => setDragDb(null)}
+                    onDrop={(e) => {
+                      if (d.is_system) return;
+                      e.preventDefault();
+                      setDragDb(null);
+                      const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined;
+                      if (file?.path) {
+                        void handleImportSql(activeInst.id, d.name, file.path);
+                      } else if (file) {
+                        setSqlImportErr("Drag-and-drop path unavailable in web preview; click Import .sql instead.");
+                      }
+                    }}
+                    className={`flex items-center justify-between rounded border px-2 py-1 text-[11px] transition ${
+                      dragDb === d.name
+                        ? "border-sky-500 bg-sky-50 dark:bg-sky-950/40"
+                        : "border-slate-200 dark:border-slate-800"
+                    }`}
                   >
                     <span className="font-mono">
                       {d.name}{" "}
@@ -584,16 +649,24 @@ export function MysqlManagerSection({
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => onCreateBackup(activeInst.id, d.name)}
-                          className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] dark:border-slate-700"
+                          onClick={() => void handleImportSql(activeInst.id, d.name)}
+                          className="rounded border border-sky-300 px-1.5 py-0.5 text-[10px] text-sky-700 dark:border-sky-800 dark:text-sky-300 cursor-pointer"
                         >
-                          Backup
+                          Import .sql
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onCreateBackup(activeInst.id, d.name)}
+                          className="rounded border border-slate-300 px-1.5 py-0.5 text-[10px] dark:border-slate-700 cursor-pointer"
+                        >
+                          Export
                         </button>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => onRequestDropDatabase(activeInst.id, d.name)}
-                          className="inline-flex items-center gap-0.5 rounded border border-red-300 px-1.5 py-0.5 text-[10px] text-red-700 dark:border-red-800 dark:text-red-300"
+                          className="inline-flex items-center gap-0.5 rounded border border-red-300 px-1.5 py-0.5 text-[10px] text-red-700 dark:border-red-800 dark:text-red-300 cursor-pointer"
                         >
                           <Trash2 className="h-2.5 w-2.5" /> Drop…
                         </button>

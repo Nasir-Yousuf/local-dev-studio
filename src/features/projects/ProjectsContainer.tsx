@@ -349,9 +349,9 @@ export function ProjectsContainer({
           await reloadDetail(id);
         })
       }
-      onRunArtisan={(id, action) =>
+      onRunArtisan={(id, action, snapshotBeforeRun) =>
         void runBusy(async () => {
-          const res = await runProjectArtisan(id, action);
+          const res = await runProjectArtisan(id, action, null, snapshotBeforeRun);
           setArtisanResult(res);
           onNotify(`artisan ${res.action} exited with code ${res.exit_code ?? "?"}.`);
           setTasks(await listTasks(50));

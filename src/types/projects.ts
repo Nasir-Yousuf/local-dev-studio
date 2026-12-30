@@ -212,6 +212,10 @@ export type ArtisanAction =
   | { action: "route_list"; json?: boolean }
   | { action: "migrate_status" }
   | { action: "migrate"; confirmed: boolean }
+  | { action: "migrate_fresh"; confirmed: boolean }
+  | { action: "db_wipe"; confirmed: boolean }
+  | { action: "migrate_refresh"; confirmed: boolean }
+  | { action: "migrate_reset"; confirmed: boolean }
   | { action: "config_clear" }
   | { action: "cache_clear" }
   | { action: "route_clear" }
@@ -221,10 +225,53 @@ export type ArtisanAction =
   | { action: "key_generate"; confirmed: boolean }
   | { action: "db_seed"; confirmed: boolean };
 
+export interface DetectedEditor {
+  id: string;
+  name: string;
+  executable_path: string;
+}
+
+export interface ErrorExplanation {
+  matched: boolean;
+  rule_id: string | null;
+  title: string;
+  explanation: string;
+  likely_cause: string;
+  remediation: string;
+  target_section: string | null;
+  remediation_label: string | null;
+}
+
+export interface DatabaseSnapshotResult {
+  kind: "sqlite" | "mysql" | string;
+  backup_path: string;
+  size_bytes: number;
+  backup_id: string | null;
+}
+
+export interface EnvDbSyncStatus {
+  state: "matches" | "out_of_sync" | "unlinked";
+  mismatches: string[];
+  mysql_instance_id: string | null;
+  db_host: string | null;
+  db_port: number | null;
+  db_name: string | null;
+  db_user: string | null;
+  has_credential: boolean;
+}
+
+export interface ProjectServerLogEntry {
+  seq: number;
+  stream: string;
+  text: string;
+}
+
 export interface ProjectServerLogsResult {
   project_id: string;
   running: boolean;
   lines: string[];
+  entries?: ProjectServerLogEntry[];
+  last_seq?: number;
 }
 
 export interface ArtisanExecutionResult {

@@ -147,12 +147,39 @@ pub struct BundledRuntimeItem {
     pub url: String,
 }
 
+pub fn is_safe_bundled_filename(filename: &str) -> bool {
+    !filename.is_empty()
+        && !filename.contains("..")
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains(':')
+        && !filename.contains('\0')
+        && !filename.contains('\r')
+        && !filename.contains('\n')
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BundledProvisionReport {
     pub manifest_found: bool,
     pub provisioned: Vec<String>,
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundledErrorEvent {
+    pub errors: Vec<String>,
+    pub remediation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundledProgressEvent {
+    pub step: usize,
+    pub total: usize,
+    pub label: String,
+    /// `"running"`, `"done"`, `"skipped"`, or `"error"`.
+    pub status: String,
+    pub detail: String,
 }
 
 /// Idempotently imports any missing core runtimes (`ca_bundle`, `php`, `composer`) shipped inside
@@ -169,6 +196,16 @@ pub fn provision_bundled_runtimes_from_dir(
     paths: &StoragePaths,
     db: &MetadataDb,
     wire_ca_fn: impl Fn(&StoragePaths, &MetadataDb, &str) -> bool,
+) -> BundledProvisionReport {
+    provision_bundled_runtimes_with_progress(bundle_dir, paths, db, wire_ca_fn, |_| {})
+}
+
+pub fn provision_bundled_runtimes_with_progress(
+    bundle_dir: &Path,
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    wire_ca_fn: impl Fn(&StoragePaths, &MetadataDb, &str) -> bool,
+    on_progress: impl Fn(BundledProgressEvent),
 ) -> BundledProvisionReport {
     let manifest_path = bundle_dir.join(BUNDLED_MANIFEST_FILENAME);
     if !manifest_path.is_file() {
@@ -212,23 +249,76 @@ pub fn provision_bundled_runtimes_from_dir(
         _ => 3,
     });
 
-    for item in items {
-        if item.filename.contains("..")
-            || item.filename.contains('/')
-            || item.filename.contains('\\')
-        {
-            report.errors.push(format!(
-                "Skipped unsafe bundled filename '{}'",
-                item.filename
-            ));
+    let total_steps = items.len().max(1);
+    for (idx, item) in items.into_iter().enumerate() {
+        let step_num = idx + 1;
+        let step_label = match item.kind.as_str() {
+            "ca_bundle" => "Mozilla CA Bundle (cacert.pem)".to_string(),
+            "php" => format!("PHP {} (NTS x64)", item.version),
+            "composer" => format!("Composer {}", item.version),
+            other => other.to_string(),
+        };
+        on_progress(BundledProgressEvent {
+            step: step_num,
+            total: total_steps,
+            label: step_label.clone(),
+            status: "running".into(),
+            detail: format!("Preparing {step_label}…"),
+        });
+        if !is_safe_bundled_filename(&item.filename) {
+            let msg = format!("Skipped unsafe bundled filename '{}'", item.filename);
+            on_progress(BundledProgressEvent {
+                step: step_num,
+                total: total_steps,
+                label: step_label,
+                status: "error".into(),
+                detail: msg.clone(),
+            });
+            report.errors.push(msg);
             continue;
         }
         let archive_path = bundle_dir.join(&item.filename);
         if !archive_path.is_file() {
-            report
-                .errors
-                .push(format!("Missing bundled file '{}'", item.filename));
+            let msg = format!("Missing bundled file '{}'", item.filename);
+            on_progress(BundledProgressEvent {
+                step: step_num,
+                total: total_steps,
+                label: step_label,
+                status: "error".into(),
+                detail: msg.clone(),
+            });
+            report.errors.push(msg);
             continue;
+        }
+        match localdev_core::paths::is_reparse_point(&archive_path) {
+            Ok(true) => {
+                let msg = format!(
+                    "Refused symlink or reparse-point bundled file '{}'",
+                    item.filename
+                );
+                on_progress(BundledProgressEvent {
+                    step: step_num,
+                    total: total_steps,
+                    label: step_label,
+                    status: "error".into(),
+                    detail: msg.clone(),
+                });
+                report.errors.push(msg);
+                continue;
+            }
+            Err(e) => {
+                let msg = format!("Failed to inspect bundled file '{}': {e}", item.filename);
+                on_progress(BundledProgressEvent {
+                    step: step_num,
+                    total: total_steps,
+                    label: step_label,
+                    status: "error".into(),
+                    detail: msg.clone(),
+                });
+                report.errors.push(msg);
+                continue;
+            }
+            Ok(false) => {}
         }
 
         match item.kind.as_str() {
@@ -236,6 +326,13 @@ pub fn provision_bundled_runtimes_from_dir(
                 let existing = inspect_managed_ca_bundle(paths);
                 if existing.exists && existing.certificate_count > 0 {
                     report.skipped.push("ca_bundle".into());
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "skipped".into(),
+                        detail: "Already installed.".into(),
+                    });
                     continue;
                 }
                 match import_ca_bundle(
@@ -245,13 +342,27 @@ pub fn provision_bundled_runtimes_from_dir(
                     &CancellationToken::new(),
                 ) {
                     Ok(res) => {
-                        report
-                            .provisioned
-                            .push(format!("CA bundle ({} certs)", res.certificate_count));
+                        let msg = format!("CA bundle ({} certs)", res.certificate_count);
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "done".into(),
+                            detail: format!("Installed {msg}."),
+                        });
+                        report.provisioned.push(msg);
                     }
-                    Err(e) => report
-                        .errors
-                        .push(format!("Bundled CA bundle import failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("Bundled CA bundle import failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                    }
                 }
             }
             "php" => {
@@ -290,11 +401,27 @@ pub fn provision_bundled_runtimes_from_dir(
                         }
                         let _ = ensure_default_laravel_extensions(paths, db, &meta.id);
                         let _ = wire_ca_fn(paths, db, &meta.id);
-                        report.provisioned.push(format!("PHP {}", meta.version));
+                        let msg = format!("PHP {}", meta.version);
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "done".into(),
+                            detail: format!("Installed {msg} with Laravel extensions."),
+                        });
+                        report.provisioned.push(msg);
                     }
-                    Err(e) => report
-                        .errors
-                        .push(format!("Bundled PHP import failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("Bundled PHP import failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                    }
                 }
             }
             "composer" => {
@@ -331,13 +458,27 @@ pub fn provision_bundled_runtimes_from_dir(
                             settings.default_composer_runtime_id = Some(meta.id.clone());
                             let _ = db.save_settings(&settings);
                         }
-                        report
-                            .provisioned
-                            .push(format!("Composer {}", meta.version));
+                        let msg = format!("Composer {}", meta.version);
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "done".into(),
+                            detail: format!("Installed {msg}."),
+                        });
+                        report.provisioned.push(msg);
                     }
-                    Err(e) => report
-                        .errors
-                        .push(format!("Bundled Composer import failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("Bundled Composer import failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                    }
                 }
             }
             other => {
@@ -441,6 +582,26 @@ mod tests {
                     "sha256": "0".repeat(64),
                     "license": "PHP License v3.01",
                     "url": "https://windows.php.net/"
+                },
+                {
+                    "kind": "php",
+                    "id": "php-ads",
+                    "version": "8.4.29",
+                    "arch": "x64",
+                    "filename": "php.zip:stream",
+                    "sha256": "0".repeat(64),
+                    "license": "PHP License v3.01",
+                    "url": "https://windows.php.net/"
+                },
+                {
+                    "kind": "php",
+                    "id": "php-drive",
+                    "version": "8.4.29",
+                    "arch": "x64",
+                    "filename": "C:php.zip",
+                    "sha256": "0".repeat(64),
+                    "license": "PHP License v3.01",
+                    "url": "https://windows.php.net/"
                 }
             ]
         });
@@ -453,6 +614,79 @@ mod tests {
         let rep = provision_bundled_runtimes_from_dir(&bundle, &paths, &db, |_, _, _| false);
         assert!(rep.manifest_found);
         assert!(rep.provisioned.is_empty());
-        assert_eq!(rep.errors.len(), 2);
+        assert_eq!(rep.errors.len(), 4);
+        assert!(!is_safe_bundled_filename("C:\\evil.zip"));
+        assert!(!is_safe_bundled_filename("archive.zip:ads"));
+        assert!(is_safe_bundled_filename(
+            "php-8.4.29-nts-Win32-vs17-x64.zip"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_reparse_point_archive_in_bundle_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data")).unwrap();
+        paths.ensure_layout().unwrap();
+        let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
+
+        let bundle = tmp.path().join("bundled");
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_file = real_dir.join("composer.phar");
+        std::fs::write(&real_file, b"<?php __HALT_COMPILER(); ?>dummy").unwrap();
+        let sha = localdev_domains::compute_bytes_sha256(b"<?php __HALT_COMPILER(); ?>dummy");
+
+        let link_path = bundle.join("composer.phar");
+        let symlink_res = std::os::windows::fs::symlink_file(&real_file, &link_path);
+        if symlink_res.is_err() {
+            // Non-elevated Windows without Developer Mode may disallow file symlinks; verify
+            // our directory-junction detection path via is_reparse_point directly instead.
+            let junc_dir = bundle.join("junc");
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junc_dir.display().to_string(),
+                    &real_dir.display().to_string(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(localdev_core::paths::is_reparse_point(&junc_dir).unwrap());
+            let _ = std::fs::remove_dir(&junc_dir);
+            return;
+        }
+
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "items": [{
+                "kind": "composer",
+                "id": "composer-link",
+                "version": "2.11.4",
+                "arch": "x64",
+                "filename": "composer.phar",
+                "sha256": sha,
+                "license": "MIT",
+                "url": "https://getcomposer.org/"
+            }]
+        });
+        std::fs::write(
+            bundle.join(BUNDLED_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let rep = provision_bundled_runtimes_from_dir(&bundle, &paths, &db, |_, _, _| false);
+        assert!(rep.provisioned.is_empty());
+        assert!(
+            rep.errors.iter().any(|e| e.contains("reparse-point")),
+            "expected reparse-point rejection, got {:?}",
+            rep.errors
+        );
     }
 }

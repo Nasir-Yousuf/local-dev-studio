@@ -48,10 +48,11 @@ $Items = @(
     @{
         kind     = "ca_bundle"
         id       = "cacert-bundled"
-        version  = "2026-12"
+        version  = "2026-12-03"
         arch     = "x64"
         filename = "cacert.pem"
-        url      = "https://curl.se/ca/cacert.pem"
+        # Pinned to the immutable dated bundle matching the SHA-256 below (never use rolling cacert.pem).
+        url      = "https://curl.se/ca/cacert-2026-12-03.pem"
         sha256   = "e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12"
         license  = "MPL-2.0"
         sources  = @(

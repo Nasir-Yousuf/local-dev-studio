@@ -14,10 +14,10 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{
-    OutputCaptureConfig, ProcessSpec, RestartPolicy, ShutdownStrategy, is_sensitive_env_key,
+use crate::config::{ProcessSpec, RestartPolicy, ShutdownStrategy, is_sensitive_env_key};
+use crate::diagnostics::{
+    HealthSnapshot, ProcessDiagnostics, ProcessSummary, SequencedLogLine, StateTransition,
 };
-use crate::diagnostics::{HealthSnapshot, ProcessDiagnostics, ProcessSummary, StateTransition};
 use crate::error::ProcessError;
 use crate::health::{HealthCheckConfig, HealthEvaluator, HealthOutcome, run_health_probe};
 use crate::state::ProcessState;
@@ -40,6 +40,8 @@ struct ManagedEntry {
     last_health: Option<HealthSnapshot>,
     stdout: VecDeque<String>,
     stderr: VecDeque<String>,
+    log_entries: VecDeque<SequencedLogLine>,
+    next_log_seq: u64,
     transitions: VecDeque<StateTransition>,
     stop_requested: bool,
     /// Set when a stop timed out, was cancelled, or failed force-kill while the process
@@ -74,6 +76,8 @@ impl ManagedEntry {
             last_health: None,
             stdout: VecDeque::new(),
             stderr: VecDeque::new(),
+            log_entries: VecDeque::new(),
+            next_log_seq: 1,
             transitions: VecDeque::new(),
             stop_requested: false,
             stop_timeout_degraded: false,
@@ -160,26 +164,44 @@ impl ManagedEntry {
         Ok(())
     }
 
-    fn push_output(
-        buf: &mut VecDeque<String>,
-        cfg: &OutputCaptureConfig,
+    fn push_output_stream(
+        &mut self,
+        stream: &'static str,
         line: String,
         redactor: &SecretRedactor,
     ) {
         let mut scrubbed = redactor.redact(&line);
-        if scrubbed.len() > cfg.max_line_bytes {
+        if scrubbed.len() > self.spec.output.max_line_bytes {
             // Keep UTF-8 boundary safe when truncating long lines.
-            let mut end = cfg.max_line_bytes;
+            let mut end = self.spec.output.max_line_bytes;
             while !scrubbed.is_char_boundary(end) && end > 0 {
                 end -= 1;
             }
             scrubbed.truncate(end);
             scrubbed.push_str("…[truncated]");
         }
-        if buf.len() >= cfg.max_retained_lines {
-            buf.pop_front();
+        let max_lines = self.spec.output.max_retained_lines;
+        let target_buf = if stream == "stderr" {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        if target_buf.len() >= max_lines {
+            target_buf.pop_front();
         }
-        buf.push_back(scrubbed);
+        target_buf.push_back(scrubbed.clone());
+
+        let seq = self.next_log_seq;
+        self.next_log_seq = self.next_log_seq.saturating_add(1);
+        let max_combined = max_lines.saturating_mul(2).max(max_lines);
+        if self.log_entries.len() >= max_combined {
+            self.log_entries.pop_front();
+        }
+        self.log_entries.push_back(SequencedLogLine {
+            seq,
+            stream: stream.to_string(),
+            text: scrubbed,
+        });
     }
 
     fn summary(&self) -> ProcessSummary {
@@ -206,10 +228,13 @@ impl ManagedEntry {
     }
 
     fn diagnostics(&self) -> ProcessDiagnostics {
+        let last_log_seq = self.log_entries.back().map(|e| e.seq).unwrap_or(0);
         ProcessDiagnostics {
             summary: self.summary(),
             stdout_lines: self.stdout.iter().cloned().collect(),
             stderr_lines: self.stderr.iter().cloned().collect(),
+            log_entries: self.log_entries.iter().cloned().collect(),
+            last_log_seq,
             transitions: self.transitions.iter().cloned().collect(),
         }
     }
@@ -301,6 +326,7 @@ impl ProcessManager {
         let mut guard = arc.write().await;
         guard.stdout.clear();
         guard.stderr.clear();
+        guard.log_entries.clear();
         Ok(())
     }
 
@@ -485,24 +511,22 @@ impl ProcessManager {
         if let Some(stdout) = stdout_pipe {
             let entry_clone = arc.clone();
             let redactor = self.redactor.clone();
-            let out_cfg = spec.output.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let mut guard = entry_clone.write().await;
-                    ManagedEntry::push_output(&mut guard.stdout, &out_cfg, line, &redactor);
+                    guard.push_output_stream("stdout", line, &redactor);
                 }
             });
         }
         if let Some(stderr) = stderr_pipe {
             let entry_clone = arc.clone();
             let redactor = self.redactor.clone();
-            let out_cfg = spec.output.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let mut guard = entry_clone.write().await;
-                    ManagedEntry::push_output(&mut guard.stderr, &out_cfg, line, &redactor);
+                    guard.push_output_stream("stderr", line, &redactor);
                 }
             });
         }
@@ -987,5 +1011,43 @@ impl ProcessManager {
         map.get(id)
             .cloned()
             .ok_or_else(|| ProcessError::NotRegistered(id.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::*;
+    use crate::config::OutputCaptureConfig;
+
+    #[test]
+    fn assigns_monotonic_sequence_numbers_to_repeated_lines() {
+        let spec = ProcessSpec {
+            id: "seq-test".into(),
+            display_name: "Seq Test".into(),
+            executable: std::path::PathBuf::from("cmd.exe"),
+            args: vec![],
+            working_dir: None,
+            env: BTreeMap::new(),
+            expected_port: None,
+            startup_timeout_ms: 1000,
+            shutdown_timeout_ms: 1000,
+            restart_policy: RestartPolicy::Never,
+            shutdown_strategy: ShutdownStrategy::StandardClose,
+            kill_on_job_close: true,
+            allow_force_kill_on_timeout: true,
+            output: OutputCaptureConfig::default(),
+        };
+        let mut entry = ManagedEntry::new(spec, None);
+        let redactor = SecretRedactor::new();
+        entry.push_output_stream("stdout", "GET / 200 OK".into(), &redactor);
+        entry.push_output_stream("stdout", "GET / 200 OK".into(), &redactor);
+        entry.push_output_stream("stderr", "WARN retry".into(), &redactor);
+        let diag = entry.diagnostics();
+        assert_eq!(diag.log_entries.len(), 3);
+        assert_eq!(diag.last_log_seq, 3);
+        assert_eq!(diag.log_entries[0].seq, 1);
+        assert_eq!(diag.log_entries[1].seq, 2);
+        assert_eq!(diag.log_entries[1].text, "GET / 200 OK");
+        assert_eq!(diag.log_entries[2].stream, "stderr");
     }
 }

@@ -1,28 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
-  AlertTriangle,
   Bell,
-  CheckCircle2,
   Database,
-  ExternalLink,
   FileText,
   FolderGit2,
   Globe,
   Home,
   Moon,
   Package,
-  Play,
   RefreshCw,
   Search,
   Server,
   Settings as SettingsIcon,
   ShieldAlert,
-  Square,
   Sun,
-  XCircle,
 } from "lucide-react";
 import {
   applyHostsDiff,
@@ -89,6 +83,7 @@ import {
   restartApache,
   restartProcess,
   restoreMysqlBackup,
+  retryBundledProvision,
   runComposerAction,
   setActiveApacheVersion,
   setActiveMysqlRuntime,
@@ -117,10 +112,21 @@ import {
   wireCaBundle,
 } from "./api/client";
 import { LocalDevLogoMark } from "./components/BrandIcons";
+import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ErrorExplainerButton } from "./components/ErrorExplainerButton";
 import { PageBanner } from "./components/PageBanner";
+import { checkRuntimeUpdates, type RuntimeUpdateReport } from "./api/tools";
+import { MailCatcherPanel } from "./features/mail/MailCatcherPanel";
+import { DoctorView } from "./features/doctor/DoctorView";
 import { DomainsPanel } from "./features/domains/DomainsPanel";
 import { HomeDashboard } from "./features/home/HomeDashboard";
+import { LogsView } from "./features/logs/LogsView";
+import { SettingsView } from "./features/settings/SettingsView";
+import { useNotifications } from "./hooks/useNotifications";
+import { useOnboarding } from "./hooks/useOnboarding";
+import { useStackStatus } from "./hooks/useStackStatus";
+import { useTheme } from "./hooks/useTheme";
 import { ProjectTerminalPanel } from "./features/projects/ProjectTerminalPanel";
 import {
   listProjectServers,
@@ -132,9 +138,8 @@ import {
 } from "./api/projects";
 import type { ProjectServerStatus, ProjectSummaryView } from "./types/projects";
 import {
-  HelperStatusBadge,
   OnboardingWizard,
-  RuntimeReadinessBadge,
+  type BundledStepProgress,
 } from "./features/onboarding/OnboardingWizard";
 import { ProjectsContainer } from "./features/projects/ProjectsContainer";
 import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnosticsPanel";
@@ -169,27 +174,23 @@ import type {
   MysqlOverview,
   MysqlUserInfo,
   OfficialVendorGuide,
-  OnboardingStatus,
   PhpMyAdminStatus,
   PhpOverview,
   PortConflictReport,
-  PrerequisiteState,
   ProcessDiagnostics,
   ProcessSummary,
   RuntimeMetadata,
-  StackOperationReport,
-  StackStatus,
   VirtualHostDbRow,
 } from "./types/ipc";
 
 type NavSection =
-  | "home"
+  | "overview"
   | "projects"
   | "databases"
   | "processes"
   | "domains"
   | "runtimes"
-  | "overview"
+  | "doctor"
   | "logs"
   | "settings";
 type RuntimeTab = "quick" | "php" | "composer" | "apache" | "mysql" | "import";
@@ -201,28 +202,6 @@ interface PendingAction {
   run: () => Promise<void>;
 }
 
-function StatusBadge({ state }: { state: PrerequisiteState }) {
-  if (state === "ready") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300">
-        <CheckCircle2 className="h-3 w-3" /> Ready
-      </span>
-    );
-  }
-  if (state === "warning") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300">
-        <AlertTriangle className="h-3 w-3" /> Warning
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-red-500/25 bg-red-500/12 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:border-red-400/25 dark:bg-red-500/15 dark:text-red-300">
-      <XCircle className="h-3 w-3" /> Missing
-    </span>
-  );
-}
-
 function formatError(err: unknown): string {
   if (typeof err === "object" && err !== null && "message" in err) {
     const apiErr = err as ApiError;
@@ -232,10 +211,13 @@ function formatError(err: unknown): string {
 }
 
 export default function App() {
-  const [section, setSection] = useState<NavSection>("home");
+  const bridgeAvailable = hasTauriBridge();
+  const [section, setSection] = useState<NavSection>("overview");
   const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("quick");
   const [globalQuery, setGlobalQuery] = useState("");
-  const [notifOpen, setNotifOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [updateReport, setUpdateReport] = useState<RuntimeUpdateReport | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [autoOpenCreateKey, setAutoOpenCreateKey] = useState(0);
   const [initialProjectId, setInitialProjectId] = useState<string | null>(null);
   const [terminalProject, setTerminalProject] = useState<{ id: string; name: string } | null>(null);
@@ -244,44 +226,43 @@ export default function App() {
   const [homeProjectServers, setHomeProjectServers] = useState<Record<string, ProjectServerStatus>>({});
   const [userName, setUserName] = useState<string>(() => {
     try {
-      return localStorage.getItem("localdev.displayName") || "Nasir";
+      return localStorage.getItem("localdev.displayName") || "Developer";
     } catch {
-      return "Nasir";
+      return "Developer";
     }
   });
-  const [themeMode, setThemeMode] = useState<"light" | "dark" | "system">(() => {
-    try {
-      const saved = localStorage.getItem("localdev.theme");
-      if (saved === "light" || saved === "dark" || saved === "system") return saved;
-    } catch {
-      /* ignore */
-    }
-    return "light";
-  });
-  const [isDarkEffective, setIsDarkEffective] = useState<boolean>(themeMode === "dark");
-
-  useEffect(() => {
-    const mq =
-      typeof window !== "undefined" && typeof window.matchMedia === "function"
-        ? window.matchMedia("(prefers-color-scheme: dark)")
-        : null;
-    const apply = () => {
-      const effectiveDark =
-        themeMode === "dark" || (themeMode === "system" && Boolean(mq?.matches));
-      setIsDarkEffective(effectiveDark);
-      document.documentElement.classList.toggle("dark", effectiveDark);
-    };
-    apply();
-    try {
-      localStorage.setItem("localdev.theme", themeMode);
-    } catch {
-      /* ignore */
-    }
-    if (themeMode === "system" && mq) {
-      mq.addEventListener("change", apply);
-      return () => mq.removeEventListener("change", apply);
-    }
-  }, [themeMode]);
+  const { themeMode, setThemeMode, isDarkEffective } = useTheme();
+  const {
+    onboardingStatus,
+    setOnboardingStatus,
+    wizardOpen,
+    setWizardOpen,
+    wizardStep,
+    wizardError,
+    setWizardError,
+    wizardBusy,
+    setWizardBusy,
+    openWizardAt,
+  } = useOnboarding();
+  const {
+    stackStatus,
+    setStackStatus,
+    lastStackReport,
+    setLastStackReport,
+    apacheUp,
+    mysqlUp,
+  } = useStackStatus(bridgeAvailable);
+  const {
+    error,
+    setError,
+    notice,
+    setNotice,
+    bundledError,
+    setBundledError,
+    notifOpen,
+    setNotifOpen,
+    notifCount,
+  } = useNotifications(Boolean(onboardingStatus?.data_root_missing));
   const [offers, setOffers] = useState<AvailableRuntimeOffer[]>([]);
   const [offersLoading, setOffersLoading] = useState(false);
   const [doctor, setDoctor] = useState<DoctorSnapshot | null>(null);
@@ -290,6 +271,10 @@ export default function App() {
   const [logs, setLogs] = useState<LogTailResult | null>(null);
   const [processes, setProcesses] = useState<ProcessSummary[]>([]);
   const [selectedProcess, setSelectedProcess] = useState<ProcessDiagnostics | null>(null);
+  const selectedProcessRef = useRef<ProcessDiagnostics | null>(null);
+  useEffect(() => {
+    selectedProcessRef.current = selectedProcess;
+  }, [selectedProcess]);
   const [guides, setGuides] = useState<OfficialVendorGuide[]>([]);
   const [runtimes, setRuntimes] = useState<RuntimeMetadata[]>([]);
   const [detectedArchives, setDetectedArchives] = useState<DetectedArchive[]>([]);
@@ -308,108 +293,145 @@ export default function App() {
   const [mysqlLogs, setMysqlLogs] = useState<MysqlLogResult | null>(null);
   const [caBundle, setCaBundle] = useState<CaBundleInfo | null>(null);
   const [vhosts, setVhosts] = useState<VirtualHostDbRow[]>([]);
-  const [stackStatus, setStackStatus] = useState<StackStatus | null>(null);
-  const [lastStackReport, setLastStackReport] = useState<StackOperationReport | null>(null);
+
   const [domains, setDomains] = useState<DomainStatusView[]>([]);
   const [hostsBackups, setHostsBackups] = useState<HostsBackupRow[]>([]);
   const [diffPreview, setDiffPreview] = useState<HostsDiffPreview | null>(null);
   const [diffMode, setDiffMode] = useState<"apply" | "remove" | null>(null);
   const [domainChecks, setDomainChecks] = useState<Record<string, DomainCheckResult>>({});
   const [exitPromptServices, setExitPromptServices] = useState<string[] | null>(null);
-  const [onboardingStatus, setOnboardingStatus] = useState<OnboardingStatus | null>(null);
-  const [wizardOpen, setWizardOpen] = useState(false);
-  const [wizardStep, setWizardStep] = useState<1 | 2 | 3 | 4>(1);
-  const [wizardError, setWizardError] = useState<string | null>(null);
-  const [wizardBusy, setWizardBusy] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [bundledProgress, setBundledProgress] = useState<BundledStepProgress[]>([]);
   const [pending, setPending] = useState<PendingAction | null>(null);
-  const bridgeAvailable = hasTauriBridge();
+  const loadedSectionsRef = useRef<Set<NavSection>>(new Set());
 
-  async function refreshAll() {
+  async function loadSectionData(target: NavSection, failedSections?: string[]) {
     if (!bridgeAvailable) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const [
-        doc,
-        cfg,
-        logTail,
-        procList,
-        guideList,
-        rtList,
-        dlList,
-        phpData,
-        compData,
-        compCfg,
-        apData,
-        myData,
-        caData,
-        vhData,
-        stkData,
-        domData,
-        hbakData,
-        onboardData,
-        projList,
-        projSrvList,
-        pmaData,
-      ] = await Promise.all([
-        getDoctorSnapshot(),
-        getSettings(),
-        readAppLogTail(200),
-        listProcesses(),
+    const errs = failedSections ?? [];
+    const pick = <T,>(res: PromiseSettledResult<T>, label: string): T | null => {
+      if (res.status === "fulfilled") return res.value;
+      errs.push(label);
+      return null;
+    };
+    if (target === "runtimes" || target === "databases") {
+      const res = await Promise.allSettled([
         getVendorGuides(),
         listRuntimes(),
         detectDownloads(),
-        listPhpInstallations(),
-        listComposerInstallations(),
         readComposerConfig(),
-        listApacheInstallations(),
-        listMysqlInstallations(),
         inspectCaBundle(),
         listApacheVhosts(),
-        getStackStatus(),
-        listDomains(),
-        listHostsBackups(),
-        getOnboardingStatus(),
-        listProjects().catch(() => [] as ProjectSummaryView[]),
-        listProjectServers().catch(() => [] as ProjectServerStatus[]),
-        getPhpMyAdminStatus().catch(() => null),
       ]);
-      setDoctor(doc);
-      setSettings(cfg);
-      setDraftSettings(cfg);
-      setLogs(logTail);
-      setProcesses(procList);
-      setGuides(guideList);
-      setRuntimes(rtList);
-      setDetectedArchives(dlList);
-      setPhpOverview(phpData);
-      setComposerOverview(compData);
-      setComposerConfig(compCfg);
-      setApacheOverview(apData);
-      setMysqlOverview(myData);
-      setCaBundle(caData);
-      setVhosts(vhData);
-      setStackStatus(stkData);
-      setDomains(domData);
-      setHostsBackups(hbakData);
-      setOnboardingStatus(onboardData);
-      setPhpMyAdminStatus(pmaData);
-      setHomeProjects(projList);
-      const srvMap: Record<string, ProjectServerStatus> = {};
-      for (const s of projSrvList) srvMap[s.project_id] = s;
-      setHomeProjectServers(srvMap);
-      if (onboardData.needs_onboarding) {
-        setWizardStep(1);
-        setWizardOpen(true);
+      const guideList = pick(res[0], "Guides");
+      const rtList = pick(res[1], "Runtimes");
+      const dlList = pick(res[2], "Downloads");
+      const compCfg = pick(res[3], "Composer Config");
+      const caData = pick(res[4], "CA Bundle");
+      const vhData = pick(res[5], "VirtualHosts");
+      if (guideList) setGuides(guideList);
+      if (rtList) setRuntimes(rtList);
+      if (dlList) setDetectedArchives(dlList);
+      if (compCfg) setComposerConfig(compCfg);
+      if (caData) setCaBundle(caData);
+      if (vhData) setVhosts(vhData);
+    } else if (target === "domains") {
+      const res = await Promise.allSettled([listDomains(), listHostsBackups(), listApacheVhosts()]);
+      const domData = pick(res[0], "Domains");
+      const hbakData = pick(res[1], "Hosts Backups");
+      const vhData = pick(res[2], "VirtualHosts");
+      if (domData) setDomains(domData);
+      if (hbakData) setHostsBackups(hbakData);
+      if (vhData) setVhosts(vhData);
+    } else if (target === "logs") {
+      const res = await Promise.allSettled([readAppLogTail(200)]);
+      const logTail = pick(res[0], "Logs");
+      if (logTail) setLogs(logTail);
+    } else if (target === "processes") {
+      const res = await Promise.allSettled([listProcesses()]);
+      const procList = pick(res[0], "Processes");
+      if (procList) {
+        setProcesses(procList);
+        const activeSelected = selectedProcessRef.current;
+        if (activeSelected) {
+          const refreshed = procList.some((proc) => proc.id === activeSelected.summary.id)
+            ? await getProcessDiagnostics(activeSelected.summary.id).catch(() => null)
+            : null;
+          setSelectedProcess(refreshed);
+        }
       }
-      if (selectedProcess) {
-        const refreshed = procList.some((p) => p.id === selectedProcess.summary.id)
-          ? await getProcessDiagnostics(selectedProcess.summary.id)
-          : null;
-        setSelectedProcess(refreshed);
+    } else if (target === "overview") {
+      const res = await Promise.allSettled([readAppLogTail(40)]);
+      const logTail = pick(res[0], "Recent Activity");
+      if (logTail) setLogs(logTail);
+    }
+    loadedSectionsRef.current.add(target);
+  }
+
+  async function refreshAll(targetSection?: NavSection) {
+    if (!bridgeAvailable) return;
+    setLoading(true);
+    setError(null);
+    const failedSections: string[] = [];
+    const pick = <T,>(res: PromiseSettledResult<T>, label: string): T | null => {
+      if (res.status === "fulfilled") return res.value;
+      failedSections.push(label);
+      return null;
+    };
+    try {
+      const results = await Promise.allSettled([
+        getDoctorSnapshot(),
+        getSettings(),
+        getStackStatus(),
+        getOnboardingStatus(),
+        listPhpInstallations(),
+        listComposerInstallations(),
+        listApacheInstallations(),
+        listMysqlInstallations(),
+        listProjects(),
+        listProjectServers(),
+        getPhpMyAdminStatus(),
+      ]);
+
+      const doc = pick(results[0], "Doctor");
+      const cfg = pick(results[1], "Settings");
+      const stkData = pick(results[2], "Stack");
+      const onboardData = pick(results[3], "Onboarding");
+      const phpData = pick(results[4], "PHP");
+      const compData = pick(results[5], "Composer");
+      const apData = pick(results[6], "Apache");
+      const myData = pick(results[7], "MySQL");
+      const projList = pick(results[8], "Projects");
+      const projSrvList = pick(results[9], "Dev Servers");
+      const pmaData = pick(results[10], "phpMyAdmin");
+
+      if (doc) setDoctor(doc);
+      if (cfg) {
+        setSettings(cfg);
+        setDraftSettings(cfg);
+      }
+      if (stkData) setStackStatus(stkData);
+      if (onboardData) {
+        setOnboardingStatus(onboardData);
+        if (onboardData.needs_onboarding) {
+          openWizardAt(1);
+        }
+      }
+      if (phpData) setPhpOverview(phpData);
+      if (compData) setComposerOverview(compData);
+      if (apData) setApacheOverview(apData);
+      if (myData) setMysqlOverview(myData);
+      if (pmaData) setPhpMyAdminStatus(pmaData);
+      if (projList) setHomeProjects(projList);
+      if (projSrvList) {
+        const srvMap: Record<string, ProjectServerStatus> = {};
+        for (const s of projSrvList) srvMap[s.project_id] = s;
+        setHomeProjectServers(srvMap);
+      }
+
+      await loadSectionData(targetSection ?? section, failedSections);
+
+      if (failedSections.length > 0) {
+        setError(`Partial refresh failed for: ${failedSections.join(", ")}. Healthy sections were updated.`);
       }
     } catch (e) {
       setError(formatError(e));
@@ -418,11 +440,22 @@ export default function App() {
     }
   }
 
+  // Lazy-load section-specific IPC data when navigating between tabs
+  useEffect(() => {
+    if (!bridgeAvailable) return;
+    if (loadedSectionsRef.current.has(section)) return;
+    void loadSectionData(section);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [section, bridgeAvailable]);
+
   useEffect(() => {
     void refreshAll();
     if (!bridgeAvailable) return;
     let unlisten: (() => void) | undefined;
     let unlistenBundled: (() => void) | undefined;
+    let unlistenBundledErr: (() => void) | undefined;
+    let unlistenBundledProg: (() => void) | undefined;
+    let unlistenTray: (() => void) | undefined;
     void listen<string[]>("localdev://exit-requested", (event) => {
       setExitPromptServices(Array.isArray(event.payload) ? event.payload : ["Managed services"]);
     }).then((fn) => {
@@ -431,15 +464,66 @@ export default function App() {
     void listen<string[]>("localdev://bundled-ready", (event) => {
       const items = Array.isArray(event.payload) ? event.payload : [];
       if (items.length > 0) {
+        setBundledError(null);
         setNotice(`Ready to use! Auto-installed bundled runtimes: ${items.join(", ")}.`);
         void refreshAll();
       }
     }).then((fn) => {
       unlistenBundled = fn;
     });
+    void listen<BundledStepProgress>("localdev://bundled-progress", (event) => {
+      const ev = event.payload;
+      if (!ev || typeof ev.step !== "number") return;
+      setBundledProgress((prev) => {
+        const next = prev.filter((p) => p.step !== ev.step);
+        next.push(ev);
+        return next.sort((a, b) => a.step - b.step);
+      });
+    }).then((fn) => {
+      unlistenBundledProg = fn;
+    });
+    void listen<{ errors?: string[]; remediation?: string }>("localdev://bundled-error", (event) => {
+      const errs = Array.isArray(event.payload?.errors) ? event.payload.errors : [];
+      if (errs.length > 0) {
+        setBundledError({
+          errors: errs,
+          remediation:
+            event.payload?.remediation ||
+            "Click Retry Setup to re-run bundled runtime provisioning.",
+        });
+      }
+    }).then((fn) => {
+      unlistenBundledErr = fn;
+    });
+    void listen<string>("localdev://tray-action", (event) => {
+      if (event.payload === "start_all") {
+        void startStackAll()
+          .then((rep) => {
+            setLastStackReport(rep);
+            if (rep.succeeded) setNotice(rep.message);
+            else setError(rep.message);
+            return refreshAll();
+          })
+          .catch((e) => setError(formatError(e)));
+      } else if (event.payload === "stop_all") {
+        void stopStackAll()
+          .then((rep) => {
+            setLastStackReport(rep);
+            if (rep.succeeded) setNotice(rep.message);
+            else setError(rep.message);
+            return refreshAll();
+          })
+          .catch((e) => setError(formatError(e)));
+      }
+    }).then((fn) => {
+      unlistenTray = fn;
+    });
     return () => {
       if (unlisten) unlisten();
       if (unlistenBundled) unlistenBundled();
+      if (unlistenBundledProg) unlistenBundledProg();
+      if (unlistenBundledErr) unlistenBundledErr();
+      if (unlistenTray) unlistenTray();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -501,27 +585,52 @@ export default function App() {
     }
   }
 
-  // Keyboard shortcut Ctrl/Cmd+K focuses the global search bar
+  // F-08: Keyboard shortcut Ctrl+K toggles the global Command Palette
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        const el = document.querySelector<HTMLInputElement>('input[aria-label="Global search"]');
-        el?.focus();
+        setPaletteOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const navItems: {
+  // F-17: Gentle Downloads auto-detection polling while on guided import screens
+  useEffect(() => {
+    if (!bridgeAvailable) return;
+    const onGuidedImportScreen =
+      section === "databases" ||
+      (section === "runtimes" &&
+        (runtimeTab === "quick" ||
+          runtimeTab === "mysql" ||
+          runtimeTab === "apache" ||
+          runtimeTab === "import"));
+    if (!onGuidedImportScreen) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void detectDownloads()
+        .then((list) => {
+          if (!cancelled) setDetectedArchives(list);
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [bridgeAvailable, section, runtimeTab]);
+
+  interface NavItemDef {
     id: NavSection;
     label: string;
     icon: React.ReactNode;
     badge?: number;
     onClick?: () => void;
-  }[] = [
-    { id: "home", label: "Overview", icon: <Home className="h-[16px] w-[16px]" /> },
+  }
+  const workspaceNavItems: NavItemDef[] = [
+    { id: "overview", label: "Overview", icon: <Home className="h-[16px] w-[16px]" /> },
     {
       id: "projects",
       label: "Projects",
@@ -537,13 +646,16 @@ export default function App() {
         setSection("databases");
       },
     },
-    { id: "processes", label: "Services", icon: <Server className="h-[16px] w-[16px]" /> },
     { id: "domains", label: "Local Domains", icon: <Globe className="h-[16px] w-[16px]" /> },
+  ];
+  const systemNavItems: NavItemDef[] = [
+    { id: "processes", label: "Services", icon: <Server className="h-[16px] w-[16px]" /> },
     { id: "runtimes", label: "Runtimes", icon: <Package className="h-[16px] w-[16px]" /> },
-    { id: "overview", label: "System Doctor", icon: <Activity className="h-[16px] w-[16px]" /> },
+    { id: "doctor", label: "System Doctor", icon: <Activity className="h-[16px] w-[16px]" /> },
     { id: "logs", label: "Logs", icon: <FileText className="h-[16px] w-[16px]" /> },
     { id: "settings", label: "Settings", icon: <SettingsIcon className="h-[16px] w-[16px]" /> },
   ];
+  const navItems: NavItemDef[] = [...workspaceNavItems, ...systemNavItems];
 
   // Global search quick-jump matches
   const q = globalQuery.trim().toLowerCase();
@@ -599,28 +711,36 @@ export default function App() {
       ].slice(0, 6)
     : [];
 
-  const notifCount = (error ? 1 : 0) + (notice ? 1 : 0) + (onboardingStatus?.data_root_missing ? 1 : 0);
 
-  const apacheUp = bridgeAvailable
-    ? ["Running", "Healthy", "Starting", "Degraded"].includes(stackStatus?.apache_state ?? "")
-    : true;
-  const mysqlUp = bridgeAvailable
-    ? ["Running", "Healthy", "Starting", "Degraded"].includes(stackStatus?.mysql_state ?? "")
-    : false;
-  const allReady = bridgeAvailable
+  const coreReady = bridgeAvailable
     ? Boolean(phpOverview?.managed.length) &&
       Boolean(composerOverview?.managed.length) &&
       !(onboardingStatus?.data_root_missing ?? false) &&
       !(doctor?.port_conflicts.some((c) => c.in_use) ?? false)
     : true;
+  const fullStackReady = bridgeAvailable
+    ? coreReady &&
+      Boolean(apacheOverview?.managed.length) &&
+      Boolean(mysqlOverview?.instances.some((i) => i.initialized))
+    : false;
+  const headerStatusLabel = fullStackReady
+    ? "Full Stack Ready"
+    : coreReady
+      ? "Core Ready (SQLite/CLI)"
+      : "Setup Needed";
+  const headerStatusTone = fullStackReady
+    ? { pill: "ld-pill-ready", dot: "bg-emerald-500" }
+    : coreReady
+      ? { pill: "ld-pill-core", dot: "bg-sky-500" }
+      : { pill: "ld-pill-muted", dot: "bg-amber-500" };
   const pageTitleMap: Record<NavSection, string> = {
-    home: "Overview",
+    overview: "Overview",
     projects: "Projects",
     databases: "Databases",
     processes: "Services",
     domains: "Local Domains",
     runtimes: "Runtimes",
-    overview: "System Doctor",
+    doctor: "System Doctor",
     logs: "Logs",
     settings: "Settings",
   };
@@ -632,7 +752,7 @@ export default function App() {
         {/* Brand */}
         <button
           type="button"
-          onClick={() => setSection("home")}
+          onClick={() => setSection("overview")}
           className="mb-4 flex items-center gap-2.5 px-2 text-left cursor-pointer"
         >
           <LocalDevLogoMark className="h-7 w-7 shrink-0" />
@@ -644,41 +764,53 @@ export default function App() {
           </div>
         </button>
 
-        {/* Primary Nav */}
-        <nav className="flex-1 space-y-0.5 overflow-y-auto" aria-label="Primary navigation">
-          {navItems.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition cursor-pointer ${
-                  active
-                    ? "nav-pill-active"
-                    : "text-slate-600 hover:bg-[var(--ld-bg-hover)] hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100"
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2.5">
-                  <span
-                    className={
+        {/* Primary Nav — grouped into Workspace & System */}
+        <nav className="flex-1 space-y-3 overflow-y-auto" aria-label="Primary navigation">
+          {(
+            [
+              { heading: "Workspace", items: workspaceNavItems },
+              { heading: "System", items: systemNavItems },
+            ] as const
+          ).map((group) => (
+            <div key={group.heading} className="space-y-0.5">
+              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+                {group.heading}
+              </div>
+              {group.items.map((item) => {
+                const active = section === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
+                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition cursor-pointer ${
                       active
-                        ? "text-blue-600 dark:text-zinc-100"
-                        : "text-slate-400 dark:text-zinc-400"
-                    }
+                        ? "nav-pill-active"
+                        : "text-slate-600 hover:bg-[var(--ld-bg-hover)] hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100"
+                    }`}
                   >
-                    {item.icon}
-                  </span>
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {typeof item.badge === "number" && (
-                  <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-zinc-600/70 dark:text-zinc-200">
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        className={
+                          active
+                            ? "text-blue-600 dark:text-zinc-100"
+                            : "text-slate-400 dark:text-zinc-400"
+                        }
+                      >
+                        {item.icon}
+                      </span>
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {typeof item.badge === "number" && (
+                      <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-zinc-600/70 dark:text-zinc-200">
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         {/* Bottom Local Services Mini-Status (Image 2 style) */}
@@ -733,13 +865,9 @@ export default function App() {
             <h1 className="truncate text-[17px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100">
               {pageTitleMap[section]}
             </h1>
-            <span className={allReady ? "ld-pill-ready" : "ld-pill-muted"}>
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  allReady ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-              {allReady ? "All Systems Ready" : "Setup Needed"}
+            <span className={headerStatusTone.pill}>
+              <span className={`h-1.5 w-1.5 rounded-full ${headerStatusTone.dot}`} />
+              {headerStatusLabel}
             </span>
           </div>
 
@@ -763,7 +891,7 @@ export default function App() {
                 className="w-full rounded-md border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] py-1.5 pl-8 pr-10 text-[12px] text-[var(--ld-text)] placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
               />
               <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
-                ⌘K
+                Ctrl+K
               </span>
               {searchResults.length > 0 && (
                 <div className="ld-card absolute left-0 right-0 top-[calc(100%+6px)] z-40 overflow-hidden py-1 shadow-lg">
@@ -827,18 +955,48 @@ export default function App() {
                         {error}
                       </div>
                     )}
+                    {bundledError && (
+                      <div className="rounded border border-rose-400/30 bg-rose-500/10 p-2 text-rose-700 dark:text-rose-200">
+                        Bundled runtime setup error ({bundledError.errors.length})
+                      </div>
+                    )}
                     {notice && (
                       <div className="rounded border border-emerald-400/30 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-200">
                         {notice}
                       </div>
                     )}
-                    {!error && !notice && (
+                    {!error && !bundledError && !notice && (
                       <p className="py-2 text-center text-slate-400">All quiet.</p>
                     )}
                   </div>
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              disabled={!bridgeAvailable || checkingUpdates}
+              onClick={() => {
+                if (!ensureBridge()) return;
+                setCheckingUpdates(true);
+                void checkRuntimeUpdates()
+                  .then((rep) => {
+                    setUpdateReport(rep);
+                    const avail = rep.items.filter((i) => i.update_available).length;
+                    setNotice(
+                      avail > 0
+                        ? `${avail} runtime update(s) available (manual upgrade only).`
+                        : "Official feeds checked: installed runtimes are up to date.",
+                    );
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setCheckingUpdates(false));
+              }}
+              title="Check official feeds for patch updates (read-only)"
+              className="ld-btn hidden h-8 md:inline-flex"
+            >
+              {checkingUpdates ? "Checking…" : "Check Updates"}
+            </button>
 
             <button
               type="button"
@@ -876,9 +1034,86 @@ export default function App() {
             </div>
           )}
 
+          {bundledError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-500/35 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-800 backdrop-blur-sm dark:border-red-400/30 dark:text-red-200"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="font-semibold">Bundled runtime setup encountered error(s)</div>
+                <ul className="list-disc pl-4 text-[11px]">
+                  {bundledError.errors.map((e, i) => (
+                    <li key={`${i}-${e.slice(0, 16)}`}>{e}</li>
+                  ))}
+                </ul>
+                <p className="text-[11px] opacity-90">{bundledError.remediation}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => {
+                    setLoading(true);
+                    setError(null);
+                    void retryBundledProvision()
+                      .then((rep) => {
+                        if (rep.errors.length === 0) {
+                          setBundledError(null);
+                          setNotice(
+                            rep.provisioned.length > 0
+                              ? `Setup recovered: installed ${rep.provisioned.join(", ")}.`
+                              : "All bundled runtimes are already installed.",
+                          );
+                        } else {
+                          setBundledError({
+                            errors: rep.errors,
+                            remediation:
+                              "Check permissions and disk space, or install via Runtimes → Quick Setup.",
+                          });
+                        }
+                        return refreshAll();
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
+                  }}
+                  className="rounded bg-red-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                >
+                  Retry Setup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBundledError(null)}
+                  className="text-[11px] font-medium text-red-700 hover:underline dark:text-red-300 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
+
           {error && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 backdrop-blur-sm dark:border-red-400/30 dark:text-red-200">
-              <span>{error}</span>
+            <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 backdrop-blur-sm dark:border-red-400/30 dark:text-red-200">
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <div>{error}</div>
+                <ErrorExplainerButton
+                  errorText={error}
+                  onNavigate={(target) => {
+                    if (
+                      target === "overview" ||
+                      target === "projects" ||
+                      target === "databases" ||
+                      target === "processes" ||
+                      target === "domains" ||
+                      target === "runtimes" ||
+                      target === "doctor" ||
+                      target === "logs" ||
+                      target === "settings"
+                    ) {
+                      setSection(target);
+                    }
+                  }}
+                />
+              </div>
               <button
                 type="button"
                 onClick={() => setError(null)}
@@ -886,6 +1121,37 @@ export default function App() {
               >
                 Dismiss
               </button>
+            </div>
+          )}
+
+          {updateReport && updateReport.items.some((i) => i.update_available) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-900 dark:text-sky-200">
+              <span>
+                <strong>Update available</strong> (never auto-installed):{" "}
+                {updateReport.items
+                  .filter((i) => i.update_available)
+                  .map((i) => `${i.kind.toUpperCase()} ${i.installed_version} → ${i.latest_version}`)
+                  .join(" · ")}
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRuntimeTab("quick");
+                    setSection("runtimes");
+                  }}
+                  className="ld-btn px-2 py-0.5 text-[11px]"
+                >
+                  Open Runtimes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateReport(null)}
+                  className="text-[11px] hover:underline cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -902,7 +1168,7 @@ export default function App() {
             </div>
           )}
 
-          {section === "overview" && (
+          {section === "doctor" && (
             <PageBanner
               icon={<Activity className="h-5 w-5" />}
               iconGradient="from-emerald-500 to-teal-600"
@@ -966,7 +1232,7 @@ export default function App() {
             />
           )}
 
-          {section === "home" && (
+          {section === "overview" && (
             <HomeDashboard
               bridgeAvailable={bridgeAvailable}
               doctor={doctor}
@@ -1068,11 +1334,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setWizardError(null);
-                    setWizardStep(2);
-                    setWizardOpen(true);
-                  }}
+                  onClick={() => openWizardAt(2)}
                   className="rounded bg-red-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-800"
                 >
                   Locate / Choose Data Root
@@ -1081,307 +1343,45 @@ export default function App() {
             </div>
           )}
 
-          {section === "overview" && doctor && (
-            <>
-              {onboardingStatus && (
-                <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
-                    <span className="text-xs font-semibold">Setup, Helper & Runtime Readiness</span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setSection("runtimes")}
-                        className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
-                      >
-                        Manage Runtimes
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setWizardError(null);
-                          setWizardStep(1);
-                          setWizardOpen(true);
-                        }}
-                        className="rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
-                      >
-                        Setup Wizard…
-                      </button>
-                    </div>
-                  </div>
-                  <div className="space-y-2 p-3 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <span className="font-medium">Elevated Helper</span>
-                        <span className="ml-2 text-[11px] text-slate-500">
-                          {onboardingStatus.helper.message}
-                        </span>
-                      </div>
-                      <HelperStatusBadge status={onboardingStatus.helper} />
-                    </div>
-                    {onboardingStatus.helper.remediation && (
-                      <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                        {onboardingStatus.helper.remediation}
-                      </p>
-                    )}
-                    <div className="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-2 lg:grid-cols-4">
-                      {onboardingStatus.runtimes.map((rt) => (
-                        <div
-                          key={rt.kind}
-                          className="rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800"
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="truncate text-[11px] font-medium">{rt.label}</span>
-                            <RuntimeReadinessBadge state={rt.state} />
-                          </div>
-                          <div className="mt-0.5 truncate text-[10px] text-slate-500">
-                            {rt.active_label ??
-                              (rt.incomplete_count > 0
-                                ? `${rt.incomplete_count} incomplete`
-                                : rt.external_count > 0
-                                  ? `${rt.external_count} external (read-only)`
-                                  : "Not imported")}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Data Root marker (<code>.localdev-root.json</code>):{" "}
-                      {onboardingStatus.data_root_inspection.marker_error ? (
-                        <span className="text-red-700 dark:text-red-300">
-                          {onboardingStatus.data_root_inspection.marker_error}
-                        </span>
-                      ) : onboardingStatus.data_root_inspection.marker ? (
-                        <span className="font-mono">
-                          present ({onboardingStatus.data_root_inspection.marker.root_id.slice(0, 8)}…)
-                        </span>
-                      ) : (
-                        <span>not created yet</span>
-                      )}
-                    </div>
-                  </div>
-                </section>
-              )}
-
-              {/* Compact Managed Stack Orchestrator Card */}
-              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
-                  <span className="text-xs font-semibold">Managed Stack Status</span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      disabled={loading || !bridgeAvailable}
-                      onClick={() => {
-                        setLoading(true);
-                        setError(null);
-                        void startStackAll()
-                          .then((rep) => {
-                            setLastStackReport(rep);
-                            if (rep.succeeded) setNotice(rep.message);
-                            else setError(rep.message);
-                            return refreshAll();
-                          })
-                          .catch((e) => setError(formatError(e)))
-                          .finally(() => setLoading(false));
-                      }}
-                      className="inline-flex items-center gap-1 rounded border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
-                    >
-                      <Play className="h-3 w-3" /> Start All
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loading || !bridgeAvailable}
-                      onClick={() => {
-                        setLoading(true);
-                        setError(null);
-                        void stopStackAll()
-                          .then((rep) => {
-                            setLastStackReport(rep);
-                            if (rep.succeeded) setNotice(rep.message);
-                            else setError(rep.message);
-                            return refreshAll();
-                          })
-                          .catch((e) => setError(formatError(e)))
-                          .finally(() => setLoading(false));
-                      }}
-                      className="inline-flex items-center gap-1 rounded border border-red-300 bg-red-50 px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-950/60 dark:text-red-300"
-                    >
-                      <Square className="h-3 w-3" /> Stop All
-                    </button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 gap-2 p-3 text-xs sm:grid-cols-2">
-                  <div className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800">
-                    <div>
-                      <div className="font-medium">MySQL</div>
-                      <div className="text-[10px] text-slate-500">
-                        {stackStatus?.mysql_instance_id ?? "No initialized instance"}
-                        {stackStatus?.mysql_port ? ` · :${stackStatus.mysql_port}` : ""}
-                        {stackStatus?.mysql_pid ? ` · PID ${stackStatus.mysql_pid}` : ""}
-                      </div>
-                    </div>
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
-                      {stackStatus?.mysql_state ?? "NotStarted"}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between rounded border border-slate-200 px-2.5 py-1.5 dark:border-slate-800">
-                    <div>
-                      <div className="font-medium">Apache HTTP Server</div>
-                      <div className="text-[10px] text-slate-500">
-                        {stackStatus?.apache_port ? `:${stackStatus.apache_port}` : "Unconfigured"}
-                        {stackStatus?.apache_pid ? ` · PID ${stackStatus.apache_pid}` : ""}
-                      </div>
-                    </div>
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
-                      {stackStatus?.apache_state ?? "NotStarted"}
-                    </span>
-                  </div>
-                </div>
-                {lastStackReport && (
-                  <div className="border-t border-slate-200 bg-slate-50 px-3 py-2 text-[10px] dark:border-slate-800 dark:bg-slate-950">
-                    <div className="font-semibold">{lastStackReport.message}</div>
-                    <div className="mt-1 space-y-0.5 font-mono">
-                      {lastStackReport.steps.map((s) => (
-                        <div key={s.step}>
-                          [{s.succeeded ? "OK" : "FAIL"}] {s.step}: {s.detail}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </section>
-
-              {/* Non-loopback warning */}
-              {!doctor.is_loopback_bind && (
-                <div className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>
-                    Services are not bound strictly to loopback (127.0.0.1). Exposing dev services on a LAN or public Wi-Fi increases security risk.
-                  </span>
-                </div>
-              )}
-
-              {/* Port Conflicts */}
-              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <div className="border-b border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-800">
-                  Service Port Checks (Non-Destructive)
-                </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {doctor.port_conflicts.map((conflict) => (
-                    <div key={conflict.service} className="px-3 py-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium capitalize">{conflict.service}</span>
-                          <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] dark:bg-slate-800">
-                            port {conflict.configured_port}
-                          </code>
-                          {conflict.in_use ? (
-                            <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
-                              <AlertTriangle className="h-3 w-3" /> In use externally
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                              <CheckCircle2 className="h-3 w-3" /> Available
-                            </span>
-                          )}
-                        </div>
-                        {conflict.in_use && conflict.suggested_port && (
-                          <button
-                            type="button"
-                            onClick={() => requestPortChange(conflict)}
-                            className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
-                          >
-                            Use {conflict.suggested_port}…
-                          </button>
-                        )}
-                      </div>
-                      {conflict.in_use && (
-                        <div className="mt-1.5 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
-                          <p>{conflict.explanation}</p>
-                          {conflict.owners.map((owner) => (
-                            <div key={owner.pid} className="font-mono text-[10px] text-slate-500">
-                              PID {owner.pid}
-                              {owner.process_name ? ` · ${owner.process_name}` : ""}
-                              {owner.executable_path ? ` · ${owner.executable_path}` : ""}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              {/* Prerequisites */}
-              <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-                <div className="border-b border-slate-200 px-3 py-2 text-xs font-semibold dark:border-slate-800">
-                  Windows & Toolchain Prerequisites
-                </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {doctor.prerequisites.map((check) => (
-                    <div key={check.id} className="px-3 py-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium">{check.label}</span>
-                          {check.detected_version && (
-                            <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                              {check.detected_version}
-                            </code>
-                          )}
-                        </div>
-                        <StatusBadge state={check.state} />
-                      </div>
-                      <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-                        {check.detail}
-                      </p>
-                      {check.instructions && (
-                        <p className="mt-1 text-[11px] text-slate-700 dark:text-slate-300">
-                          {check.instructions}
-                        </p>
-                      )}
-                      {check.official_url && (
-                        <button
-                          type="button"
-                          onClick={() => requestOpenUrl(check.label, check.official_url!)}
-                          className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-400"
-                        >
-                          <ExternalLink className="h-3 w-3" /> Open official Microsoft page
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              {/* Storage Separation Summary */}
-              <section className="rounded border border-slate-200 bg-white px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900">
-                <div className="mb-1.5 font-semibold">Storage Separation</div>
-                <dl className="grid grid-cols-[120px_1fr] gap-y-1 text-[11px]">
-                  <dt className="text-slate-500">Data Root</dt>
-                  <dd className="font-mono">{doctor.data_root}</dd>
-                  <dt className="text-slate-500">App Metadata</dt>
-                  <dd className="font-mono">{doctor.metadata_dir}</dd>
-                  <dt className="text-slate-500">App Logs</dt>
-                  <dd className="font-mono">{doctor.app_logs_dir}</dd>
-                </dl>
-                {(doctor.path_warnings.has_spaces ||
-                  doctor.path_warnings.in_program_files ||
-                  doctor.path_warnings.exceeds_recommended_length) && (
-                  <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
-                    Warning: Data root contains spaces, exceeds 64 chars, or is under Program Files. Prefer a short path like C:\LocalDev.
-                  </p>
-                )}
-              </section>
-            </>
-          )}
-
-          {section === "overview" && !doctor && (
-            <div className="glass-card rounded-2xl p-6 text-center text-xs text-slate-600 dark:text-slate-300">
-              <Activity className="mx-auto mb-2 h-6 w-6 text-emerald-500 dark:text-cyan-400" />
-              <div className="font-semibold text-slate-900 dark:text-white">System Doctor Ready</div>
-              <p className="mt-1 text-slate-500 dark:text-slate-400">
-                Launch inside the LocalDev Studio desktop app to inspect Windows prerequisites, ports, and helper status.
-              </p>
-            </div>
+          {section === "doctor" && (
+            <DoctorView
+              bridgeAvailable={bridgeAvailable}
+              loading={loading}
+              doctor={doctor}
+              onboardingStatus={onboardingStatus}
+              stackStatus={stackStatus}
+              lastStackReport={lastStackReport}
+              onManageRuntimes={() => setSection("runtimes")}
+              onOpenWizard={() => openWizardAt(1)}
+              onStartAll={() => {
+                setLoading(true);
+                setError(null);
+                void startStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onStopAll={() => {
+                setLoading(true);
+                setError(null);
+                void stopStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestPortChange={requestPortChange}
+              onOpenOfficialUrl={requestOpenUrl}
+            />
           )}
 
           {section === "projects" && (
@@ -1627,6 +1627,17 @@ export default function App() {
                       setNotice(
                         `Imported CA bundle (${res.certificate_count} cert(s), ${res.verification_status}).`,
                       );
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onApplyPreset={(runtimeId, preset) => {
+                  setLoading(true);
+                  setError(null);
+                  void updateManagedPhpIni(runtimeId, preset.directives, [])
+                    .then(() => {
+                      setNotice(`Applied '${preset.label}' preset to ${runtimeId} (backup saved).`);
                       return refreshAll();
                     })
                     .catch((e) => setError(formatError(e)))
@@ -2350,229 +2361,74 @@ export default function App() {
           )}
 
           {section === "processes" && (
-            <ProcessDiagnosticsPanel
-              processes={processes}
-              selected={selectedProcess}
-              onSelect={(id) => {
-                void getProcessDiagnostics(id)
-                  .then(setSelectedProcess)
-                  .catch((e) => setError(formatError(e)));
-              }}
-              onStart={(id) => {
-                void startProcess(id)
-                  .then(() => refreshAll())
-                  .catch((e) => setError(formatError(e)));
-              }}
-              onStop={(id) => {
-                void stopProcess(id)
-                  .then(() => refreshAll())
-                  .catch((e) => setError(formatError(e)));
-              }}
-              onRestart={(id) => {
-                void restartProcess(id)
-                  .then(() => refreshAll())
-                  .catch((e) => setError(formatError(e)));
-              }}
-              onClearOutput={(id) => {
-                void clearProcessOutput(id)
-                  .then(() => getProcessDiagnostics(id))
-                  .then(setSelectedProcess)
-                  .catch((e) => setError(formatError(e)));
+            <div className="space-y-4">
+              <ProcessDiagnosticsPanel
+                processes={processes}
+                selected={selectedProcess}
+                onSelect={(id) => {
+                  void getProcessDiagnostics(id)
+                    .then(setSelectedProcess)
+                    .catch((e) => setError(formatError(e)));
+                }}
+                onStart={(id) => {
+                  void startProcess(id)
+                    .then(() => refreshAll())
+                    .catch((e) => setError(formatError(e)));
+                }}
+                onStop={(id) => {
+                  void stopProcess(id)
+                    .then(() => refreshAll())
+                    .catch((e) => setError(formatError(e)));
+                }}
+                onRestart={(id) => {
+                  void restartProcess(id)
+                    .then(() => refreshAll())
+                    .catch((e) => setError(formatError(e)));
+                }}
+                onClearOutput={(id) => {
+                  void clearProcessOutput(id)
+                    .then(() => getProcessDiagnostics(id))
+                    .then(setSelectedProcess)
+                    .catch((e) => setError(formatError(e)));
+                }}
+              />
+              <MailCatcherPanel />
+            </div>
+          )}
+
+          {section === "logs" && (
+            <LogsView
+              logs={logs}
+              apacheLogs={apacheLogs}
+              mysqlLogs={mysqlLogs}
+              onNavigate={(target) => {
+                if (
+                  target === "overview" ||
+                  target === "projects" ||
+                  target === "databases" ||
+                  target === "processes" ||
+                  target === "domains" ||
+                  target === "runtimes" ||
+                  target === "doctor" ||
+                  target === "logs" ||
+                  target === "settings"
+                ) {
+                  setSection(target);
+                }
               }}
             />
           )}
 
-          {section === "logs" && (
-            <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-              <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2 text-xs dark:border-slate-800">
-                <span className="font-semibold">Latest Application Log</span>
-                {logs?.file_path && (
-                  <span className="font-mono text-[10px] text-slate-500">{logs.file_path}</span>
-                )}
-              </div>
-              <pre className="max-h-[70vh] overflow-auto bg-slate-950 p-3 font-mono text-[11px] leading-relaxed text-slate-200">
-                {logs && logs.lines.length > 0
-                  ? logs.lines.join("\n")
-                  : "No log lines recorded yet."}
-              </pre>
-            </section>
-          )}
-
           {section === "settings" && (
-            <div className="max-w-xl space-y-4">
-              <div className="glass-card rounded-2xl p-5 text-xs">
-                <div className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">
-                  Appearance (Day / Night Mode)
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(
-                    [
-                      { id: "light", label: "Day Mode", desc: "macOS Light", icon: <Sun className="h-4 w-4 text-amber-500" /> },
-                      { id: "dark", label: "Night Mode", desc: "Cosmic Dark", icon: <Moon className="h-4 w-4 text-indigo-400" /> },
-                      { id: "system", label: "Auto System", desc: "Follow OS", icon: <SettingsIcon className="h-4 w-4 text-slate-400" /> },
-                    ] as const
-                  ).map((opt) => {
-                    const selected = themeMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setThemeMode(opt.id)}
-                        className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition cursor-pointer ${
-                          selected
-                            ? "border-blue-500/60 bg-blue-500/10 text-slate-900 shadow-sm dark:border-cyan-400/50 dark:bg-cyan-500/15 dark:text-white"
-                            : "border-slate-900/10 bg-white/60 text-slate-700 hover:border-slate-900/20 dark:border-white/10 dark:bg-slate-900/40 dark:text-slate-300 dark:hover:border-white/20"
-                        }`}
-                      >
-                        {opt.icon}
-                        <span className="font-semibold">{opt.label}</span>
-                        <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                          {opt.desc}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="glass-card rounded-2xl p-5 text-xs">
-                <div className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">
-                  Profile
-                </div>
-                <label className="mb-1.5 block font-medium text-slate-700 dark:text-slate-300" htmlFor="display_name">
-                  Greeting Name
-                </label>
-                <input
-                  id="display_name"
-                  type="text"
-                  value={userName}
-                  onChange={(e) => {
-                    setUserName(e.target.value);
-                    try {
-                      localStorage.setItem("localdev.displayName", e.target.value || "Developer");
-                    } catch {
-                      /* ignore storage errors */
-                    }
-                  }}
-                  placeholder="Your name"
-                  className="w-full rounded-xl border px-3 py-2 text-xs"
-                />
-                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  Shown on the Home greeting banner and sidebar profile.
-                </p>
-              </div>
-              {!draftSettings && (
-                <div className="glass-card rounded-2xl p-4 text-xs text-slate-500 dark:text-slate-400">
-                  Runtime path and port settings are available when running inside the LocalDev Studio desktop shell.
-                </div>
-              )}
-            </div>
-          )}
-
-          {section === "settings" && draftSettings && (
-            <form
-              onSubmit={(e) => void handleSaveSettings(e)}
-              className="max-w-lg space-y-3 rounded border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900"
-            >
-              <div>
-                <label className="mb-1 block font-medium" htmlFor="data_root">
-                  User Data Root (never deleted on uninstall)
-                </label>
-                <input
-                  id="data_root"
-                  type="text"
-                  value={draftSettings.data_root}
-                  onChange={(e) =>
-                    setDraftSettings({ ...draftSettings, data_root: e.target.value })
-                  }
-                  className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="mb-1 block font-medium" htmlFor="bind_address">
-                    Bind Address
-                  </label>
-                  <input
-                    id="bind_address"
-                    type="text"
-                    value={draftSettings.bind_address}
-                    onChange={(e) =>
-                      setDraftSettings({ ...draftSettings, bind_address: e.target.value })
-                    }
-                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium" htmlFor="apache_port">
-                    Apache Port
-                  </label>
-                  <input
-                    id="apache_port"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={draftSettings.apache_port}
-                    onChange={(e) =>
-                      setDraftSettings({
-                        ...draftSettings,
-                        apache_port: Number(e.target.value),
-                      })
-                    }
-                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium" htmlFor="mysql_port">
-                    MySQL Port
-                  </label>
-                  <input
-                    id="mysql_port"
-                    type="number"
-                    min={1}
-                    max={65535}
-                    value={draftSettings.mysql_port}
-                    onChange={(e) =>
-                      setDraftSettings({
-                        ...draftSettings,
-                        mysql_port: Number(e.target.value),
-                      })
-                    }
-                    className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block font-medium" htmlFor="mysql_timeout">
-                  MySQL Graceful Shutdown Timeout (seconds)
-                </label>
-                <input
-                  id="mysql_timeout"
-                  type="number"
-                  min={10}
-                  max={300}
-                  value={draftSettings.graceful_mysql_timeout_secs}
-                  onChange={(e) =>
-                    setDraftSettings({
-                      ...draftSettings,
-                      graceful_mysql_timeout_secs: Number(e.target.value),
-                    })
-                  }
-                  className="w-32 rounded border border-slate-300 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </div>
-
-              <div className="pt-1">
-                <button
-                  type="submit"
-                  className="btn-gradient-primary rounded-xl px-4 py-2 text-xs font-semibold text-white cursor-pointer"
-                >
-                  Save Settings
-                </button>
-              </div>
-            </form>
+            <SettingsView
+              themeMode={themeMode}
+              onChangeTheme={setThemeMode}
+              userName={userName}
+              onChangeUserName={setUserName}
+              draftSettings={draftSettings}
+              onChangeDraft={setDraftSettings}
+              onSaveSettings={(e) => void handleSaveSettings(e)}
+            />
           )}
         </div>
       </main>
@@ -2585,6 +2441,27 @@ export default function App() {
           busy={wizardBusy}
           error={wizardError}
           canClose={!onboardingStatus.needs_onboarding}
+          bundledProgress={bundledProgress}
+          bundledError={bundledError}
+          onRetryBundled={() => {
+            setBundledProgress([]);
+            setWizardBusy(true);
+            void retryBundledProvision()
+              .then((rep) => {
+                if (rep.errors.length === 0) {
+                  setBundledError(null);
+                  setNotice("Bundled runtimes verified.");
+                }
+                return refreshAll();
+              })
+              .catch((e) => setWizardError(formatError(e)))
+              .finally(() => setWizardBusy(false));
+          }}
+          onCreateFirstSqliteProject={() => {
+            setWizardOpen(false);
+            setAutoOpenCreateKey((k) => k + 1);
+            setSection("projects");
+          }}
           onInspectPath={inspectDataRoot}
           onPickFolder={async () => {
             if (!ensureBridge()) return null;
@@ -2630,6 +2507,108 @@ export default function App() {
           setError(null);
           void action.run().catch((e) => setError(formatError(e)));
         }}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        items={(() => {
+          const list: CommandPaletteItem[] = [
+            ...navItems.map((n) => ({
+              id: `nav-${n.id}`,
+              label: n.label,
+              group: "Page",
+              run: () => (n.onClick ? n.onClick() : setSection(n.id)),
+            })),
+            ...homeProjects.map((p) => ({
+              id: `proj-${p.id}`,
+              label: `Project: ${p.name}`,
+              group: "Project",
+              hint: p.domain ?? "SQLite/Local",
+              run: () => {
+                setInitialProjectId(p.id);
+                setSection("projects");
+              },
+            })),
+            {
+              id: "act-start-all",
+              label: "Start Stack (MySQL → Apache)",
+              group: "Action",
+              run: () => {
+                if (!ensureBridge()) return;
+                void startStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)));
+              },
+            },
+            {
+              id: "act-stop-all",
+              label: "Stop Stack Gracefully",
+              group: "Action",
+              run: () => {
+                if (!ensureBridge()) return;
+                void stopStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)));
+              },
+            },
+            {
+              id: "act-pma",
+              label: "Open phpMyAdmin in Chrome",
+              group: "Action",
+              run: () => {
+                if (!ensureBridge()) return;
+                void openPhpMyAdminInChrome()
+                  .then((st) => {
+                    setPhpMyAdminStatus(st);
+                    setNotice(st.url ? `phpMyAdmin opened at ${st.url}.` : "phpMyAdmin launched.");
+                  })
+                  .catch((e) => setError(formatError(e)));
+              },
+            },
+            {
+              id: "act-doctor",
+              label: "Run System Doctor Checks",
+              group: "Action",
+              run: () => {
+                setSection("doctor");
+                void refreshAll("doctor");
+              },
+            },
+            {
+              id: "act-check-updates",
+              label: "Check for Runtime Updates (Read-Only)",
+              group: "Action",
+              run: () => {
+                if (!ensureBridge()) return;
+                setCheckingUpdates(true);
+                void checkRuntimeUpdates()
+                  .then((rep) => {
+                    setUpdateReport(rep);
+                    const avail = rep.items.filter((i) => i.update_available).length;
+                    setNotice(
+                      avail > 0
+                        ? `${avail} runtime update(s) available (manual upgrade only).`
+                        : "Checked official feeds: no newer patch versions needed.",
+                    );
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setCheckingUpdates(false));
+              },
+            },
+          ];
+          return list;
+        })()}
       />
 
       {terminalProject && (

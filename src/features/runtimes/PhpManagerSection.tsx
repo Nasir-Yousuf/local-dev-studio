@@ -2,12 +2,57 @@ import { useState } from "react";
 import { AlertTriangle, CheckCircle2, Lock, ShieldCheck, Terminal, XCircle } from "lucide-react";
 import type { CaBundleInfo, ExtensionToggle, PhpInspection, PhpOverview } from "../../types/ipc";
 
+export interface PhpIniPreset {
+  id: string;
+  label: string;
+  description: string;
+  directives: Record<string, string>;
+}
+
+export const PHP_INI_PRESETS: PhpIniPreset[] = [
+  {
+    id: "laravel_standard",
+    label: "Laravel Standard",
+    description: "memory_limit 256M, upload 16M, max_execution_time 60s",
+    directives: {
+      memory_limit: "256M",
+      upload_max_filesize: "16M",
+      post_max_size: "24M",
+      max_execution_time: "60",
+      display_errors: "On",
+    },
+  },
+  {
+    id: "high_upload",
+    label: "High Upload (64M/128M)",
+    description: "memory_limit 512M, upload 64M, post 128M, timeout 180s",
+    directives: {
+      memory_limit: "512M",
+      upload_max_filesize: "64M",
+      post_max_size: "128M",
+      max_execution_time: "180",
+    },
+  },
+  {
+    id: "debug",
+    label: "Debug / Xdebug",
+    description: "memory_limit 512M, error_reporting E_ALL, timeout 300s",
+    directives: {
+      memory_limit: "512M",
+      display_errors: "On",
+      error_reporting: "E_ALL",
+      max_execution_time: "300",
+    },
+  },
+];
+
 interface PhpManagerSectionProps {
   overview: PhpOverview | null;
   caBundle?: CaBundleInfo | null;
   busy: boolean;
   onSetActive: (runtimeId: string | null) => void;
   onToggleExtension: (runtimeId: string, toggle: ExtensionToggle) => void;
+  onApplyPreset?: (runtimeId: string, preset: PhpIniPreset) => void;
   onImportCaBundle?: (sourcePath: string, expectedSha256: string | null) => void;
   onWireCaBundle?: (runtimeId: string) => void;
 }
@@ -164,6 +209,7 @@ export function PhpManagerSection({
   busy,
   onSetActive,
   onToggleExtension,
+  onApplyPreset,
   onImportCaBundle,
   onWireCaBundle,
 }: PhpManagerSectionProps) {
@@ -252,6 +298,28 @@ export function PhpManagerSection({
                 Wire to Active PHP
               </button>
             )}
+          </div>
+        </div>
+      )}
+
+      {onApplyPreset && activeId && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-sky-50/60 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-sky-950/20">
+          <span className="font-medium text-slate-700 dark:text-slate-200">
+            php.ini Presets (managed backup + validation):
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {PHP_INI_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={busy}
+                title={preset.description}
+                onClick={() => onApplyPreset(activeId, preset)}
+                className="ld-btn px-2 py-0.5 text-[10.5px]"
+              >
+                {preset.label}
+              </button>
+            ))}
           </div>
         </div>
       )}

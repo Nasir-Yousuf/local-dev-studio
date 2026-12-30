@@ -41,6 +41,10 @@ pub struct ProjectServerLogsResult {
     pub project_id: String,
     pub running: bool,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub entries: Vec<localdev_process::SequencedLogLine>,
+    #[serde(default)]
+    pub last_seq: u64,
 }
 
 fn clean_path_str(p: &Path) -> String {
@@ -122,14 +126,13 @@ pub async fn get_project_server_logs(
     let proc_id = dev_server_process_id(project_id);
     match manager.diagnostics(&proc_id).await {
         Ok(diag) => {
-            let mut lines = diag.stdout_lines;
-            for err_line in diag.stderr_lines {
-                lines.push(err_line);
+            let mut entries = diag.log_entries;
+            if entries.len() > MAX_LINES {
+                let start = entries.len() - MAX_LINES;
+                entries = entries.split_off(start);
             }
-            if lines.len() > MAX_LINES {
-                let start = lines.len() - MAX_LINES;
-                lines = lines.split_off(start);
-            }
+            let last_seq = diag.last_log_seq;
+            let lines = entries.iter().map(|e| e.text.clone()).collect();
             let running = matches!(
                 diag.summary.state,
                 localdev_process::ProcessState::Starting
@@ -141,12 +144,16 @@ pub async fn get_project_server_logs(
                 project_id: project_id.to_string(),
                 running,
                 lines,
+                entries,
+                last_seq,
             }
         }
         Err(_) => ProjectServerLogsResult {
             project_id: project_id.to_string(),
             running: false,
             lines: Vec::new(),
+            entries: Vec::new(),
+            last_seq: 0,
         },
     }
 }

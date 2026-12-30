@@ -1,7 +1,5 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle,
-  CheckCircle2,
   ExternalLink,
   FolderGit2,
   FolderOpen,
@@ -12,7 +10,6 @@ import {
   Square,
   Terminal,
   Upload,
-  XCircle,
 } from "lucide-react";
 import type { TaskSnapshot } from "../../types/ipc";
 import type {
@@ -26,13 +23,13 @@ import type {
   LaravelLogTailResult,
   ProjectDetailView as ProjectDetailData,
   ProjectDiscoveryReport,
-  ProjectHealthStatus,
   ProjectRegisterRequest,
   ProjectServerStatus,
   ProjectSummaryView,
 } from "../../types/projects";
 import { ProjectCreateWizard, type WizardSubmitPayload } from "./ProjectCreateWizard";
 import { ProjectDetailView } from "./ProjectDetailView";
+import { ProjectHealthStrip } from "./ProjectHealthStrip";
 import { ProjectImportModal } from "./ProjectImportModal";
 import { TaskDrawer } from "./TaskDrawer";
 
@@ -74,7 +71,7 @@ interface ProjectsPanelProps {
   onToggleEnabled: (id: string, enabled: boolean) => void;
   onPreviewDb: (id: string, instId: string, dbName: string, dbUser: string) => void;
   onApplyDb: (id: string, preview: DbProvisionPreview, updateEnv: boolean) => void;
-  onRunArtisan: (id: string, action: ArtisanAction) => void;
+  onRunArtisan: (id: string, action: ArtisanAction, snapshotBeforeRun?: boolean) => void;
   onGoToRuntimes?: () => void;
   onInstallCoreBundle?: () => Promise<void>;
   onPreviewKeyGenerate: (id: string) => void;
@@ -86,28 +83,6 @@ interface ProjectsPanelProps {
   onUnregister: (id: string, removeVhost: boolean, removeCred: boolean) => void;
   onRefreshTasks: () => void;
   onCancelTask: (taskId: string) => void;
-}
-
-function HealthBadge({ status }: { status: ProjectHealthStatus }) {
-  if (status === "healthy") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
-        <CheckCircle2 className="h-2.5 w-2.5" /> Healthy
-      </span>
-    );
-  }
-  if (status === "unknown" || status === "missing_app_key" || status === "missing_env") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
-        <AlertTriangle className="h-2.5 w-2.5" /> {status.replace(/_/g, " ")}
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 dark:text-rose-400">
-      <XCircle className="h-2.5 w-2.5" /> {status.replace(/_/g, " ")}
-    </span>
-  );
 }
 
 export function ProjectsPanel(props: ProjectsPanelProps) {
@@ -194,7 +169,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
                 className="w-full rounded-md border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] py-1.5 pl-8 pr-10 text-[12px]"
               />
               <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
-                ⌘K
+                Ctrl+K
               </span>
             </div>
             <div className="flex items-center justify-between gap-2">
@@ -254,7 +229,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
                         {urlText}
                       </div>
                       <div className="pt-0.5">
-                        <HealthBadge status={p.health_status} />
+                        <ProjectHealthStrip project={p} compact />
                       </div>
                     </div>
                     <div className="flex shrink-0 flex-col items-end gap-1 pt-0.5">

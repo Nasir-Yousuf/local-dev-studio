@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
@@ -8,6 +9,7 @@ import {
   Copy,
   Database,
   ExternalLink,
+  FileCode2,
   Folder,
   FolderOpen,
   Globe,
@@ -20,11 +22,29 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
+import { EditorPickerButton } from "../../components/EditorPickerButton";
+import { hasTauriBridge, tauriInvoke } from "../../api/client";
+import {
+  applyProjectEnvSync,
+  getProjectEnvDbSyncStatus,
+  previewProjectEnvSync,
+} from "../../api/projects";
+import {
+  applyProjectManifest,
+  detectProjectManifest,
+  generateProjectShellScript,
+  importProjectManifestFile,
+  parseProjectManifestText,
+  type ManifestApplyReport,
+  type ShellIntegrationResult,
+  type TeamEnvManifest,
+} from "../../api/tools";
 import type {
   ArtisanAction,
   ArtisanExecutionResult,
   DbProvisionPreview,
   EnvApplyResult,
+  EnvDbSyncStatus,
   EnvDiffPreview,
   EnvEdit,
   EnvView,
@@ -33,6 +53,7 @@ import type {
   ProjectServerStatus,
 } from "../../types/projects";
 import { ProjectEnvEditor } from "./ProjectEnvEditor";
+import { ProjectHealthStrip } from "./ProjectHealthStrip";
 import { ProjectTerminalPanel } from "./ProjectTerminalPanel";
 
 type DetailTab = "overview" | "runtime" | "domain" | "database" | "artisan" | "env" | "logs";
@@ -64,7 +85,7 @@ interface ProjectDetailViewProps {
   onToggleEnabled: (id: string, enabled: boolean) => void;
   onPreviewDb: (id: string, instId: string, dbName: string, dbUser: string) => void;
   onApplyDb: (id: string, preview: DbProvisionPreview, updateEnv: boolean) => void;
-  onRunArtisan: (id: string, action: ArtisanAction) => void;
+  onRunArtisan: (id: string, action: ArtisanAction, snapshotBeforeRun?: boolean) => void;
   onPreviewKeyGenerate: (id: string) => void;
   onLoadEnv: (id: string, revealKeys: string[]) => void;
   onPreviewEnv: (id: string, edits: EnvEdit[]) => void;
@@ -131,12 +152,125 @@ export function ProjectDetailView({
   const [dbUserDraft, setDbUserDraft] = useState(summary.db_user ?? "");
   const [dbUpdateEnv, setDbUpdateEnv] = useState(true);
   const [confirmSeed, setConfirmSeed] = useState(false);
+  const [confirmDestructive, setConfirmDestructive] = useState(false);
+  const [autoSnapshot, setAutoSnapshot] = useState(true);
+  const [syncStatus, setSyncStatus] = useState<EnvDbSyncStatus | null>(null);
+  const [syncPreview, setSyncPreview] = useState<EnvDiffPreview | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+  const [shellResult, setShellResult] = useState<ShellIntegrationResult | null>(null);
+  const [manifestModalOpen, setManifestModalOpen] = useState(false);
+  const [manifestBusy, setManifestBusy] = useState(false);
+  const [manifestPath, setManifestPath] = useState<string | null>(null);
+  const [manifestCandidate, setManifestCandidate] = useState<TeamEnvManifest | null>(null);
+  const [manifestError, setManifestError] = useState<string | null>(null);
+  const [manifestPaste, setManifestPaste] = useState("");
+  const [manifestReport, setManifestReport] = useState<ManifestApplyReport | null>(null);
+
+  function extractErrMessage(err: unknown): string {
+    if (err && typeof err === "object" && "message" in err) {
+      return String((err as { message: unknown }).message);
+    }
+    return String(err);
+  }
+
+  function openManifestModal() {
+    setManifestModalOpen(true);
+    setManifestError(null);
+    setManifestReport(null);
+    setManifestCandidate(null);
+    setManifestPath(null);
+    if (!hasTauriBridge()) return;
+    setManifestBusy(true);
+    void detectProjectManifest(summary.id)
+      .then((detected) => {
+        if (!detected) return;
+        setManifestPath(detected.path);
+        if (detected.manifest) setManifestCandidate(detected.manifest);
+        if (detected.error) setManifestError(detected.error);
+      })
+      .catch((e) => setManifestError(extractErrMessage(e)))
+      .finally(() => setManifestBusy(false));
+  }
+
+  function handlePickManifestFile() {
+    setManifestError(null);
+    setManifestReport(null);
+    void openDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Team Manifest", extensions: ["yml", "yaml", "json"] }],
+    })
+      .then((selected) => {
+        if (typeof selected !== "string" || !selected) return;
+        setManifestBusy(true);
+        setManifestPath(selected);
+        return importProjectManifestFile(selected)
+          .then((parsed) => {
+            setManifestCandidate(parsed);
+            setManifestError(null);
+          })
+          .catch((e) => {
+            setManifestCandidate(null);
+            setManifestError(extractErrMessage(e));
+          })
+          .finally(() => setManifestBusy(false));
+      })
+      .catch((e) => setManifestError(extractErrMessage(e)));
+  }
+
+  function handleValidateManifestText() {
+    setManifestBusy(true);
+    setManifestError(null);
+    setManifestReport(null);
+    void parseProjectManifestText(manifestPaste)
+      .then((parsed) => {
+        setManifestPath("(pasted content)");
+        setManifestCandidate(parsed);
+      })
+      .catch((e) => {
+        setManifestCandidate(null);
+        setManifestError(extractErrMessage(e));
+      })
+      .finally(() => setManifestBusy(false));
+  }
+
+  function handleApplyManifest() {
+    if (!manifestCandidate) return;
+    setManifestBusy(true);
+    setManifestError(null);
+    void applyProjectManifest(summary.id, manifestCandidate, true)
+      .then((rep) => {
+        setManifestReport(rep);
+        if (rep.assigned_php_runtime_id) {
+          setPhpDraft(rep.assigned_php_runtime_id);
+        }
+        setSyncMessage(
+          `Applied localdev.yml (${rep.applied_items.length} applied, ${rep.warnings.length} warning(s)).`,
+        );
+      })
+      .catch((e) => setManifestError(extractErrMessage(e)))
+      .finally(() => setManifestBusy(false));
+  }
+
+  useEffect(() => {
+    if (!hasTauriBridge()) return;
+    let active = true;
+    void getProjectEnvDbSyncStatus(detail.summary.id)
+      .then((s) => {
+        if (active) setSyncStatus(s);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [detail.summary.id, detail.summary.db_name, detail.summary.mysql_instance_id]);
   const [confirmKeyGen, setConfirmKeyGen] = useState(false);
   const [selectedLog, setSelectedLog] = useState(log_files[0]?.name ?? "laravel.log");
   const [copiedField, setCopiedField] = useState<"url" | "path" | null>(null);
 
   const tabs: { id: DetailTab; label: string }[] = [
     { id: "overview", label: "Overview" },
+    { id: "runtime", label: "Runtime" },
     { id: "env", label: ".env" },
     { id: "artisan", label: "Artisan" },
     { id: "logs", label: "Logs" },
@@ -190,15 +324,19 @@ export function ProjectDetailView({
               />
               {isRunning ? "Running" : "Stopped"}
             </span>
+            <ProjectHealthStrip project={summary} />
           </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onRequestUnregister(summary.id, summary.name)}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 cursor-pointer"
-          >
-            <Trash2 className="h-3 w-3" /> Remove
-          </button>
+          <div className="flex items-center gap-1.5">
+            <EditorPickerButton projectId={summary.id} />
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onRequestUnregister(summary.id, summary.name)}
+              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 cursor-pointer"
+            >
+              <Trash2 className="h-3 w-3" /> Remove
+            </button>
+          </div>
         </div>
 
         {/* Action Toolbar */}
@@ -384,7 +522,7 @@ export function ProjectDetailView({
       </div>
 
       {/* Segmented Pill Tabs (Image 2 style) */}
-      <div className="grid grid-cols-3 gap-1 rounded-lg border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] p-1 sm:grid-cols-6">
+      <div className="grid grid-cols-4 gap-1 rounded-lg border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] p-1 sm:grid-cols-7">
         {tabs.map((t) => (
           <button
             key={t.id}
@@ -496,7 +634,61 @@ export function ProjectDetailView({
               >
                 Save Runtime Selection
               </button>
+              <button
+                type="button"
+                disabled={busy || !summary.php_runtime_id}
+                onClick={() => {
+                  void generateProjectShellScript(summary.id)
+                    .then(setShellResult)
+                    .catch(() => {});
+                }}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Generate PHP Shell Script
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  const phpVer =
+                    summary.php_runtime_id?.replace(/^php-/, "").replace(/-nts$/i, "") || "8.4";
+                  void tauriInvoke<string>("project_export_manifest", {
+                    projectId: summary.id,
+                    phpVersion: phpVer,
+                    requiredExtensions: discovery.required_extensions ?? [],
+                    database: discovery.database.connection === "mysql" ? "mysql" : "sqlite",
+                  })
+                    .then((path) => setSyncMessage(`Exported team manifest: ${path}`))
+                    .catch(() => {});
+                }}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Export localdev.yml
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={openManifestModal}
+                className="ld-btn inline-flex items-center gap-1 px-2.5 py-1 text-[11px]"
+              >
+                <FileCode2 className="h-3 w-3" /> Import / Apply localdev.yml
+              </button>
             </div>
+            {syncMessage && (
+              <div className="rounded border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200">
+                {syncMessage}
+              </div>
+            )}
+            {shellResult && (
+              <div className="space-y-1.5 rounded border border-emerald-400/30 bg-emerald-500/10 p-2.5 text-[11px]">
+                <div className="font-semibold text-emerald-800 dark:text-emerald-200">
+                  Generated <code className="font-mono">{shellResult.script_path}</code> (global PATH untouched)
+                </div>
+                <pre className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
+                  {shellResult.vscode_profile_snippet}
+                </pre>
+              </div>
+            )}
           </div>
         )}
 
@@ -549,18 +741,48 @@ export function ProjectDetailView({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950">
               <div>
-                <div className="flex items-center gap-1.5 font-semibold">
+                <div className="flex flex-wrap items-center gap-1.5 font-semibold">
                   <Database className="h-3.5 w-3.5" />
                   Current Database:{" "}
                   <span className="uppercase">
                     {discovery.database.connection ?? "Not configured"}
                   </span>
+                  {syncStatus?.state === "matches" && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                      Matches .env
+                    </span>
+                  )}
+                  {syncStatus?.state === "out_of_sync" && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                      Out of sync ({syncStatus.mismatches.join(", ")})
+                    </span>
+                  )}
                 </div>
                 <div className="mt-0.5 font-mono text-[10px] text-slate-500">
                   {discovery.database.database ?? "No database configured in .env yet"}
                 </div>
+                {syncMessage && (
+                  <div className="mt-1 text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                    {syncMessage}
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                {syncStatus && syncStatus.state !== "unlinked" && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setSyncMessage(null);
+                      void previewProjectEnvSync(summary.id)
+                        .then(setSyncPreview)
+                        .catch((e) => setSyncMessage(String(e)));
+                    }}
+                    className="rounded border border-sky-300 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 cursor-pointer"
+                  >
+                    Sync DB → .env
+                  </button>
+                )}
                 {onConfigureSqlite && (
                   <button
                     type="button"
@@ -583,6 +805,46 @@ export function ProjectDetailView({
                 </button>
               </div>
             </div>
+
+            {syncPreview && (
+              <div className="space-y-2 rounded border border-sky-300 bg-sky-50 p-3 text-[11px] dark:border-sky-800 dark:bg-sky-950/40">
+                <div className="font-semibold">
+                  Review .env Database Sync ({syncPreview.changes.length} change(s))
+                </div>
+                <ul className="space-y-0.5 font-mono text-[10.5px]">
+                  {syncPreview.changes.map((c) => (
+                    <li key={c.key}>
+                      {c.kind}: <strong>{c.key}</strong> → {c.is_secret ? "[SECRET FROM CREDENTIAL MANAGER]" : c.after}
+                    </li>
+                  ))}
+                </ul>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || !syncPreview.has_changes}
+                    onClick={() => {
+                      void applyProjectEnvSync(summary.id, syncPreview.current_sha256, true)
+                        .then((res) => {
+                          setSyncPreview(null);
+                          setSyncMessage(`Synced ${res.applied_changes} .env key(s) with backup.`);
+                          return getProjectEnvDbSyncStatus(summary.id).then(setSyncStatus);
+                        })
+                        .catch((e) => setSyncMessage(String(e)));
+                    }}
+                    className="rounded bg-sky-700 px-3 py-1 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
+                  >
+                    Confirm &amp; Sync .env
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSyncPreview(null)}
+                    className="rounded border border-slate-300 px-2.5 py-1 text-[11px] dark:border-slate-700 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="text-[11px] text-slate-600 dark:text-slate-400">
               Or switch to a scoped <strong>MySQL 8.4</strong> database &amp; loopback user (backs
@@ -722,6 +984,46 @@ export function ProjectDetailView({
                 db:seed
               </button>
             </div>
+            <div className="flex flex-wrap items-center gap-2 border-t border-slate-200 pt-2 dark:border-slate-800">
+              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]">
+                <input
+                  type="checkbox"
+                  checked={autoSnapshot}
+                  onChange={(e) => setAutoSnapshot(e.target.checked)}
+                />
+                Auto-snapshot DB first (recommended)
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-rose-700 dark:text-rose-300">
+                <input
+                  type="checkbox"
+                  checked={confirmDestructive}
+                  onChange={(e) => setConfirmDestructive(e.target.checked)}
+                />
+                Unlock destructive actions
+              </label>
+              {(
+                [
+                  { label: "migrate:fresh", action: { action: "migrate_fresh", confirmed: true } as ArtisanAction },
+                  { label: "db:wipe", action: { action: "db_wipe", confirmed: true } as ArtisanAction },
+                  { label: "migrate:refresh", action: { action: "migrate_refresh", confirmed: true } as ArtisanAction },
+                  { label: "migrate:reset", action: { action: "migrate_reset", confirmed: true } as ArtisanAction },
+                ] as const
+              ).map((d) => (
+                <button
+                  key={d.label}
+                  type="button"
+                  disabled={busy || !confirmDestructive}
+                  onClick={() => {
+                    onRunArtisan(summary.id, d.action, autoSnapshot);
+                    setConfirmDestructive(false);
+                  }}
+                  className="rounded border border-rose-300 bg-rose-50 px-2 py-0.5 font-mono text-[10.5px] text-rose-800 disabled:opacity-40 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300 cursor-pointer"
+                  title={autoSnapshot ? "Saves a local snapshot before running" : "Snapshot disabled"}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
             {artisanResult && (
               <pre className="max-h-56 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-100">
                 {`$ php artisan ${artisanResult.action} (exit ${artisanResult.exit_code ?? "?"}, ${artisanResult.duration_ms}ms)\n`}
@@ -804,6 +1106,154 @@ export function ProjectDetailView({
           </div>
         )}
       </div>
+
+      {/* Team Environment Manifest Import / Apply Modal (F-18) */}
+      {manifestModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="manifest-import-title"
+        >
+          <div className="glass-card w-full max-w-2xl space-y-3 rounded-2xl border border-white/15 p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <h2 id="manifest-import-title" className="inline-flex items-center gap-1.5 text-sm font-semibold">
+                <FileCode2 className="h-4 w-4 text-sky-500" /> Import / Apply <code>localdev.yml</code>
+              </h2>
+              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                Strictly Declarative (No Scripts)
+              </span>
+            </div>
+
+            <p className="text-[11px] text-slate-600 dark:text-slate-300">
+              Validates team manifest files using the strict declarative Rust validator. Arbitrary
+              scripts, shell commands, YAML anchors/aliases, and non-<code>.test</code> domains are
+              always rejected.
+            </p>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={manifestBusy || !hasTauriBridge()}
+                onClick={() => openManifestModal()}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Detect in Project Root
+              </button>
+              <button
+                type="button"
+                disabled={manifestBusy || !hasTauriBridge()}
+                onClick={handlePickManifestFile}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Choose File…
+              </button>
+              {manifestPath && (
+                <code className="truncate font-mono text-[10px] text-slate-500">
+                  Source: {manifestPath}
+                </code>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="manifest-paste-input" className="block text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
+                Or paste YAML/JSON manifest content to validate
+              </label>
+              <textarea
+                id="manifest-paste-input"
+                rows={4}
+                value={manifestPaste}
+                onChange={(e) => setManifestPaste(e.target.value)}
+                placeholder={'schema: 1\nphp_version: "8.4"\ndatabase: sqlite\ndomain_suffix: ".test"\nrequired_extensions:\n  - mbstring'}
+                className="w-full rounded border border-slate-300 bg-white p-2 font-mono text-[10.5px] dark:border-slate-700 dark:bg-slate-950"
+              />
+              <button
+                type="button"
+                disabled={manifestBusy || !manifestPaste.trim() || !hasTauriBridge()}
+                onClick={handleValidateManifestText}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Validate Pasted Manifest
+              </button>
+            </div>
+
+            {manifestError && (
+              <div
+                role="alert"
+                className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
+              >
+                <strong>Validation failed:</strong> {manifestError}
+              </div>
+            )}
+
+            {manifestCandidate && (
+              <div className="space-y-2 rounded border border-sky-300 bg-sky-50/70 p-3 text-[11px] dark:border-sky-800 dark:bg-sky-950/30">
+                <div className="font-semibold">Preview Changes Checklist</div>
+                <div className="divide-y divide-sky-200/70 dark:divide-sky-900">
+                  <div className="grid grid-cols-[150px_1fr] gap-2 py-1">
+                    <span className="text-slate-500">php_version</span>
+                    <span>
+                      <code>{summary.php_runtime_id ?? "(unassigned)"}</code> →{" "}
+                      <strong>{manifestCandidate.php_version}</strong>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[150px_1fr] gap-2 py-1">
+                    <span className="text-slate-500">required_extensions</span>
+                    <span>
+                      {manifestCandidate.required_extensions.length > 0
+                        ? manifestCandidate.required_extensions.join(", ")
+                        : "(none)"}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[150px_1fr] gap-2 py-1">
+                    <span className="text-slate-500">database</span>
+                    <span>
+                      <code>{discovery.database.connection ?? "(not set)"}</code> →{" "}
+                      <strong>{manifestCandidate.database}</strong>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-[150px_1fr] gap-2 py-1">
+                    <span className="text-slate-500">domain_suffix</span>
+                    <code className="font-semibold">{manifestCandidate.domain_suffix}</code>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {manifestReport && (
+              <div className="space-y-1 rounded border border-emerald-300 bg-emerald-50 p-2.5 text-[11px] text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
+                <div className="font-semibold">Apply Summary</div>
+                {manifestReport.applied_items.map((item) => (
+                  <div key={item}>✓ {item}</div>
+                ))}
+                {manifestReport.warnings.map((w) => (
+                  <div key={w} className="text-amber-800 dark:text-amber-300">
+                    ⚠ {w}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setManifestModalOpen(false)}
+                className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={manifestBusy || !manifestCandidate || !hasTauriBridge()}
+                onClick={handleApplyManifest}
+                className="rounded bg-sky-700 px-3 py-1 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-50"
+              >
+                Confirm &amp; Apply
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

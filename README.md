@@ -12,7 +12,7 @@
 
 ## Overview
 
-**LocalDev Studio** is a Windows local development stack manager built with **Rust (Edition 2024)**, **Tauri 2.13**, **React 19**, **TypeScript**, **Vite 6**, and **Tailwind CSS 4**. It prioritizes data preservation, unelevated operation, honest readiness checks, and strict runtime isolation — without modifying your system `PATH` or bundling third-party server binaries.
+**LocalDev Studio** is a Windows local development stack manager built with **Rust (Edition 2024)**, **Tauri 2.13**, **React 19**, **TypeScript**, **Vite 6**, and **Tailwind CSS 4**. It prioritizes data preservation, unelevated operation, honest readiness checks, and strict runtime isolation — without modifying your system `PATH`. It uses a **hybrid runtime model**: permissive core tools (PHP NTS x64, Composer, and Mozilla `cacert.pem`) are staged and bundled, while GPLv2 MySQL 8.4 LTS and Apache Lounge stay unbundled via guided official import.
 
 ### Implemented Features
 - **First-Launch Onboarding & Data Root Discovery:** Guided 4-step setup wizard with native folder browsing, `.localdev-root.json` ownership/discovery marker, *Use existing Data Root & rescan*, and a blocking recovery banner when a configured Data Root is missing or unplugged (never silently recreates an empty folder).
@@ -26,7 +26,7 @@
 
 ### Out of Scope (v1.x)
 - Python, Node.js, MongoDB, PostgreSQL, Redis, Nginx/Caddy, Docker/WSL2
-- Bundling third-party runtime binaries (PHP, Apache, MySQL 8.4 LTS GPLv2, Composer)
+- Bundling GPLv2 MySQL 8.4 LTS or third-party Apache Lounge binaries (only permissive PHP NTS x64, Composer, and `cacert.pem` are pre-bundled)
 - Silent automatic runtime downloads or an in-app auto-updater
 
 ---
@@ -44,7 +44,7 @@ Application binaries, replaceable metadata, and user developer data are strictly
 
 | Root | Default Path | Ownership | Upgrade / Uninstall Behavior |
 | :--- | :--- | :--- | :--- |
-| **1. App Binaries** | `%LOCALAPPDATA%\LocalDev Studio\` | Installer (NSIS) | Replaced on upgrade; deleted on uninstall (`localdev-studio.exe`, `localdev-helper.exe`, `uninstall.exe`) |
+| **1. App Binaries** | `%LOCALAPPDATA%\Programs\LocalDev Studio\` | Installer (NSIS) | Replaced on upgrade; deleted on uninstall (`localdev-studio.exe`, `localdev-helper.exe`, `uninstall.exe`) |
 | **2. App Metadata** | `%LOCALAPPDATA%\LocalDevStudio\` | App (replaceable) | `metadata.sqlite` + pre-migration backups + WebView2 cache; preserved on default uninstall |
 | **3. User Data Root** | `C:\LocalDev\` *(user-selectable)* | **User (sacred)** | Contains `.localdev-root.json`, `runtimes\`, `data\mysql\`, `config\`, `www\`, `projects\`, `backups\`, `logs\`, `cache\`. **Never overwritten or deleted by upgrades or uninstalls.** |
 

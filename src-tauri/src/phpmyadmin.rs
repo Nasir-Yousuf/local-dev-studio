@@ -9,8 +9,8 @@ use localdev_process::{
     RestartPolicy, ShutdownStrategy,
 };
 use localdev_runtime::{
-    ExtractionLimits, MAX_PHPMYADMIN_DOWNLOAD_BYTES, download_verified_file,
-    extract_zip_securely, fetch_phpmyadmin_latest,
+    ExtractionLimits, MAX_PHPMYADMIN_DOWNLOAD_BYTES, download_verified_file, extract_zip_securely,
+    fetch_phpmyadmin_latest,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -40,14 +40,13 @@ pub fn phpmyadmin_root_dir(paths: &StoragePaths) -> PathBuf {
     paths.data_root().join("tools").join("phpmyadmin")
 }
 
-/// Finds the active `index.php` directory inside `<DataRoot>\tools\phpmyadmin`
+/// Finds the active `index.php` directory inside any base directory
 /// (supports both flat extraction and single nested `phpMyAdmin-x.y.z-all-languages/` folder).
-pub fn find_phpmyadmin_web_dir(paths: &StoragePaths) -> Option<PathBuf> {
-    let base = phpmyadmin_root_dir(paths);
+pub fn find_phpmyadmin_web_dir_in(base: &Path) -> Option<PathBuf> {
     if base.join("index.php").is_file() {
-        return Some(base);
+        return Some(base.to_path_buf());
     }
-    let entries = fs::read_dir(&base).ok()?;
+    let entries = fs::read_dir(base).ok()?;
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() && p.join("index.php").is_file() {
@@ -55,6 +54,11 @@ pub fn find_phpmyadmin_web_dir(paths: &StoragePaths) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Finds the active `index.php` directory inside `<DataRoot>\tools\phpmyadmin`.
+pub fn find_phpmyadmin_web_dir(paths: &StoragePaths) -> Option<PathBuf> {
+    find_phpmyadmin_web_dir_in(&phpmyadmin_root_dir(paths))
 }
 
 pub fn read_phpmyadmin_version(web_dir: &Path) -> Option<String> {
@@ -100,23 +104,77 @@ $cfg['SaveDir'] = '';
     )
 }
 
+/// Extracts an existing valid 32-character hexadecimal `blowfish_secret` from `config.inc.php`.
+pub fn extract_blowfish_secret(config_content: &str) -> Option<String> {
+    for line in config_content.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("$cfg['blowfish_secret']") else {
+            continue;
+        };
+        let Some((_, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        let rhs = rhs.trim().trim_end_matches(';').trim();
+        let secret = rhs
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .or_else(|| rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')))?;
+        if secret.len() == 32 && secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(secret.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn generate_blowfish_secret() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+/// Writes `config.inc.php` atomically inside the managed phpMyAdmin directory, reusing an
+/// existing valid 32-hex `blowfish_secret` when present so active browser cookies stay valid.
+pub fn ensure_phpmyadmin_config_with_secret(
+    web_dir: &Path,
+    mysql_port: u16,
+    fallback_secret: Option<&str>,
+) -> Result<PathBuf, ApiError> {
+    use std::io::Write;
+    let config_path = web_dir.join("config.inc.php");
+    let existing_secret = fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|raw| extract_blowfish_secret(&raw));
+    let secret = existing_secret
+        .or_else(|| {
+            fallback_secret
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase())
+        })
+        .unwrap_or_else(generate_blowfish_secret);
+    let content = generate_config_inc_php(mysql_port, &secret);
+
+    let tmp_path = web_dir.join(format!(".config.inc.php.tmp-{}", Uuid::new_v4().simple()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &config_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ApiError::new(
+            ErrorCode::IoError,
+            "Failed to write phpMyAdmin config.inc.php atomically.",
+        )
+        .with_detail(e.to_string()));
+    }
+    Ok(config_path)
+}
+
 /// Writes `config.inc.php` inside the managed phpMyAdmin directory, reusing an existing
 /// `blowfish_secret` when present so active browser cookies stay valid across restarts.
 pub fn ensure_phpmyadmin_config(web_dir: &Path, mysql_port: u16) -> Result<PathBuf, ApiError> {
-    let config_path = web_dir.join("config.inc.php");
-    let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
-        .chars()
-        .take(32)
-        .collect::<String>();
-    let content = generate_config_inc_php(mysql_port, &secret);
-    fs::write(&config_path, content).map_err(|e| {
-        ApiError::new(
-            ErrorCode::IoError,
-            "Failed to write phpMyAdmin config.inc.php.",
-        )
-        .with_detail(e.to_string())
-    })?;
-    Ok(config_path)
+    ensure_phpmyadmin_config_with_secret(web_dir, mysql_port, None)
 }
 
 /// Checks common Windows Google Chrome installation paths (read-only lookup).
@@ -137,22 +195,54 @@ pub fn detect_chrome_executable() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Launches a validated local `http://127.0.0.1:<port>/` URL in Google Chrome directly.
-/// Returns `Ok(true)` if Chrome was launched, `Ok(false)` if Chrome wasn't found.
-pub fn launch_url_in_chrome(url: &str) -> Result<bool, ApiError> {
-    if !url.starts_with("http://127.0.0.1:") {
+/// Strictly validates a phpMyAdmin Chrome launch URL: `http://127.0.0.1:<port>/...` with no
+/// credentials or control characters.
+pub fn validate_phpmyadmin_chrome_url(raw: &str) -> Result<url::Url, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Refused to open empty or malformed phpMyAdmin URL.",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| {
+        ApiError::new(
+            ErrorCode::ValidationFailed,
+            format!("Invalid phpMyAdmin URL: {e}"),
+        )
+    })?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port().is_none()
+    {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,
             "Refused to open non-loopback phpMyAdmin URL.",
         ));
     }
+    Ok(parsed)
+}
+
+/// Launches a validated local `http://127.0.0.1:<port>/` URL in Google Chrome directly.
+/// Returns `Ok(true)` if Chrome was launched, `Ok(false)` if Chrome wasn't found.
+pub fn launch_url_in_chrome(url: &str) -> Result<bool, ApiError> {
+    let safe_url = validate_phpmyadmin_chrome_url(url)?;
     let Some(chrome) = detect_chrome_executable() else {
         return Ok(false);
     };
-    Command::new(&chrome).arg(url).spawn().map_err(|e| {
-        ApiError::new(ErrorCode::IoError, "Failed to launch Google Chrome.")
-            .with_detail(e.to_string())
-    })?;
+    Command::new(&chrome)
+        .arg(safe_url.as_str())
+        .spawn()
+        .map_err(|e| {
+            ApiError::new(ErrorCode::IoError, "Failed to launch Google Chrome.")
+                .with_detail(e.to_string())
+        })?;
     Ok(true)
 }
 
@@ -181,7 +271,11 @@ pub async fn build_phpmyadmin_status(
                     | ProcessState::Degraded
             );
             let p = diag.summary.expected_port.or(assigned_port);
-            (is_up, if is_up { p } else { None }, diag.summary.last_failure_reason)
+            (
+                is_up,
+                if is_up { p } else { None },
+                diag.summary.last_failure_reason,
+            )
         }
         Err(_) => (false, None, None),
     };
@@ -200,6 +294,97 @@ pub async fn build_phpmyadmin_status(
         chrome_path: chrome.map(|p| p.display().to_string()),
         last_error,
     }
+}
+
+/// Atomically replaces `target_root` with validated `staging_dir` using a sibling backup and
+/// automatic rollback on rename failure. Preserves any existing `blowfish_secret`.
+pub fn swap_phpmyadmin_dir_with_ops(
+    staging_dir: &Path,
+    target_root: &Path,
+    mysql_port: u16,
+    rename_fn: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf, ApiError> {
+    if find_phpmyadmin_web_dir_in(staging_dir).is_none() {
+        let _ = fs::remove_dir_all(staging_dir);
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Extracted phpMyAdmin archive did not contain index.php; existing installation was left untouched.",
+        ));
+    }
+
+    let preserved_secret = if target_root.is_dir() {
+        find_phpmyadmin_web_dir_in(target_root)
+            .and_then(|dir| fs::read_to_string(dir.join("config.inc.php")).ok())
+            .and_then(|raw| extract_blowfish_secret(&raw))
+    } else {
+        None
+    };
+
+    if let Some(parent) = target_root.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            ApiError::new(ErrorCode::IoError, "Failed to create tools directory.")
+                .with_detail(e.to_string())
+        })?;
+    }
+
+    let backup_dir = if target_root.exists() {
+        let name = target_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("phpmyadmin");
+        let bak = target_root.with_file_name(format!("{name}.bak-{}", Uuid::new_v4().simple()));
+        rename_fn(target_root, &bak).map_err(|e| {
+            ApiError::new(
+                ErrorCode::IoError,
+                "Failed to back up existing phpMyAdmin installation before upgrade.",
+            )
+            .with_detail(e.to_string())
+        })?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    if let Err(e) = rename_fn(staging_dir, target_root) {
+        let mut detail = e.to_string();
+        if let Some(ref bak) = backup_dir {
+            match rename_fn(bak, target_root) {
+                Ok(()) => {
+                    detail.push_str(" (rolled back previous installation successfully)");
+                }
+                Err(rb_err) => {
+                    detail.push_str(&format!(
+                        " (CRITICAL: rollback from '{}' failed: {rb_err})",
+                        bak.display()
+                    ));
+                }
+            }
+        }
+        return Err(ApiError::new(
+            ErrorCode::IoError,
+            "Failed to finalize phpMyAdmin installation.",
+        )
+        .with_detail(detail));
+    }
+
+    if let Some(ref bak) = backup_dir
+        && let Err(e) = fs::remove_dir_all(bak)
+    {
+        tracing::warn!(
+            backup = %bak.display(),
+            error = %e,
+            "phpMyAdmin upgrade completed, but old backup directory cleanup failed"
+        );
+    }
+
+    let web_dir = find_phpmyadmin_web_dir_in(target_root).ok_or_else(|| {
+        ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Finalized phpMyAdmin installation is missing index.php.",
+        )
+    })?;
+    ensure_phpmyadmin_config_with_secret(&web_dir, mysql_port, preserved_secret.as_deref())?;
+    Ok(web_dir)
 }
 
 /// Downloads and verifies the official phpMyAdmin archive into `<DataRoot>\tools\phpmyadmin\`.
@@ -231,8 +416,11 @@ pub async fn install_official_phpmyadmin(
     tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
         let cancel = CancellationToken::new();
         fs::create_dir_all(&staging_clone).map_err(|e| {
-            ApiError::new(ErrorCode::IoError, "Failed to create phpMyAdmin staging dir.")
-                .with_detail(e.to_string())
+            ApiError::new(
+                ErrorCode::IoError,
+                "Failed to create phpMyAdmin staging dir.",
+            )
+            .with_detail(e.to_string())
         })?;
         extract_zip_securely(
             &dl_clone,
@@ -241,31 +429,14 @@ pub async fn install_official_phpmyadmin(
             &cancel,
         )
         .map_err(ApiError::from)?;
-        if target_clone.exists() {
-            let _ = fs::remove_dir_all(&target_clone);
-        }
-        if let Some(parent) = target_clone.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                ApiError::new(ErrorCode::IoError, "Failed to create tools directory.")
-                    .with_detail(e.to_string())
-            })?;
-        }
-        fs::rename(&staging_clone, &target_clone).map_err(|e| {
-            ApiError::new(ErrorCode::IoError, "Failed to finalize phpMyAdmin installation.")
-                .with_detail(e.to_string())
+        swap_phpmyadmin_dir_with_ops(&staging_clone, &target_clone, mysql_port, |from, to| {
+            fs::rename(from, to)
         })?;
         Ok(version)
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
 
-    let web_dir = find_phpmyadmin_web_dir(paths).ok_or_else(|| {
-        ApiError::new(
-            ErrorCode::ValidationFailed,
-            "Extracted phpMyAdmin archive did not contain index.php.",
-        )
-    })?;
-    ensure_phpmyadmin_config(&web_dir, mysql_port)?;
     Ok(offer.version)
 }
 
@@ -339,13 +510,13 @@ pub async fn start_phpmyadmin_server(
 
     let _ = manager.unregister(PHPMYADMIN_PROCESS_ID).await;
     manager
-        .register(
-            spec,
-            Some(HealthCheckConfig::tcp_port("127.0.0.1", port)),
-        )
+        .register(spec, Some(HealthCheckConfig::tcp_port("127.0.0.1", port)))
         .await
         .map_err(ApiError::from)?;
-    manager.start(PHPMYADMIN_PROCESS_ID).await.map_err(ApiError::from)?;
+    manager
+        .start(PHPMYADMIN_PROCESS_ID)
+        .await
+        .map_err(ApiError::from)?;
     Ok(port)
 }
 
@@ -374,7 +545,123 @@ mod tests {
 
     #[test]
     fn refuses_non_loopback_chrome_urls() {
-        assert!(launch_url_in_chrome("https://example.com/").is_err());
-        assert!(launch_url_in_chrome("http://0.0.0.0:8088/").is_err());
+        assert!(validate_phpmyadmin_chrome_url("http://127.0.0.1:8088/").is_ok());
+        assert!(validate_phpmyadmin_chrome_url("http://127.0.0.1:8090/index.php").is_ok());
+        for bad in [
+            "https://example.com/",
+            "https://127.0.0.1:8088/",
+            "http://0.0.0.0:8088/",
+            "http://127.0.0.1:80@evil.com/",
+            "http://user:pass@127.0.0.1:8088/",
+            "http://127.0.0.1:bad/",
+            "http://127.0.0.1/",
+            "http://localhost:8088/",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_phpmyadmin_chrome_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+            assert!(launch_url_in_chrome(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn preserves_blowfish_secret_and_updates_port_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let web_dir = tmp.path();
+        let cfg_path = ensure_phpmyadmin_config(web_dir, 3306).unwrap();
+        let first = fs::read_to_string(&cfg_path).unwrap();
+        let secret1 = extract_blowfish_secret(&first).expect("valid 32-hex secret");
+        assert!(first.contains("'3306'"));
+
+        let cfg_path_2 = ensure_phpmyadmin_config(web_dir, 3307).unwrap();
+        assert_eq!(cfg_path, cfg_path_2);
+        let second = fs::read_to_string(&cfg_path).unwrap();
+        let secret2 = extract_blowfish_secret(&second).expect("preserved secret");
+        assert_eq!(secret1, secret2);
+        assert!(second.contains("'3307'"));
+
+        // Corrupt secret is replaced safely.
+        fs::write(&cfg_path, "$cfg['blowfish_secret'] = 'short';\n").unwrap();
+        ensure_phpmyadmin_config(web_dir, 3308).unwrap();
+        let third = fs::read_to_string(&cfg_path).unwrap();
+        let secret3 = extract_blowfish_secret(&third).expect("regenerated secret");
+        assert_eq!(secret3.len(), 32);
+        assert!(third.contains("'3308'"));
+
+        // No leftover .tmp files.
+        let leftovers: Vec<_> = fs::read_dir(web_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn atomic_swap_preserves_existing_install_on_bad_staging_and_rolls_back_on_rename_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("tools");
+        let target = tools.join("phpmyadmin");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("index.php"), "<?php echo 'old';").unwrap();
+        let old_secret = "abcdef0123456789abcdef0123456789";
+        fs::write(
+            target.join("config.inc.php"),
+            generate_config_inc_php(3306, old_secret),
+        )
+        .unwrap();
+
+        // 1. Staging lacks index.php -> existing install untouched.
+        let bad_staging = tmp.path().join("bad-staging");
+        fs::create_dir_all(&bad_staging).unwrap();
+        fs::write(bad_staging.join("README"), "not phpmyadmin").unwrap();
+        assert!(
+            swap_phpmyadmin_dir_with_ops(&bad_staging, &target, 3306, |a, b| fs::rename(a, b))
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("index.php")).unwrap(),
+            "<?php echo 'old';"
+        );
+
+        // 2. Rename staging -> target fails -> rolls back backup -> target restored.
+        let good_staging = tmp.path().join("good-staging");
+        fs::create_dir_all(&good_staging).unwrap();
+        fs::write(good_staging.join("index.php"), "<?php echo 'new';").unwrap();
+        let err = swap_phpmyadmin_dir_with_ops(&good_staging, &target, 3307, |from, to| {
+            if from == good_staging {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(err.detail.unwrap_or_default().contains("rolled back"));
+        assert_eq!(
+            fs::read_to_string(target.join("index.php")).unwrap(),
+            "<?php echo 'old';"
+        );
+
+        // 3. Successful upgrade preserves blowfish_secret and cleans up .bak-*.
+        swap_phpmyadmin_dir_with_ops(&good_staging, &target, 3307, |a, b| fs::rename(a, b))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("index.php")).unwrap(),
+            "<?php echo 'new';"
+        );
+        let cfg = fs::read_to_string(target.join("config.inc.php")).unwrap();
+        assert_eq!(extract_blowfish_secret(&cfg).as_deref(), Some(old_secret));
+        assert!(cfg.contains("'3307'"));
+        let baks: Vec<_> = fs::read_dir(&tools)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert!(baks.is_empty());
     }
 }

@@ -68,3 +68,16 @@ jobs:
             throw "Unexpected source map(s) found in dist/: $($maps.FullName -join ', ')"
           }
           Write-Host "dist/ verified: 0 .map files."
+
+  supply-chain:
+    name: Supply Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources

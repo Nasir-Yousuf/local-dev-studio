@@ -84,7 +84,7 @@ export function ProjectTerminalPanel({
         ]
       : [
           { id: "p-1", text: "$ php artisan serve --port=8000", tone: "cmd" },
-          { id: "p-2", text: "[2026-12-30 18:50:21] INFO  Server started on http://myblog.test", tone: "info" },
+          { id: "p-2", text: "[2026-12-30 18:50:21] INFO  Server started on http://starter-blog.test", tone: "info" },
           { id: "p-3", text: "[2026-12-30 18:50:22] INFO  PHP 8.4.29 Development Server running...", tone: "info" },
           { id: "p-4", text: "[2026-12-30 18:51:04] GET   / ........................... 200 OK", tone: "ok" },
           { id: "p-5", text: "[2026-12-30 18:51:08] GET   /api/user ................... 200 OK", tone: "ok" },
@@ -95,30 +95,42 @@ export function ProjectTerminalPanel({
         ],
   );
   const endRef = useRef<HTMLDivElement | null>(null);
+  const lastSeqRef = useRef<number>(0);
 
   function append(lines: TerminalEntry[]) {
     setEntries((prev) => [...prev.slice(-250), ...lines]);
   }
 
-  // Poll live redacted `artisan serve` stdout/stderr when running in Tauri.
+  useEffect(() => {
+    lastSeqRef.current = 0;
+  }, [projectId]);
+
+  // Poll live redacted `artisan serve` stdout/stderr using monotonic sequence cursors so
+  // repeated identical HTTP requests or warnings are never dropped.
   useEffect(() => {
     if (!bridgeAvailable || !serverRunning) return;
     let cancelled = false;
     const poll = async () => {
       try {
         const res = await getProjectServerLogs(projectId);
-        if (cancelled || res.lines.length === 0) return;
-        setEntries((prev) => {
-          const existing = new Set(prev.map((e) => e.text));
-          const fresh = res.lines
-            .filter((l) => !existing.has(l))
-            .map((l, idx) => ({
-              id: `srv-${Date.now()}-${idx}`,
-              text: l,
-              tone: classifyLineTone(l),
-            }));
-          return fresh.length > 0 ? [...prev.slice(-250), ...fresh] : prev;
-        });
+        if (cancelled) return;
+        const incoming =
+          res.entries && res.entries.length > 0
+            ? res.entries
+            : res.lines.map((text, idx) => ({
+                seq: idx + 1,
+                stream: "stdout",
+                text,
+              }));
+        const freshEntries = incoming.filter((entry) => entry.seq > lastSeqRef.current);
+        if (freshEntries.length === 0) return;
+        lastSeqRef.current = freshEntries[freshEntries.length - 1].seq;
+        const mapped: TerminalEntry[] = freshEntries.map((entry) => ({
+          id: `srv-${projectId}-${entry.seq}`,
+          text: entry.text,
+          tone: entry.stream === "stderr" ? "error" : classifyLineTone(entry.text),
+        }));
+        setEntries((prev) => [...prev.slice(-250), ...mapped]);
       } catch {
         /* ignore transient polling failures */
       }

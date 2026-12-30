@@ -10,7 +10,7 @@ describe("ProjectTerminalPanel", () => {
     render(
       <ProjectTerminalPanel
         projectId="proj-1"
-        projectName="myblog"
+        projectName="starter-blog"
         onRunArtisan={onRunArtisan}
         onOpenExternalPowerShell={onOpenExternal}
       />,

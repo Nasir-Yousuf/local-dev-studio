@@ -14,7 +14,7 @@ LocalDev Studio bundles **only permissive-licensed core runtimes** (`PHP 8.4.29 
 | :--- | :---: | :--- | :--- | :--- |
 | **PHP for Windows (8.4.29 NTS x64)** | **Yes** *(staged archive)* | `windows.php.net` (The PHP Group) | PHP License v3.01 | Redistributable with copyright/license notices retained. Respect "PHP" trademark rules; do not imply endorsement. |
 | **Composer (2.11.4)** | **Yes** *(staged PHAR)* | `getcomposer.org` | MIT License | Permissive with copyright & MIT notice. SHA-256 verified from `getcomposer.org`. |
-| **Mozilla CA Bundle (`cacert.pem`)** | **Yes** *(staged PEM)* | `curl.se/docs/caextract.html` | MPL-2.0 | Attribution and upstream URL retained; SHA-256 verified from `curl.se`. |
+| **Mozilla CA Bundle (`cacert.pem`)** | **Yes** *(staged PEM)* | `https://curl.se/ca/cacert-2026-12-03.pem` | MPL-2.0 | Attribution and immutable dated upstream URL retained; SHA-256 `e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12`. |
 | **MySQL Community Server (8.4 LTS)** | **No** | `dev.mysql.com/downloads/mysql/` (Oracle) | **GPLv2** (dual-licensed with Oracle Commercial) | Strong copyleft for binary redistribution. Oracle's FOSS Exception covers client connectors, **not** server binaries. Do **not** bundle in non-GPL packages. |
 | **Apache HTTP Server (Windows) & `mod_fcgid`** | **No** | Apache Lounge (`apachelounge.com`); source by Apache Software Foundation | Apache License 2.0 | Permissive under Apache 2.0. Respect Apache Lounge's policy against automated bulk scraping and hotlinking. |
 | **Laravel Framework** | **No** | Packagist (`laravel/framework`) | MIT License | Installed directly into user projects via Composer. |

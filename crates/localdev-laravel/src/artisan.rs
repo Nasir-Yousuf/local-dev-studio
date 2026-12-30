@@ -35,6 +35,26 @@ pub enum ArtisanAction {
         #[serde(default)]
         confirmed: bool,
     },
+    /// Destructive: drops all tables and re-runs all migrations. Auto-snapshots DB first by default.
+    MigrateFresh {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    /// Destructive: drops all tables, views, and types. Auto-snapshots DB first by default.
+    DbWipe {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    /// Destructive: rolls back and re-runs all migrations. Auto-snapshots DB first by default.
+    MigrateRefresh {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    /// Destructive: rolls back all migrations. Auto-snapshots DB first by default.
+    MigrateReset {
+        #[serde(default)]
+        confirmed: bool,
+    },
     ConfigClear,
     CacheClear,
     RouteClear,
@@ -61,6 +81,10 @@ impl ArtisanAction {
             ArtisanAction::RouteList { .. } => "route:list",
             ArtisanAction::MigrateStatus => "migrate:status",
             ArtisanAction::Migrate { .. } => "migrate",
+            ArtisanAction::MigrateFresh { .. } => "migrate:fresh",
+            ArtisanAction::DbWipe { .. } => "db:wipe",
+            ArtisanAction::MigrateRefresh { .. } => "migrate:refresh",
+            ArtisanAction::MigrateReset { .. } => "migrate:reset",
             ArtisanAction::ConfigClear => "config:clear",
             ArtisanAction::CacheClear => "cache:clear",
             ArtisanAction::RouteClear => "route:clear",
@@ -72,12 +96,26 @@ impl ArtisanAction {
         }
     }
 
+    pub fn is_destructive_db_action(&self) -> bool {
+        matches!(
+            self,
+            ArtisanAction::MigrateFresh { .. }
+                | ArtisanAction::DbWipe { .. }
+                | ArtisanAction::MigrateRefresh { .. }
+                | ArtisanAction::MigrateReset { .. }
+        )
+    }
+
     pub fn requires_confirmation(&self) -> bool {
         matches!(
             self,
             ArtisanAction::KeyGenerate { .. }
                 | ArtisanAction::DbSeed { .. }
                 | ArtisanAction::Migrate { .. }
+                | ArtisanAction::MigrateFresh { .. }
+                | ArtisanAction::DbWipe { .. }
+                | ArtisanAction::MigrateRefresh { .. }
+                | ArtisanAction::MigrateReset { .. }
         )
     }
 }
@@ -139,6 +177,44 @@ pub fn build_artisan_args(
                 ));
             }
             args.push("migrate".into());
+            args.push("--force".into());
+        }
+        ArtisanAction::MigrateFresh { confirmed } => {
+            if !*confirmed {
+                return Err(LaravelError::Validation(
+                    "Explicit confirmation is required before running 'artisan migrate:fresh' (drops all tables).".into(),
+                ));
+            }
+            args.push("migrate:fresh".into());
+            args.push("--force".into());
+        }
+        ArtisanAction::DbWipe { confirmed } => {
+            if !*confirmed {
+                return Err(LaravelError::Validation(
+                    "Explicit confirmation is required before running 'artisan db:wipe' (drops all tables).".into(),
+                ));
+            }
+            args.push("db:wipe".into());
+            args.push("--force".into());
+        }
+        ArtisanAction::MigrateRefresh { confirmed } => {
+            if !*confirmed {
+                return Err(LaravelError::Validation(
+                    "Explicit confirmation is required before running 'artisan migrate:refresh'."
+                        .into(),
+                ));
+            }
+            args.push("migrate:refresh".into());
+            args.push("--force".into());
+        }
+        ArtisanAction::MigrateReset { confirmed } => {
+            if !*confirmed {
+                return Err(LaravelError::Validation(
+                    "Explicit confirmation is required before running 'artisan migrate:reset'."
+                        .into(),
+                ));
+            }
+            args.push("migrate:reset".into());
             args.push("--force".into());
         }
         ArtisanAction::ConfigClear => args.push("config:clear".into()),

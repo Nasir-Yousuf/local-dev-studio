@@ -5,12 +5,16 @@ import type {
   ArtisanExecutionResult,
   CreateLaravelProjectRequest,
   CreateLaravelProjectResult,
+  DatabaseSnapshotResult,
   DbProvisionPreview,
   DbProvisionResult,
+  DetectedEditor,
   EnvApplyResult,
+  EnvDbSyncStatus,
   EnvDiffPreview,
   EnvEdit,
   EnvView,
+  ErrorExplanation,
   LaravelLogFile,
   LaravelLogTailResult,
   ProjectDbRow,
@@ -97,11 +101,13 @@ export async function runProjectArtisan(
   projectId: string,
   action: ArtisanAction,
   taskId: string | null = null,
+  snapshotBeforeRun?: boolean,
 ): Promise<ArtisanExecutionResult> {
   return tauriInvoke<ArtisanExecutionResult>("project_artisan_run", {
     projectId,
     action,
     taskId,
+    snapshotBeforeRun: snapshotBeforeRun ?? null,
   });
 }
 
@@ -246,4 +252,44 @@ export async function getProjectServerLogs(
   projectId: string,
 ): Promise<ProjectServerLogsResult> {
   return tauriInvoke<ProjectServerLogsResult>("project_get_server_logs", { projectId });
+}
+
+export async function listInstalledEditors(): Promise<DetectedEditor[]> {
+  return tauriInvoke<DetectedEditor[]>("editor_list_installed");
+}
+
+export async function openProjectInEditor(projectId: string, editorId: string): Promise<void> {
+  return tauriInvoke<void>("project_open_in_editor", { projectId, editorId });
+}
+
+export async function explainErrorText(text: string): Promise<ErrorExplanation> {
+  return tauriInvoke<ErrorExplanation>("diagnostics_explain_error", { text });
+}
+
+export async function snapshotProjectDatabase(
+  projectId: string,
+): Promise<DatabaseSnapshotResult> {
+  return tauriInvoke<DatabaseSnapshotResult>("project_snapshot_database", { projectId });
+}
+
+export async function getProjectEnvDbSyncStatus(
+  projectId: string,
+): Promise<EnvDbSyncStatus> {
+  return tauriInvoke<EnvDbSyncStatus>("project_env_db_sync_status", { projectId });
+}
+
+export async function previewProjectEnvSync(projectId: string): Promise<EnvDiffPreview> {
+  return tauriInvoke<EnvDiffPreview>("project_env_sync_preview", { projectId });
+}
+
+export async function applyProjectEnvSync(
+  projectId: string,
+  expectedSha256: string,
+  confirmed: boolean,
+): Promise<EnvApplyResult> {
+  return tauriInvoke<EnvApplyResult>("project_env_sync_apply", {
+    projectId,
+    expectedSha256,
+    confirmed,
+  });
 }

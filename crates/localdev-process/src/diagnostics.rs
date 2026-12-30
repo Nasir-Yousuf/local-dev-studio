@@ -40,9 +40,20 @@ pub struct ProcessSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencedLogLine {
+    pub seq: u64,
+    pub stream: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessDiagnostics {
     pub summary: ProcessSummary,
     pub stdout_lines: Vec<String>,
     pub stderr_lines: Vec<String>,
+    #[serde(default)]
+    pub log_entries: Vec<SequencedLogLine>,
+    #[serde(default)]
+    pub last_log_seq: u64,
     pub transitions: Vec<StateTransition>,
 }

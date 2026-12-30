@@ -9,7 +9,9 @@ pub mod state;
 pub use config::{
     OutputCaptureConfig, ProcessSpec, RestartPolicy, ShutdownStrategy, is_sensitive_env_key,
 };
-pub use diagnostics::{HealthSnapshot, ProcessDiagnostics, ProcessSummary, StateTransition};
+pub use diagnostics::{
+    HealthSnapshot, ProcessDiagnostics, ProcessSummary, SequencedLogLine, StateTransition,
+};
 pub use error::ProcessError;
 pub use health::{
     HealthCheckConfig, HealthCheckKind, HealthCheckResult, HealthEvaluator, HealthOutcome,

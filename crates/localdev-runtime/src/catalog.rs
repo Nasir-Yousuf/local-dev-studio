@@ -396,7 +396,10 @@ pub async fn download_verified_file(
 
 /// Parses `https://www.phpmyadmin.net/home_page/version.json` to discover the latest stable
 /// phpMyAdmin release and returns a verified download offer (with `.sha256` checksum).
-pub fn build_phpmyadmin_offer(version: &str, expected_sha256: String) -> Result<AvailableRuntimeOffer, RuntimeError> {
+pub fn build_phpmyadmin_offer(
+    version: &str,
+    expected_sha256: String,
+) -> Result<AvailableRuntimeOffer, RuntimeError> {
     let clean_ver = version.trim();
     if clean_ver.is_empty()
         || !clean_ver
@@ -434,7 +437,12 @@ pub fn build_phpmyadmin_offer(version: &str, expected_sha256: String) -> Result<
 /// Fetches the latest stable phpMyAdmin release metadata and SHA-256 checksum from official HTTPS.
 pub async fn fetch_phpmyadmin_latest() -> Result<AvailableRuntimeOffer, RuntimeError> {
     let client = build_http_client()?;
-    let json_text = get_text_with_retry(&client, PHPMYADMIN_LATEST_JSON_URL, "phpMyAdmin version.json").await?;
+    let json_text = get_text_with_retry(
+        &client,
+        PHPMYADMIN_LATEST_JSON_URL,
+        "phpMyAdmin version.json",
+    )
+    .await?;
     let val: serde_json::Value = serde_json::from_str(&json_text)
         .map_err(|e| RuntimeError::Validation(format!("Invalid phpMyAdmin version.json: {e}")))?;
     let version = val
@@ -447,8 +455,9 @@ pub async fn fetch_phpmyadmin_latest() -> Result<AvailableRuntimeOffer, RuntimeE
         "https://files.phpmyadmin.net/phpMyAdmin/{version}/phpMyAdmin-{version}-all-languages.zip.sha256"
     );
     let sha_text = get_text_with_retry(&client, &sha_url, "phpMyAdmin SHA-256").await?;
-    let sha = parse_sha256_sum_line(&sha_text)
-        .ok_or_else(|| RuntimeError::Validation("Could not parse phpMyAdmin SHA-256 checksum.".into()))?;
+    let sha = parse_sha256_sum_line(&sha_text).ok_or_else(|| {
+        RuntimeError::Validation("Could not parse phpMyAdmin SHA-256 checksum.".into())
+    })?;
     build_phpmyadmin_offer(&version, sha)
 }
 
