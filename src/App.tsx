@@ -4,18 +4,24 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
   AlertTriangle,
+  Bell,
   CheckCircle2,
-  Cpu,
+  Database,
   ExternalLink,
   FileText,
   FolderGit2,
   Globe,
+  Home,
+  Moon,
   Package,
   Play,
   RefreshCw,
+  Search,
+  Server,
   Settings as SettingsIcon,
   ShieldAlert,
   Square,
+  Sun,
   XCircle,
 } from "lucide-react";
 import {
@@ -23,6 +29,7 @@ import {
   checkDomainResolution,
   clearProcessOutput,
   completeOnboarding,
+  createBridgeUnavailableError,
   createMysqlBackup,
   createMysqlDatabase,
   createMysqlInstance,
@@ -38,6 +45,7 @@ import {
   getDoctorSnapshot,
   getMysqlLogs,
   getOnboardingStatus,
+  getPhpMyAdminStatus,
   getProcessDiagnostics,
   getSettings,
   getStackStatus,
@@ -49,6 +57,7 @@ import {
   importRuntimeArchive,
   initializeMysqlInstance,
   installCoreBundle,
+  installPhpMyAdmin,
   inspectCaBundle,
   inspectDataRoot,
   installComposerPhar,
@@ -65,6 +74,7 @@ import {
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
+  openPhpMyAdminInChrome,
   previewHostsBackupRestore,
   previewHostsDiff,
   quickSetupMysql,
@@ -92,6 +102,7 @@ import {
   startStackAll,
   stopApache,
   stopMysql,
+  stopPhpMyAdmin,
   stopProcess,
   stopStackAll,
   testMysqlConnection,
@@ -105,8 +116,21 @@ import {
   validateRuntime,
   wireCaBundle,
 } from "./api/client";
+import { LocalDevLogoMark } from "./components/BrandIcons";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { PageBanner } from "./components/PageBanner";
 import { DomainsPanel } from "./features/domains/DomainsPanel";
+import { HomeDashboard } from "./features/home/HomeDashboard";
+import { ProjectTerminalPanel } from "./features/projects/ProjectTerminalPanel";
+import {
+  listProjectServers,
+  listProjects,
+  openProjectInBrowser,
+  openProjectTerminal,
+  runProjectArtisan,
+  startProjectServer,
+} from "./api/projects";
+import type { ProjectServerStatus, ProjectSummaryView } from "./types/projects";
 import {
   HelperStatusBadge,
   OnboardingWizard,
@@ -146,6 +170,7 @@ import type {
   MysqlUserInfo,
   OfficialVendorGuide,
   OnboardingStatus,
+  PhpMyAdminStatus,
   PhpOverview,
   PortConflictReport,
   PrerequisiteState,
@@ -157,7 +182,16 @@ import type {
   VirtualHostDbRow,
 } from "./types/ipc";
 
-type NavSection = "overview" | "projects" | "runtimes" | "domains" | "processes" | "logs" | "settings";
+type NavSection =
+  | "home"
+  | "projects"
+  | "databases"
+  | "processes"
+  | "domains"
+  | "runtimes"
+  | "overview"
+  | "logs"
+  | "settings";
 type RuntimeTab = "quick" | "php" | "composer" | "apache" | "mysql" | "import";
 
 interface PendingAction {
@@ -170,20 +204,20 @@ interface PendingAction {
 function StatusBadge({ state }: { state: PrerequisiteState }) {
   if (state === "ready") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300">
         <CheckCircle2 className="h-3 w-3" /> Ready
       </span>
     );
   }
   if (state === "warning") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:border-amber-400/25 dark:bg-amber-500/15 dark:text-amber-300">
         <AlertTriangle className="h-3 w-3" /> Warning
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
+    <span className="inline-flex items-center gap-1 rounded-full border border-red-500/25 bg-red-500/12 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:border-red-400/25 dark:bg-red-500/15 dark:text-red-300">
       <XCircle className="h-3 w-3" /> Missing
     </span>
   );
@@ -198,8 +232,56 @@ function formatError(err: unknown): string {
 }
 
 export default function App() {
-  const [section, setSection] = useState<NavSection>("overview");
+  const [section, setSection] = useState<NavSection>("home");
   const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("quick");
+  const [globalQuery, setGlobalQuery] = useState("");
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [autoOpenCreateKey, setAutoOpenCreateKey] = useState(0);
+  const [initialProjectId, setInitialProjectId] = useState<string | null>(null);
+  const [terminalProject, setTerminalProject] = useState<{ id: string; name: string } | null>(null);
+  const [phpMyAdminStatus, setPhpMyAdminStatus] = useState<PhpMyAdminStatus | null>(null);
+  const [homeProjects, setHomeProjects] = useState<ProjectSummaryView[]>([]);
+  const [homeProjectServers, setHomeProjectServers] = useState<Record<string, ProjectServerStatus>>({});
+  const [userName, setUserName] = useState<string>(() => {
+    try {
+      return localStorage.getItem("localdev.displayName") || "Nasir";
+    } catch {
+      return "Nasir";
+    }
+  });
+  const [themeMode, setThemeMode] = useState<"light" | "dark" | "system">(() => {
+    try {
+      const saved = localStorage.getItem("localdev.theme");
+      if (saved === "light" || saved === "dark" || saved === "system") return saved;
+    } catch {
+      /* ignore */
+    }
+    return "light";
+  });
+  const [isDarkEffective, setIsDarkEffective] = useState<boolean>(themeMode === "dark");
+
+  useEffect(() => {
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    const apply = () => {
+      const effectiveDark =
+        themeMode === "dark" || (themeMode === "system" && Boolean(mq?.matches));
+      setIsDarkEffective(effectiveDark);
+      document.documentElement.classList.toggle("dark", effectiveDark);
+    };
+    apply();
+    try {
+      localStorage.setItem("localdev.theme", themeMode);
+    } catch {
+      /* ignore */
+    }
+    if (themeMode === "system" && mq) {
+      mq.addEventListener("change", apply);
+      return () => mq.removeEventListener("change", apply);
+    }
+  }, [themeMode]);
   const [offers, setOffers] = useState<AvailableRuntimeOffer[]>([]);
   const [offersLoading, setOffersLoading] = useState(false);
   const [doctor, setDoctor] = useState<DoctorSnapshot | null>(null);
@@ -269,6 +351,9 @@ export default function App() {
         domData,
         hbakData,
         onboardData,
+        projList,
+        projSrvList,
+        pmaData,
       ] = await Promise.all([
         getDoctorSnapshot(),
         getSettings(),
@@ -288,6 +373,9 @@ export default function App() {
         listDomains(),
         listHostsBackups(),
         getOnboardingStatus(),
+        listProjects().catch(() => [] as ProjectSummaryView[]),
+        listProjectServers().catch(() => [] as ProjectServerStatus[]),
+        getPhpMyAdminStatus().catch(() => null),
       ]);
       setDoctor(doc);
       setSettings(cfg);
@@ -308,6 +396,11 @@ export default function App() {
       setDomains(domData);
       setHostsBackups(hbakData);
       setOnboardingStatus(onboardData);
+      setPhpMyAdminStatus(pmaData);
+      setHomeProjects(projList);
+      const srvMap: Record<string, ProjectServerStatus> = {};
+      for (const s of projSrvList) srvMap[s.project_id] = s;
+      setHomeProjectServers(srvMap);
       if (onboardData.needs_onboarding) {
         setWizardStep(1);
         setWizardOpen(true);
@@ -373,7 +466,15 @@ export default function App() {
     });
   }
 
+  function ensureBridge(): boolean {
+    if (bridgeAvailable) return true;
+    setNotice(null);
+    setError(formatError(createBridgeUnavailableError()));
+    return false;
+  }
+
   function requestOpenUrl(label: string, url: string) {
+    if (!ensureBridge()) return;
     setPending({
       title: `Open official download page?`,
       description: `This will open the official vendor page for "${label}" in your default browser:\n${url}`,
@@ -400,144 +501,543 @@ export default function App() {
     }
   }
 
-  return (
-    <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      {/* Compact Sidebar */}
-      <aside className="flex w-48 shrink-0 flex-col border-r border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="border-b border-slate-200 px-3 py-3 dark:border-slate-800">
-          <div className="text-xs font-semibold tracking-tight text-slate-900 dark:text-white">
-            LocalDev Studio
-          </div>
-          <div className="text-[11px] text-slate-500 dark:text-slate-400">
-            v0.1.0 · Local Stack Manager
-          </div>
-        </div>
+  // Keyboard shortcut Ctrl/Cmd+K focuses the global search bar
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        const el = document.querySelector<HTMLInputElement>('input[aria-label="Global search"]');
+        el?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
-        <nav className="flex-1 space-y-0.5 p-2" aria-label="Primary navigation">
-          <button
-            type="button"
-            onClick={() => setSection("overview")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "overview"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <Activity className="h-3.5 w-3.5" /> System Doctor
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("projects")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "projects"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <FolderGit2 className="h-3.5 w-3.5" /> Laravel Projects
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("runtimes")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "runtimes"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <Package className="h-3.5 w-3.5" /> Runtimes
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("domains")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "domains"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <Globe className="h-3.5 w-3.5" /> Local Domains
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("processes")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "processes"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <Cpu className="h-3.5 w-3.5" /> Processes
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("logs")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "logs"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <FileText className="h-3.5 w-3.5" /> App Logs
-          </button>
-          <button
-            type="button"
-            onClick={() => setSection("settings")}
-            className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs font-medium ${
-              section === "settings"
-                ? "bg-slate-900 text-white dark:bg-sky-600"
-                : "text-slate-700 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-            }`}
-          >
-            <SettingsIcon className="h-3.5 w-3.5" /> Settings
-          </button>
+  const navItems: {
+    id: NavSection;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    onClick?: () => void;
+  }[] = [
+    { id: "home", label: "Overview", icon: <Home className="h-[16px] w-[16px]" /> },
+    {
+      id: "projects",
+      label: "Projects",
+      icon: <FolderGit2 className="h-[16px] w-[16px]" />,
+      badge: bridgeAvailable ? homeProjects.length : 3,
+    },
+    {
+      id: "databases",
+      label: "Databases",
+      icon: <Database className="h-[16px] w-[16px]" />,
+      onClick: () => {
+        setRuntimeTab("mysql");
+        setSection("databases");
+      },
+    },
+    { id: "processes", label: "Services", icon: <Server className="h-[16px] w-[16px]" /> },
+    { id: "domains", label: "Local Domains", icon: <Globe className="h-[16px] w-[16px]" /> },
+    { id: "runtimes", label: "Runtimes", icon: <Package className="h-[16px] w-[16px]" /> },
+    { id: "overview", label: "System Doctor", icon: <Activity className="h-[16px] w-[16px]" /> },
+    { id: "logs", label: "Logs", icon: <FileText className="h-[16px] w-[16px]" /> },
+    { id: "settings", label: "Settings", icon: <SettingsIcon className="h-[16px] w-[16px]" /> },
+  ];
+
+  // Global search quick-jump matches
+  const q = globalQuery.trim().toLowerCase();
+  const searchResults = q
+    ? [
+        ...navItems
+          .filter((n) => n.label.toLowerCase().includes(q))
+          .map((n) => ({
+            key: `nav-${n.id}`,
+            title: n.label,
+            kind: "Page",
+            run: () => {
+              if (n.onClick) n.onClick();
+              else setSection(n.id);
+              setGlobalQuery("");
+            },
+          })),
+        ...homeProjects
+          .filter(
+            (p) =>
+              p.name.toLowerCase().includes(q) ||
+              (p.domain ?? "").toLowerCase().includes(q),
+          )
+          .map((p) => ({
+            key: `proj-${p.id}`,
+            title: p.name,
+            kind: "Project",
+            run: () => {
+              setInitialProjectId(p.id);
+              setSection("projects");
+              setGlobalQuery("");
+            },
+          })),
+        ...(
+          [
+            { key: "rt-php", title: "PHP Runtime", tab: "php" as RuntimeTab },
+            { key: "rt-composer", title: "Composer Manager", tab: "composer" as RuntimeTab },
+            { key: "rt-mysql", title: "MySQL Databases", tab: "mysql" as RuntimeTab },
+            { key: "rt-apache", title: "Apache HTTP Server", tab: "apache" as RuntimeTab },
+          ] as const
+        )
+          .filter((r) => r.title.toLowerCase().includes(q))
+          .map((r) => ({
+            key: r.key,
+            title: r.title,
+            kind: "Runtime",
+            run: () => {
+              setRuntimeTab(r.tab);
+              setSection("runtimes");
+              setGlobalQuery("");
+            },
+          })),
+      ].slice(0, 6)
+    : [];
+
+  const notifCount = (error ? 1 : 0) + (notice ? 1 : 0) + (onboardingStatus?.data_root_missing ? 1 : 0);
+
+  const apacheUp = bridgeAvailable
+    ? ["Running", "Healthy", "Starting", "Degraded"].includes(stackStatus?.apache_state ?? "")
+    : true;
+  const mysqlUp = bridgeAvailable
+    ? ["Running", "Healthy", "Starting", "Degraded"].includes(stackStatus?.mysql_state ?? "")
+    : false;
+  const allReady = bridgeAvailable
+    ? Boolean(phpOverview?.managed.length) &&
+      Boolean(composerOverview?.managed.length) &&
+      !(onboardingStatus?.data_root_missing ?? false) &&
+      !(doctor?.port_conflicts.some((c) => c.in_use) ?? false)
+    : true;
+  const pageTitleMap: Record<NavSection, string> = {
+    home: "Overview",
+    projects: "Projects",
+    databases: "Databases",
+    processes: "Services",
+    domains: "Local Domains",
+    runtimes: "Runtimes",
+    overview: "System Doctor",
+    logs: "Logs",
+    settings: "Settings",
+  };
+
+  return (
+    <div className="studio-backdrop flex h-screen overflow-hidden">
+      {/* Native Sidebar matching Image 1 (Light) & Image 2 (Dark) */}
+      <aside className="studio-sidebar flex w-[212px] shrink-0 flex-col px-2.5 pb-3 pt-4">
+        {/* Brand */}
+        <button
+          type="button"
+          onClick={() => setSection("home")}
+          className="mb-4 flex items-center gap-2.5 px-2 text-left cursor-pointer"
+        >
+          <LocalDevLogoMark className="h-7 w-7 shrink-0" />
+          <div className="min-w-0">
+            <div className="truncate text-[13.5px] font-semibold leading-tight tracking-tight text-slate-900 dark:text-zinc-100">
+              LocalDev Studio
+            </div>
+            <div className="hidden text-[10.5px] text-zinc-400 dark:block">v0.1.0</div>
+          </div>
+        </button>
+
+        {/* Primary Nav */}
+        <nav className="flex-1 space-y-0.5 overflow-y-auto" aria-label="Primary navigation">
+          {navItems.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
+                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition cursor-pointer ${
+                  active
+                    ? "nav-pill-active"
+                    : "text-slate-600 hover:bg-[var(--ld-bg-hover)] hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <span
+                    className={
+                      active
+                        ? "text-blue-600 dark:text-zinc-100"
+                        : "text-slate-400 dark:text-zinc-400"
+                    }
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {typeof item.badge === "number" && (
+                  <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-zinc-600/70 dark:text-zinc-200">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </nav>
 
-        <div className="border-t border-slate-200 p-2 text-[10px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
-          Unelevated user mode · MIT
+        {/* Bottom Local Services Mini-Status (Image 2 style) */}
+        <div className="mt-3 border-t border-[var(--ld-border)] px-2 pt-3 text-[11px]">
+          <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
+            Local Services
+          </div>
+          <div className="space-y-1 text-slate-600 dark:text-zinc-300">
+            <div className="flex items-center justify-between gap-1">
+              <span className="truncate">Apache (:{settings?.apache_port ?? 80})</span>
+              <span
+                className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
+                  apacheUp ? "text-emerald-600 dark:text-emerald-400" : "text-slate-400"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    apacheUp ? "bg-emerald-500" : "bg-slate-400"
+                  }`}
+                />
+                {apacheUp ? "Running" : "Stopped"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-1">
+              <span className="truncate">MySQL (:{settings?.mysql_port ?? 3306})</span>
+              <span
+                className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
+                  mysqlUp ? "text-emerald-600 dark:text-emerald-400" : "text-slate-400"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    mysqlUp ? "bg-emerald-500" : "bg-slate-400"
+                  }`}
+                />
+                {mysqlUp ? "Running" : "Stopped"}
+              </span>
+            </div>
+          </div>
+          <div className="mt-2.5 truncate border-t border-[var(--ld-border)] pt-2 text-[10.5px] text-slate-400 dark:text-zinc-500">
+            Data Root: {settings?.data_root ?? "C:\\LocalDev"} •{" "}
+            {onboardingStatus?.data_root_missing ? "Missing" : "Ready"}
+          </div>
         </div>
       </aside>
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
-          <h1 className="text-sm font-semibold">
-            {section === "overview" && "System Readiness & Port Conflicts"}
-            {section === "projects" && "Laravel Project Manager"}
-            {section === "runtimes" && "Runtime Infrastructure & Guided Import"}
-            {section === "domains" && "Local Domains & Hosts File Manager"}
-            {section === "processes" && "Process Supervision & Diagnostics"}
-            {section === "logs" && "Structured Application Logs"}
-            {section === "settings" && "Application Settings"}
-          </h1>
-          <button
-            type="button"
-            onClick={() => void refreshAll()}
-            disabled={!bridgeAvailable || loading}
-            className="inline-flex items-center gap-1.5 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-          >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
+        {/* Top Header matching Image 1 */}
+        <header className="studio-header relative z-20 flex items-center justify-between gap-3 px-5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="truncate text-[17px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100">
+              {pageTitleMap[section]}
+            </h1>
+            <span className={allReady ? "ld-pill-ready" : "ld-pill-muted"}>
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  allReady ? "bg-emerald-500" : "bg-amber-500"
+                }`}
+              />
+              {allReady ? "All Systems Ready" : "Setup Needed"}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Search Input */}
+            <div className="relative hidden w-56 sm:block lg:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                aria-label="Global search"
+                value={globalQuery}
+                onChange={(e) => setGlobalQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && searchResults[0]) {
+                    searchResults[0].run();
+                  } else if (e.key === "Escape") {
+                    setGlobalQuery("");
+                  }
+                }}
+                placeholder="Search projects..."
+                className="w-full rounded-md border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] py-1.5 pl-8 pr-10 text-[12px] text-[var(--ld-text)] placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+              />
+              <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
+                ⌘K
+              </span>
+              {searchResults.length > 0 && (
+                <div className="ld-card absolute left-0 right-0 top-[calc(100%+6px)] z-40 overflow-hidden py-1 shadow-lg">
+                  {searchResults.map((res) => (
+                    <button
+                      key={res.key}
+                      type="button"
+                      onClick={res.run}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
+                    >
+                      <span>{res.title}</span>
+                      <span className="text-[10px] text-slate-400">{res.kind}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Day / Night Mode Toggle */}
+            <button
+              type="button"
+              aria-label={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              title={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              onClick={() => setThemeMode(isDarkEffective ? "light" : "dark")}
+              className="ld-btn h-8 w-8 p-0"
+            >
+              {isDarkEffective ? (
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-slate-600" />
+              )}
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                aria-label="Notifications"
+                onClick={() => setNotifOpen((v) => !v)}
+                className="ld-btn relative h-8 w-8 p-0"
+              >
+                <Bell className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-300" />
+                {notifCount > 0 && (
+                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-blue-500" />
+                )}
+              </button>
+              {notifOpen && (
+                <div className="ld-card absolute right-0 top-[calc(100%+6px)] z-40 w-72 p-3 shadow-xl">
+                  <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
+                    <span>Notifications</span>
+                    <button
+                      type="button"
+                      onClick={() => setNotifOpen(false)}
+                      className="text-[11px] font-normal text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <div className="space-y-1.5 text-[11.5px]">
+                    {error && (
+                      <div className="rounded border border-rose-400/30 bg-rose-500/10 p-2 text-rose-700 dark:text-rose-200">
+                        {error}
+                      </div>
+                    )}
+                    {notice && (
+                      <div className="rounded border border-emerald-400/30 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-200">
+                        {notice}
+                      </div>
+                    )}
+                    {!error && !notice && (
+                      <p className="py-2 text-center text-slate-400">All quiet.</p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void refreshAll()}
+              disabled={!bridgeAvailable || loading}
+              title="Refresh"
+              aria-label="Refresh"
+              className="ld-btn h-8 w-8 p-0"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setAutoOpenCreateKey((k) => k + 1);
+                setSection("projects");
+              }}
+              className="ld-btn-primary h-8 whitespace-nowrap"
+            >
+              + New Laravel Project
+            </button>
+          </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+        <div className="studio-content flex-1 space-y-4 overflow-y-auto px-5 py-4">
           {!bridgeAvailable && (
-            <div className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-              Running in browser preview mode without the Tauri native bridge. Launch via the desktop shell to run live Windows checks.
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-[11.5px] text-amber-800 backdrop-blur-sm dark:border-amber-400/25 dark:text-amber-200">
+              <span>
+                Running in browser preview mode without the Tauri native bridge. Launch via the desktop shell (<code>npm run tauri dev</code> or the installed app) to run live Windows checks and runtime installs.
+              </span>
+              <span className="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold">
+                Preview Mode
+              </span>
             </div>
           )}
 
           {error && (
-            <div className="rounded border border-red-300 bg-red-50 p-3 text-xs text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-              {error}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 backdrop-blur-sm dark:border-red-400/30 dark:text-red-200">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="text-[11px] font-medium text-red-600 hover:underline dark:text-red-300 cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
           {notice && (
-            <div className="rounded border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
-              {notice}
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 backdrop-blur-sm dark:border-emerald-400/30 dark:text-emerald-200">
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300 cursor-pointer"
+              >
+                Dismiss
+              </button>
             </div>
+          )}
+
+          {section === "overview" && (
+            <PageBanner
+              icon={<Activity className="h-5 w-5" />}
+              iconGradient="from-emerald-500 to-teal-600"
+              title="System Doctor"
+              subtitle="Live Windows prerequisites, elevated helper verification, port conflicts, and storage health."
+              badge={doctor ? (doctor.is_loopback_bind ? "Loopback Safe" : "Check Bindings") : "Diagnostics"}
+            />
+          )}
+          {section === "databases" && (
+            <PageBanner
+              icon={<Database className="h-5 w-5" />}
+              iconGradient="from-cyan-500 to-blue-600"
+              title="Databases"
+              subtitle="Manage MySQL 8.4 LTS instances, databases, scoped users, verified backups, and server logs."
+              badge="MySQL 8.4 LTS"
+            />
+          )}
+          {section === "runtimes" && (
+            <PageBanner
+              icon={<Package className="h-5 w-5" />}
+              iconGradient="from-violet-500 to-fuchsia-600"
+              title="Runtime Manager"
+              subtitle="One-click Quick Setup, isolated PHP, Composer, Apache, MySQL runtimes, and verified archive imports."
+              badge="Isolated Stack"
+            />
+          )}
+          {section === "domains" && (
+            <PageBanner
+              icon={<Globe className="h-5 w-5" />}
+              iconGradient="from-sky-500 to-indigo-600"
+              title="Local Domains"
+              subtitle="Configure RFC 2606 *.test Apache VirtualHosts and safe diff-reviewed Windows hosts file sync."
+              badge={`${domains.length} Domains`}
+            />
+          )}
+          {section === "processes" && (
+            <PageBanner
+              icon={<Server className="h-5 w-5" />}
+              iconGradient="from-indigo-500 to-blue-600"
+              title="Services & Processes"
+              subtitle="Supervise managed local services with Windows Job Objects, health probes, and redacted logs."
+              badge={`${processes.length} Tracked`}
+            />
+          )}
+          {section === "logs" && (
+            <PageBanner
+              icon={<FileText className="h-5 w-5" />}
+              iconGradient="from-slate-600 to-slate-800"
+              title="Application Logs"
+              subtitle="Structured, redacted diagnostic tail from your LocalDev Studio runtime and supervision engine."
+              badge="Live Tail"
+            />
+          )}
+          {section === "settings" && (
+            <PageBanner
+              icon={<SettingsIcon className="h-5 w-5" />}
+              iconGradient="from-pink-500 to-purple-600"
+              title="Settings"
+              subtitle="Customize your Day / Night appearance, greeting profile, Data Root path, and service ports."
+              badge={isDarkEffective ? "Night Mode" : "Day Mode"}
+            />
+          )}
+
+          {section === "home" && (
+            <HomeDashboard
+              bridgeAvailable={bridgeAvailable}
+              doctor={doctor}
+              onboardingStatus={onboardingStatus}
+              phpOverview={phpOverview}
+              composerOverview={composerOverview}
+              mysqlOverview={mysqlOverview}
+              apacheOverview={apacheOverview}
+              stackStatus={stackStatus}
+              logs={logs}
+              projects={homeProjects}
+              projectServers={homeProjectServers}
+              busy={loading}
+              onCreateProject={() => {
+                setAutoOpenCreateKey((k) => k + 1);
+                setSection("projects");
+              }}
+              onOpenProjectDetail={(projectId) => {
+                setInitialProjectId(projectId);
+                setSection("projects");
+              }}
+              onOpenProjectUrl={(url) => {
+                void openProjectInBrowser(url).catch((e) => setError(formatError(e)));
+              }}
+              onOpenProjectTerminal={(projectId, projectName) => {
+                setTerminalProject({ id: projectId, name: projectName });
+              }}
+              onStartProjectServer={(projectId) => {
+                setLoading(true);
+                setError(null);
+                void startProjectServer(projectId)
+                  .then((srv) => {
+                    setNotice(srv.url ? `Dev server running at ${srv.url}.` : "Dev server started.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onOpenRuntimesTab={(tab) => {
+                setRuntimeTab(tab);
+                setSection("runtimes");
+              }}
+              onOpenDatabases={() => {
+                setRuntimeTab("mysql");
+                setSection("databases");
+              }}
+              onToggleApache={(start) => {
+                setLoading(true);
+                setError(null);
+                void (start ? startApache() : stopApache())
+                  .then(() => {
+                    setNotice(start ? "Apache started." : "Apache stopped gracefully.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onToggleMysql={(start) => {
+                const inst = mysqlOverview?.instances.find((i) => i.initialized);
+                if (!inst) return;
+                setLoading(true);
+                setError(null);
+                void (start ? startMysql(inst.id) : stopMysql(inst.id))
+                  .then(() => {
+                    setNotice(start ? `MySQL '${inst.id}' started.` : `MySQL '${inst.id}' stopped gracefully.`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+            />
           )}
 
           {onboardingStatus?.data_root_missing && (
@@ -874,6 +1374,16 @@ export default function App() {
             </>
           )}
 
+          {section === "overview" && !doctor && (
+            <div className="glass-card rounded-2xl p-6 text-center text-xs text-slate-600 dark:text-slate-300">
+              <Activity className="mx-auto mb-2 h-6 w-6 text-emerald-500 dark:text-cyan-400" />
+              <div className="font-semibold text-slate-900 dark:text-white">System Doctor Ready</div>
+              <p className="mt-1 text-slate-500 dark:text-slate-400">
+                Launch inside the LocalDev Studio desktop app to inspect Windows prerequisites, ports, and helper status.
+              </p>
+            </div>
+          )}
+
           {section === "projects" && (
             <ProjectsContainer
               bridgeAvailable={bridgeAvailable}
@@ -883,6 +1393,9 @@ export default function App() {
               composerOverview={composerOverview}
               mysqlOverview={mysqlOverview}
               apacheInstalled={(apacheOverview?.managed.length ?? 0) > 0}
+              autoOpenCreateKey={autoOpenCreateKey}
+              initialProjectId={initialProjectId}
+              onInitialProjectHandled={() => setInitialProjectId(null)}
               onNotify={(msg) => {
                 setError(null);
                 setNotice(msg);
@@ -912,11 +1425,11 @@ export default function App() {
             />
           )}
 
-          {section === "runtimes" && (
+          {(section === "runtimes" || section === "databases") && (
             <div className="space-y-4">
               {/* Clean Sub-Tabs */}
               <div
-                className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2 dark:border-slate-800"
+                className="flex flex-wrap gap-2 pb-1"
                 role="tablist"
                 aria-label="Runtime management tabs"
               >
@@ -952,16 +1465,18 @@ export default function App() {
                     role="tab"
                     aria-selected={runtimeTab === t.id}
                     onClick={() => setRuntimeTab(t.id)}
-                    className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium ${
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
                       runtimeTab === t.id
-                        ? "border-slate-900 bg-slate-900 text-white dark:border-sky-600 dark:bg-sky-600"
-                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                        ? "nav-pill-active text-white"
+                        : "border border-slate-900/10 bg-white/80 text-slate-600 hover:border-slate-900/20 hover:text-slate-900 dark:border-white/10 dark:bg-[#11172b]/80 dark:text-slate-300 dark:hover:border-white/25 dark:hover:text-white"
                     }`}
                   >
                     {t.id !== "quick" && t.id !== "import" && (
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          t.ok ? "bg-emerald-500" : "bg-slate-400"
+                          t.ok
+                            ? "bg-emerald-400 shadow-[0_0_6px_rgba(74,222,128,0.8)]"
+                            : "bg-slate-500"
                         }`}
                       />
                     )}
@@ -972,6 +1487,7 @@ export default function App() {
 
               {runtimeTab === "quick" && (
                 <QuickSetupSection
+                  bridgeAvailable={bridgeAvailable}
                   phpOverview={phpOverview}
                   composerOverview={composerOverview}
                   apacheOverview={apacheOverview}
@@ -997,6 +1513,7 @@ export default function App() {
                       .finally(() => setOffersLoading(false));
                   }}
                   onRequestDownloadInstall={(offer) => {
+                    if (!ensureBridge()) return;
                     setPending({
                       title: `Download and install ${offer.display_name}?`,
                       description: `Source: ${offer.download_url}\nLicense: ${offer.license}\nSHA-256: ${offer.expected_checksum}\n\nThe file will be downloaded to cache, verified via SHA-256 (aborted on mismatch), extracted into your isolated Data Root, and set as default if none is active.`,
@@ -1014,6 +1531,7 @@ export default function App() {
                     });
                   }}
                   onRequestInstallCoreBundle={() => {
+                    if (!ensureBridge()) return;
                     setPending({
                       title: "Install PHP + Composer + CA Bundle?",
                       description:
@@ -1032,6 +1550,7 @@ export default function App() {
                     });
                   }}
                   onRequestQuickSetupMysql={(runtimeId) => {
+                    if (!ensureBridge()) return;
                     setLoading(true);
                     setError(null);
                     void quickSetupMysql(runtimeId, null)
@@ -1045,6 +1564,7 @@ export default function App() {
                       .finally(() => setLoading(false));
                   }}
                   onRequestQuickImport={(archive) => {
+                    if (!ensureBridge()) return;
                     setPending({
                       title: `Import ${archive.filename}?`,
                       description: `Detected ${archive.guessed_kind?.toUpperCase() ?? "runtime"} (${archive.guessed_version ?? "local"}) from ${archive.source_label}.\nRuntime ID: ${archive.suggested_id ?? "auto"}\n\nThis archive has no pre-verified checksum manifest attached. LocalDev Studio will still run ZIP/PHAR safety validation and never overwrite existing installations.`,
@@ -1359,6 +1879,7 @@ export default function App() {
               {runtimeTab === "mysql" && (
               <MysqlManagerSection
                 overview={mysqlOverview}
+                phpMyAdmin={phpMyAdminStatus}
                 probe={mysqlProbe}
                 databases={mysqlDbs}
                 users={mysqlUsers}
@@ -1366,6 +1887,50 @@ export default function App() {
                 logs={mysqlLogs}
                 busy={loading}
                 onOpenOfficialUrl={requestOpenUrl}
+                onInstallPhpMyAdmin={() => {
+                  setPending({
+                    title: "Download and install official phpMyAdmin?",
+                    description:
+                      "Downloads the latest official phpMyAdmin release from files.phpmyadmin.net (GPLv2, SHA-256 verified) into <DataRoot>\\tools\\phpmyadmin\\.\n\nIt will be served strictly on 127.0.0.1 with cookie login (no passwords stored in config files).",
+                    confirmLabel: "Download & Install",
+                    run: async () => {
+                      setLoading(true);
+                      try {
+                        const st = await installPhpMyAdmin(true);
+                        setPhpMyAdminStatus(st);
+                        setNotice(`Installed phpMyAdmin ${st.version ?? ""}. Click Open phpMyAdmin to launch in Chrome.`);
+                      } finally {
+                        setLoading(false);
+                      }
+                    },
+                  });
+                }}
+                onOpenPhpMyAdmin={() => {
+                  setLoading(true);
+                  setError(null);
+                  void openPhpMyAdminInChrome()
+                    .then((st) => {
+                      setPhpMyAdminStatus(st);
+                      setNotice(
+                        st.chrome_detected
+                          ? `Opened phpMyAdmin in Google Chrome (${st.url ?? "127.0.0.1"}).`
+                          : `Opened phpMyAdmin in your default browser (${st.url ?? "127.0.0.1"}).`,
+                      );
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onStopPhpMyAdmin={() => {
+                  setLoading(true);
+                  setError(null);
+                  void stopPhpMyAdmin()
+                    .then((st) => {
+                      setPhpMyAdminStatus(st);
+                      setNotice("Stopped phpMyAdmin server.");
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
                 onSetActiveRuntime={(runtimeId) => {
                   setLoading(true);
                   setError(null);
@@ -1588,6 +2153,7 @@ export default function App() {
               )}
               {runtimeTab === "import" && (
               <RuntimeManagerPanel
+              bridgeAvailable={bridgeAvailable}
               guides={guides}
               runtimes={runtimes}
               detected={detectedArchives}
@@ -1832,6 +2398,77 @@ export default function App() {
             </section>
           )}
 
+          {section === "settings" && (
+            <div className="max-w-xl space-y-4">
+              <div className="glass-card rounded-2xl p-5 text-xs">
+                <div className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">
+                  Appearance (Day / Night Mode)
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: "light", label: "Day Mode", desc: "macOS Light", icon: <Sun className="h-4 w-4 text-amber-500" /> },
+                      { id: "dark", label: "Night Mode", desc: "Cosmic Dark", icon: <Moon className="h-4 w-4 text-indigo-400" /> },
+                      { id: "system", label: "Auto System", desc: "Follow OS", icon: <SettingsIcon className="h-4 w-4 text-slate-400" /> },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = themeMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setThemeMode(opt.id)}
+                        className={`flex flex-col items-start gap-1 rounded-xl border p-3 text-left transition cursor-pointer ${
+                          selected
+                            ? "border-blue-500/60 bg-blue-500/10 text-slate-900 shadow-sm dark:border-cyan-400/50 dark:bg-cyan-500/15 dark:text-white"
+                            : "border-slate-900/10 bg-white/60 text-slate-700 hover:border-slate-900/20 dark:border-white/10 dark:bg-slate-900/40 dark:text-slate-300 dark:hover:border-white/20"
+                        }`}
+                      >
+                        {opt.icon}
+                        <span className="font-semibold">{opt.label}</span>
+                        <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                          {opt.desc}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="glass-card rounded-2xl p-5 text-xs">
+                <div className="mb-3 text-sm font-semibold text-slate-900 dark:text-white">
+                  Profile
+                </div>
+                <label className="mb-1.5 block font-medium text-slate-700 dark:text-slate-300" htmlFor="display_name">
+                  Greeting Name
+                </label>
+                <input
+                  id="display_name"
+                  type="text"
+                  value={userName}
+                  onChange={(e) => {
+                    setUserName(e.target.value);
+                    try {
+                      localStorage.setItem("localdev.displayName", e.target.value || "Developer");
+                    } catch {
+                      /* ignore storage errors */
+                    }
+                  }}
+                  placeholder="Your name"
+                  className="w-full rounded-xl border px-3 py-2 text-xs"
+                />
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Shown on the Home greeting banner and sidebar profile.
+                </p>
+              </div>
+              {!draftSettings && (
+                <div className="glass-card rounded-2xl p-4 text-xs text-slate-500 dark:text-slate-400">
+                  Runtime path and port settings are available when running inside the LocalDev Studio desktop shell.
+                </div>
+              )}
+            </div>
+          )}
+
           {section === "settings" && draftSettings && (
             <form
               onSubmit={(e) => void handleSaveSettings(e)}
@@ -1930,7 +2567,7 @@ export default function App() {
               <div className="pt-1">
                 <button
                   type="submit"
-                  className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+                  className="btn-gradient-primary rounded-xl px-4 py-2 text-xs font-semibold text-white cursor-pointer"
                 >
                   Save Settings
                 </button>
@@ -1950,6 +2587,7 @@ export default function App() {
           canClose={!onboardingStatus.needs_onboarding}
           onInspectPath={inspectDataRoot}
           onPickFolder={async () => {
+            if (!ensureBridge()) return null;
             const picked = await openDialog({ directory: true, multiple: false });
             return typeof picked === "string" ? picked : null;
           }}
@@ -1994,18 +2632,54 @@ export default function App() {
         }}
       />
 
+      {terminalProject && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-4 backdrop-blur-sm sm:items-center"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Terminal for ${terminalProject.name}`}
+        >
+          <div className="ld-card w-full max-w-3xl space-y-3 p-4 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--ld-border)] pb-2">
+              <div className="text-[13.5px] font-semibold text-slate-900 dark:text-zinc-100">
+                Terminal — {terminalProject.name}
+              </div>
+              <button
+                type="button"
+                onClick={() => setTerminalProject(null)}
+                className="ld-btn px-2.5 py-1 text-[11px]"
+              >
+                Close
+              </button>
+            </div>
+            <ProjectTerminalPanel
+              projectId={terminalProject.id}
+              projectName={terminalProject.name}
+              serverRunning={Boolean(homeProjectServers[terminalProject.id]?.running)}
+              onRunArtisan={async (projectId, action) => {
+                const res = await runProjectArtisan(projectId, action);
+                setNotice(`artisan ${res.action} exited with code ${res.exit_code ?? "?"}.`);
+              }}
+              onOpenExternalPowerShell={(projectId) => {
+                void openProjectTerminal(projectId).catch((e) => setError(formatError(e)));
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {exitPromptServices && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
           aria-labelledby="exit-safety-title"
         >
-          <div className="w-full max-w-md space-y-3 rounded border border-slate-300 bg-white p-4 shadow-lg dark:border-slate-700 dark:bg-slate-900">
-            <h2 id="exit-safety-title" className="text-sm font-semibold">
+          <div className="glass-card w-full max-w-md space-y-3 rounded-2xl border border-white/15 p-5 shadow-2xl">
+            <h2 id="exit-safety-title" className="text-sm font-semibold text-white">
               Managed services are still running
             </h2>
-            <p className="text-xs text-slate-600 dark:text-slate-300">
+            <p className="text-xs text-slate-300">
               Active services: <strong>{exitPromptServices.join(", ")}</strong>. Choose how to close
               LocalDev Studio safely. MySQL is never force-killed.
             </p>
@@ -2013,7 +2687,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setExitPromptServices(null)}
-                className="rounded border border-slate-300 px-3 py-1 text-xs hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                className="btn-glass rounded-xl px-3 py-1.5 text-xs text-slate-200 cursor-pointer"
               >
                 Cancel
               </button>
@@ -2023,7 +2697,7 @@ export default function App() {
                   setExitPromptServices(null);
                   void quitAppWithMode("leave_running").catch((e) => setError(formatError(e)));
                 }}
-                className="rounded border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                className="rounded-xl border border-amber-400/35 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 cursor-pointer"
               >
                 Leave Running & Quit
               </button>
@@ -2045,7 +2719,7 @@ export default function App() {
                     })
                     .finally(() => setLoading(false));
                 }}
-                className="rounded bg-slate-900 px-3 py-1 text-xs font-medium text-white hover:bg-slate-800 dark:bg-sky-600"
+                className="btn-gradient-primary rounded-xl px-3.5 py-1.5 text-xs font-semibold text-white cursor-pointer"
               >
                 Stop All & Quit
               </button>

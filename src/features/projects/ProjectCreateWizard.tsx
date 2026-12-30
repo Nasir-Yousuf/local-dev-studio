@@ -114,22 +114,22 @@ export function ProjectCreateWizard({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="Create Laravel Project Wizard"
     >
-      <div className="w-full max-w-xl space-y-4 rounded border border-slate-300 bg-white p-4 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
-        <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-800">
-          <h2 className="text-sm font-semibold">Create Laravel Project</h2>
-          <div className="flex gap-1 text-[10px]">
+      <div className="glass-card w-full max-w-xl space-y-4 rounded-2xl border border-white/15 p-5 text-xs shadow-2xl">
+        <div className="flex items-center justify-between border-b border-white/10 pb-3">
+          <h2 className="text-sm font-semibold text-white">Create Laravel Project</h2>
+          <div className="flex gap-1.5 text-[10px]">
             {[1, 2, 3].map((n) => (
               <span
                 key={n}
-                className={`rounded px-2 py-0.5 font-medium ${
+                className={`rounded-full px-2.5 py-0.5 font-medium ${
                   step === n
-                    ? "bg-slate-900 text-white dark:bg-sky-600"
-                    : "bg-slate-100 text-slate-500 dark:bg-slate-800"
+                    ? "nav-pill-active text-white"
+                    : "border border-white/10 bg-slate-900/70 text-slate-400"
                 }`}
               >
                 Step {n}/3

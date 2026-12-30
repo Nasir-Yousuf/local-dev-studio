@@ -217,8 +217,15 @@ export type ArtisanAction =
   | { action: "route_clear" }
   | { action: "view_clear" }
   | { action: "optimize_clear" }
+  | { action: "schedule_run" }
   | { action: "key_generate"; confirmed: boolean }
   | { action: "db_seed"; confirmed: boolean };
+
+export interface ProjectServerLogsResult {
+  project_id: string;
+  running: boolean;
+  lines: string[];
+}
 
 export interface ArtisanExecutionResult {
   action: string;

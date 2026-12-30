@@ -21,6 +21,7 @@ import type {
 } from "../../types/ipc";
 
 interface QuickSetupSectionProps {
+  bridgeAvailable?: boolean;
   phpOverview: PhpOverview | null;
   composerOverview: ComposerOverview | null;
   apacheOverview: ApacheOverview | null;
@@ -41,6 +42,7 @@ interface QuickSetupSectionProps {
 }
 
 export function QuickSetupSection({
+  bridgeAvailable = true,
   phpOverview,
   composerOverview,
   apacheOverview,
@@ -60,6 +62,10 @@ export function QuickSetupSection({
   onOpenTab,
 }: QuickSetupSectionProps) {
   const [showExternal, setShowExternal] = useState(false);
+  const actionsDisabled = busy || !bridgeAvailable;
+  const desktopOnlyTitle = !bridgeAvailable
+    ? "Available only in the LocalDev Studio desktop app"
+    : undefined;
 
   const phpManaged = phpOverview?.managed ?? [];
   const compManaged = composerOverview?.managed ?? [];
@@ -107,7 +113,8 @@ export function QuickSetupSection({
       primary: phpOffer ? (
         <button
           type="button"
-          disabled={busy}
+          disabled={actionsDisabled}
+          title={desktopOnlyTitle}
           onClick={() => onRequestDownloadInstall(phpOffer)}
           className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
         >
@@ -116,7 +123,8 @@ export function QuickSetupSection({
       ) : (
         <button
           type="button"
-          disabled={busy || offersLoading}
+          disabled={actionsDisabled || offersLoading}
+          title={desktopOnlyTitle}
           onClick={onRefreshOffers}
           className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
         >
@@ -134,7 +142,8 @@ export function QuickSetupSection({
       primary: compOffer ? (
         <button
           type="button"
-          disabled={busy}
+          disabled={actionsDisabled}
+          title={desktopOnlyTitle}
           onClick={() => onRequestDownloadInstall(compOffer)}
           className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
         >
@@ -143,7 +152,8 @@ export function QuickSetupSection({
       ) : (
         <button
           type="button"
-          disabled={busy || offersLoading}
+          disabled={actionsDisabled || offersLoading}
+          title={desktopOnlyTitle}
           onClick={onRefreshOffers}
           className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
         >
@@ -161,7 +171,8 @@ export function QuickSetupSection({
       primary: caOffer ? (
         <button
           type="button"
-          disabled={busy}
+          disabled={actionsDisabled}
+          title={desktopOnlyTitle}
           onClick={() => onRequestDownloadInstall(caOffer)}
           className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
         >
@@ -170,7 +181,8 @@ export function QuickSetupSection({
       ) : (
         <button
           type="button"
-          disabled={busy || offersLoading}
+          disabled={actionsDisabled || offersLoading}
+          title={desktopOnlyTitle}
           onClick={onRefreshOffers}
           className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
         >
@@ -190,7 +202,8 @@ export function QuickSetupSection({
           {detectedApache && (
             <button
               type="button"
-              disabled={busy}
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               onClick={() => onRequestQuickImport(detectedApache)}
               className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
@@ -200,8 +213,10 @@ export function QuickSetupSection({
           {apacheGuide && (
             <button
               type="button"
+              disabled={!bridgeAvailable}
+              title={desktopOnlyTitle}
               onClick={() => onOpenOfficialUrl(apacheGuide.display_name, apacheGuide.official_url)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
             >
               <ExternalLink className="h-3 w-3" /> Download Official
             </button>
@@ -225,7 +240,8 @@ export function QuickSetupSection({
           {mysqlNeedsInit && onRequestQuickSetupMysql && mysqlManaged[0] && (
             <button
               type="button"
-              disabled={busy}
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               onClick={() => onRequestQuickSetupMysql(mysqlManaged[0].id)}
               className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
@@ -235,7 +251,8 @@ export function QuickSetupSection({
           {detectedMysql && mysqlManaged.length === 0 && (
             <button
               type="button"
-              disabled={busy}
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               onClick={() => onRequestQuickImport(detectedMysql)}
               className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
             >
@@ -245,8 +262,10 @@ export function QuickSetupSection({
           {mysqlGuide && mysqlManaged.length === 0 && (
             <button
               type="button"
+              disabled={!bridgeAvailable}
+              title={desktopOnlyTitle}
               onClick={() => onOpenOfficialUrl(mysqlGuide.display_name, mysqlGuide.official_url)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
             >
               <ExternalLink className="h-3 w-3" /> Download Official
             </button>
@@ -260,10 +279,10 @@ export function QuickSetupSection({
     <div className="space-y-4 text-xs">
       {/* One-Click Core Stack Banner */}
       {!coreReady && onRequestInstallCoreBundle && (
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-300 bg-sky-50 px-3 py-3 text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-100">
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-500/25 bg-gradient-to-r from-sky-50 via-indigo-50 to-purple-50 px-4 py-3.5 text-slate-900 shadow-sm dark:border-cyan-400/25 dark:from-cyan-950/60 dark:via-slate-900/80 dark:to-purple-950/50 dark:text-slate-100 dark:shadow-lg">
           <div className="min-w-0 flex-1">
-            <div className="font-semibold">Fastest Way to Start Laravel</div>
-            <p className="mt-0.5 text-[11px] text-sky-900 dark:text-sky-200">
+            <div className="text-[13px] font-semibold text-slate-900 dark:text-white">Fastest Way to Start Laravel</div>
+            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
               Install <strong>PHP (NTS x64)</strong>, <strong>Composer</strong>, and{" "}
               <strong>CA Bundle</strong> in one click (official HTTPS + SHA-256 verified). SQLite
               works out of the box — no MySQL download needed!
@@ -271,9 +290,10 @@ export function QuickSetupSection({
           </div>
           <button
             type="button"
-            disabled={busy}
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
             onClick={onRequestInstallCoreBundle}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+            className="btn-gradient-primary inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" /> Install PHP + Composer + CA Bundle
           </button>
@@ -292,7 +312,8 @@ export function QuickSetupSection({
           </div>
           <button
             type="button"
-            disabled={busy || offersLoading}
+            disabled={actionsDisabled || offersLoading}
+            title={desktopOnlyTitle}
             onClick={onRefreshOffers}
             className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
           >
@@ -361,7 +382,8 @@ export function QuickSetupSection({
                 </div>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={actionsDisabled}
+                  title={desktopOnlyTitle}
                   onClick={() => onRequestQuickImport(item)}
                   className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
                 >

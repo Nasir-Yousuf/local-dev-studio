@@ -657,6 +657,19 @@ export interface HostsBackupRow {
   notes: string | null;
 }
 
+export interface PhpMyAdminStatus {
+  installed: boolean;
+  version: string | null;
+  install_dir: string;
+  running: boolean;
+  port: number | null;
+  url: string | null;
+  mysql_port: number;
+  chrome_detected: boolean;
+  chrome_path: string | null;
+  last_error: string | null;
+}
+
 export interface HostsApplyResult {
   helper: HelperResponse;
   backup: HostsBackupRow;

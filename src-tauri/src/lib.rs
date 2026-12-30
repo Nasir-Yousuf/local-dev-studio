@@ -3,8 +3,10 @@ pub mod dev_server;
 pub mod domains_ipc;
 pub mod onboarding;
 pub mod orchestrator;
+pub mod phpmyadmin;
 pub mod projects_ipc;
 pub mod tasks;
+pub mod terminal_ipc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -139,6 +141,7 @@ const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     OFFICIAL_COMPOSER_HOME_URL,
     OFFICIAL_COMPOSER_DOWNLOAD_URL,
     OFFICIAL_COMPOSER_PUBKEYS_URL,
+    crate::phpmyadmin::OFFICIAL_PHPMYADMIN_HOME_URL,
 ];
 
 pub struct AppState {
@@ -4698,6 +4701,194 @@ fn project_open_terminal(state: State<'_, AppState>, project_id: String) -> Resu
     spawn_project_terminal(&plan)
 }
 
+#[tauri::command]
+async fn project_run_php_info(
+    state: State<'_, AppState>,
+    project_id: String,
+    flag: crate::terminal_ipc::PhpInfoFlag,
+) -> Result<ArtisanExecutionResult, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    let (root, php) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let root = resolve_validated_project_folder(&db, &project_id)?;
+        let row = db
+            .get_project(&project_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::NotFound, format!("Project '{project_id}' not found."))
+            })?;
+        let php_id = row
+            .php_runtime_id
+            .or_else(|| db.get_settings().ok().and_then(|s| s.default_php_runtime_id))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::PrerequisiteMissing,
+                    "No managed PHP runtime is assigned or set as default.",
+                )
+            })?;
+        let php = localdev_php::resolve_and_verify_cli_php(&paths, &db, &php_id)
+            .map_err(ApiError::from)?;
+        Ok((root, php))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    crate::terminal_ipc::run_project_php_info(
+        Path::new(&php.php_exe),
+        php.php_ini.as_deref().map(Path::new),
+        &root,
+        flag,
+        &state.redactor,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn project_get_server_logs(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<crate::terminal_ipc::ProjectServerLogsResult, ApiError> {
+    Ok(crate::terminal_ipc::get_project_server_logs(&state.process_manager, &project_id).await)
+}
+
+fn resolve_active_mysql_port_and_php(
+    state: &State<'_, AppState>,
+) -> Result<(StoragePaths, PathBuf, u16), ApiError> {
+    let db = state
+        .db
+        .lock()
+        .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+    let (settings, paths) = current_paths(&db)?;
+    let mysql_port = settings
+        .active_mysql_instance_id
+        .as_deref()
+        .and_then(|id| db.get_mysql_instance(id).ok().flatten())
+        .map(|row| row.port)
+        .unwrap_or(settings.mysql_port);
+    Ok((paths.clone(), paths.metadata_db_path(), mysql_port))
+}
+
+#[tauri::command]
+async fn phpmyadmin_get_status(
+    state: State<'_, AppState>,
+) -> Result<crate::phpmyadmin::PhpMyAdminStatus, ApiError> {
+    let (paths, _db_path, mysql_port) = resolve_active_mysql_port_and_php(&state)?;
+    Ok(crate::phpmyadmin::build_phpmyadmin_status(
+        &paths,
+        &state.process_manager,
+        mysql_port,
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn phpmyadmin_install(
+    state: State<'_, AppState>,
+    confirmed: bool,
+) -> Result<crate::phpmyadmin::PhpMyAdminStatus, ApiError> {
+    if !confirmed {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Explicit confirmation is required before downloading phpMyAdmin.",
+        ));
+    }
+    let (paths, _db_path, mysql_port) = resolve_active_mysql_port_and_php(&state)?;
+    let _ = crate::phpmyadmin::install_official_phpmyadmin(&paths, mysql_port).await?;
+    Ok(crate::phpmyadmin::build_phpmyadmin_status(
+        &paths,
+        &state.process_manager,
+        mysql_port,
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn phpmyadmin_start(
+    state: State<'_, AppState>,
+) -> Result<crate::phpmyadmin::PhpMyAdminStatus, ApiError> {
+    let _op_guard = state.stack_op_lock.lock().await;
+    ensure_not_shutting_down(&state.allow_exit, "start phpMyAdmin")?;
+    let (paths, db_path, mysql_port) = resolve_active_mysql_port_and_php(&state)?;
+    let paths_c = paths.clone();
+    let php = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let php_id = db
+            .get_settings()
+            .map_err(ApiError::from)?
+            .default_php_runtime_id
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::PrerequisiteMissing,
+                    "Install and select a managed PHP runtime before starting phpMyAdmin.",
+                )
+            })?;
+        let _ = crate::bundled::ensure_default_laravel_extensions(&paths_c, &db, &php_id);
+        localdev_php::resolve_and_verify_cli_php(&paths_c, &db, &php_id).map_err(ApiError::from)
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    let port = crate::phpmyadmin::start_phpmyadmin_server(
+        &state.process_manager,
+        &paths,
+        Path::new(&php.php_exe),
+        php.php_ini.as_deref().map(Path::new),
+        mysql_port,
+        Some(crate::phpmyadmin::PHPMYADMIN_DEFAULT_PORT),
+    )
+    .await?;
+    Ok(crate::phpmyadmin::build_phpmyadmin_status(
+        &paths,
+        &state.process_manager,
+        mysql_port,
+        Some(port),
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn phpmyadmin_stop(
+    state: State<'_, AppState>,
+) -> Result<crate::phpmyadmin::PhpMyAdminStatus, ApiError> {
+    let (paths, _db_path, mysql_port) = resolve_active_mysql_port_and_php(&state)?;
+    crate::phpmyadmin::stop_phpmyadmin_server(&state.process_manager).await?;
+    Ok(crate::phpmyadmin::build_phpmyadmin_status(
+        &paths,
+        &state.process_manager,
+        mysql_port,
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn phpmyadmin_open_in_chrome(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::phpmyadmin::PhpMyAdminStatus, ApiError> {
+    let status = phpmyadmin_start(state).await?;
+    if let Some(ref url) = status.url {
+        let opened_chrome = crate::phpmyadmin::launch_url_in_chrome(url)?;
+        if !opened_chrome {
+            let safe_url = validate_local_browser_url(url)?;
+            app.opener().open_url(&safe_url, None::<&str>).map_err(|e| {
+                ApiError::new(ErrorCode::IoError, "Failed to open phpMyAdmin in browser.")
+                    .with_detail(e.to_string())
+            })?;
+        }
+    }
+    Ok(status)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let bootstrap_paths = StoragePaths::from_env_with_data_root(PathBuf::from(DEFAULT_DATA_ROOT))
@@ -4945,6 +5136,13 @@ pub fn run() {
             project_open_folder,
             project_open_in_browser,
             project_open_terminal,
+            project_run_php_info,
+            project_get_server_logs,
+            phpmyadmin_get_status,
+            phpmyadmin_install,
+            phpmyadmin_start,
+            phpmyadmin_stop,
+            phpmyadmin_open_in_chrome,
             project_configure_sqlite,
             project_server_start,
             project_server_stop,

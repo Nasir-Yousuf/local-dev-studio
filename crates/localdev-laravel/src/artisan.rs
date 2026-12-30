@@ -40,6 +40,8 @@ pub enum ArtisanAction {
     RouteClear,
     ViewClear,
     OptimizeClear,
+    /// Runs scheduled tasks once (`artisan schedule:run`).
+    ScheduleRun,
     /// Requires explicit confirmation (`confirmed: true`) because it writes `APP_KEY` in `.env`.
     KeyGenerate {
         #[serde(default)]
@@ -64,6 +66,7 @@ impl ArtisanAction {
             ArtisanAction::RouteClear => "route:clear",
             ArtisanAction::ViewClear => "view:clear",
             ArtisanAction::OptimizeClear => "optimize:clear",
+            ArtisanAction::ScheduleRun => "schedule:run",
             ArtisanAction::KeyGenerate { .. } => "key:generate",
             ArtisanAction::DbSeed { .. } => "db:seed",
         }
@@ -143,6 +146,7 @@ pub fn build_artisan_args(
         ArtisanAction::RouteClear => args.push("route:clear".into()),
         ArtisanAction::ViewClear => args.push("view:clear".into()),
         ArtisanAction::OptimizeClear => args.push("optimize:clear".into()),
+        ArtisanAction::ScheduleRun => args.push("schedule:run".into()),
         ArtisanAction::KeyGenerate { confirmed } => {
             if !*confirmed {
                 return Err(LaravelError::Validation(

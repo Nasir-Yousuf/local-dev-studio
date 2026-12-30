@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { hasTauriBridge } from "../../api/client";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,6 +23,7 @@ import type {
 } from "../../types/ipc";
 
 interface RuntimeManagerPanelProps {
+  bridgeAvailable?: boolean;
   guides: OfficialVendorGuide[];
   runtimes: RuntimeMetadata[];
   detected: DetectedArchive[];
@@ -57,6 +59,7 @@ function VerificationBadge({ status }: { status: VerificationStatus }) {
 }
 
 export function RuntimeManagerPanel({
+  bridgeAvailable = true,
   guides,
   runtimes,
   detected,
@@ -78,8 +81,13 @@ export function RuntimeManagerPanel({
   const [checksum, setChecksum] = useState("");
   const [allowUnverified, setAllowUnverified] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const actionsDisabled = busy || !bridgeAvailable;
+  const desktopOnlyTitle = !bridgeAvailable
+    ? "Available only in the LocalDev Studio desktop app"
+    : undefined;
 
   async function pickArchive() {
+    if (!bridgeAvailable || !hasTauriBridge()) return;
     const selected = await open({
       multiple: false,
       directory: false,
@@ -127,7 +135,8 @@ export function RuntimeManagerPanel({
             <button
               type="button"
               onClick={onRecover}
-              disabled={busy}
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
             >
               <RefreshCw className="h-3 w-3" /> Recover Staging
@@ -135,7 +144,8 @@ export function RuntimeManagerPanel({
             <button
               type="button"
               onClick={onRescan}
-              disabled={busy}
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
             >
               <FolderSearch className="h-3 w-3" /> Rescan Disk
@@ -175,16 +185,20 @@ export function RuntimeManagerPanel({
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
+                        disabled={actionsDisabled}
+                        title={desktopOnlyTitle}
                         onClick={() => onValidate(rt.id)}
-                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
                       >
                         <ShieldCheck className="h-3 w-3" /> Validate
                       </button>
                       {rt.source !== "external_detected" && (
                         <button
                           type="button"
+                          disabled={actionsDisabled}
+                          title={desktopOnlyTitle}
                           onClick={() => onRequestRemove(rt)}
-                          className="inline-flex items-center gap-1 rounded border border-red-200 px-2 py-0.5 text-[11px] text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
+                          className="inline-flex items-center gap-1 rounded border border-red-200 px-2 py-0.5 text-[11px] text-red-700 hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950/40"
                         >
                           <Trash2 className="h-3 w-3" /> Remove
                         </button>
@@ -225,8 +239,10 @@ export function RuntimeManagerPanel({
               </div>
               <button
                 type="button"
+                disabled={!bridgeAvailable}
+                title={desktopOnlyTitle}
                 onClick={() => onOpenOfficialUrl(g.display_name, g.official_url)}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] font-medium hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
               >
                 <ExternalLink className="h-3 w-3" /> Official Page
               </button>
@@ -344,8 +360,10 @@ export function RuntimeManagerPanel({
             />
             <button
               type="button"
+              disabled={actionsDisabled}
+              title={desktopOnlyTitle}
               onClick={() => void pickArchive()}
-              className="rounded border border-slate-300 px-2.5 py-1 text-[11px] hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              className="rounded border border-slate-300 px-2.5 py-1 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
             >
               Browse…
             </button>
@@ -405,7 +423,8 @@ export function RuntimeManagerPanel({
 
         <button
           type="submit"
-          disabled={busy}
+          disabled={actionsDisabled}
+          title={desktopOnlyTitle}
           className="rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
         >
           Import Safely into Staging

@@ -151,11 +151,11 @@ describe("Laravel Project Manager UI (Phase 5 M5)", () => {
         onCancelTask={noop}
       />,
     );
-    expect(screen.getByText("Shop App")).toBeInTheDocument();
-    expect(screen.getByText("Broken Blog")).toBeInTheDocument();
+    expect(screen.getAllByText("Shop App").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Broken Blog").length).toBeGreaterThanOrEqual(1);
 
     fireEvent.change(screen.getByLabelText("Filter by health"), { target: { value: "healthy" } });
-    expect(screen.getByText("Shop App")).toBeInTheDocument();
+    expect(screen.getAllByText("Shop App").length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText("Broken Blog")).not.toBeInTheDocument();
   });
 

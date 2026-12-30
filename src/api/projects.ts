@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { tauriInvoke } from "./client";
 import type { VirtualHostApplyResult } from "../types/ipc";
 import type {
   ArtisanAction,
@@ -18,6 +18,7 @@ import type {
   ProjectDiscoveryReport,
   ProjectHealthCheckResult,
   ProjectRegisterRequest,
+  ProjectServerLogsResult,
   ProjectServerStatus,
   ProjectSummaryView,
   ProjectSyncVhostRequest,
@@ -27,30 +28,30 @@ import type {
 } from "../types/projects";
 
 export async function listProjects(): Promise<ProjectSummaryView[]> {
-  return invoke<ProjectSummaryView[]>("project_list");
+  return tauriInvoke<ProjectSummaryView[]>("project_list");
 }
 
 export async function discoverProject(path: string): Promise<ProjectDiscoveryReport> {
-  return invoke<ProjectDiscoveryReport>("project_discover", { path });
+  return tauriInvoke<ProjectDiscoveryReport>("project_discover", { path });
 }
 
 export async function registerProject(request: ProjectRegisterRequest): Promise<ProjectDbRow> {
-  return invoke<ProjectDbRow>("project_register", { request });
+  return tauriInvoke<ProjectDbRow>("project_register", { request });
 }
 
 export async function getProjectDetail(projectId: string): Promise<ProjectDetailView> {
-  return invoke<ProjectDetailView>("project_get_detail", { projectId });
+  return tauriInvoke<ProjectDetailView>("project_get_detail", { projectId });
 }
 
 export async function createLaravelProject(
   request: CreateLaravelProjectRequest,
   taskId: string | null = null,
 ): Promise<CreateLaravelProjectResult> {
-  return invoke<CreateLaravelProjectResult>("project_create", { request, taskId });
+  return tauriInvoke<CreateLaravelProjectResult>("project_create", { request, taskId });
 }
 
 export async function renameProject(projectId: string, name: string): Promise<ProjectDbRow> {
-  return invoke<ProjectDbRow>("project_rename", { projectId, name });
+  return tauriInvoke<ProjectDbRow>("project_rename", { projectId, name });
 }
 
 export async function updateProjectRuntimes(
@@ -58,7 +59,7 @@ export async function updateProjectRuntimes(
   phpRuntimeId: string | null,
   composerRuntimeId: string | null,
 ): Promise<ProjectDbRow> {
-  return invoke<ProjectDbRow>("project_update_runtimes", {
+  return tauriInvoke<ProjectDbRow>("project_update_runtimes", {
     projectId,
     phpRuntimeId,
     composerRuntimeId,
@@ -68,28 +69,28 @@ export async function updateProjectRuntimes(
 export async function syncProjectVhost(
   request: ProjectSyncVhostRequest,
 ): Promise<VirtualHostApplyResult> {
-  return invoke<VirtualHostApplyResult>("project_sync_vhost", { request });
+  return tauriInvoke<VirtualHostApplyResult>("project_sync_vhost", { request });
 }
 
 export async function setProjectEnabled(
   projectId: string,
   enabled: boolean,
 ): Promise<VirtualHostApplyResult> {
-  return invoke<VirtualHostApplyResult>("project_set_enabled", { projectId, enabled });
+  return tauriInvoke<VirtualHostApplyResult>("project_set_enabled", { projectId, enabled });
 }
 
 export async function checkProjectHealth(projectId: string): Promise<ProjectHealthCheckResult> {
-  return invoke<ProjectHealthCheckResult>("project_check_health", { projectId });
+  return tauriInvoke<ProjectHealthCheckResult>("project_check_health", { projectId });
 }
 
 export async function unregisterProject(
   request: ProjectUnregisterRequest,
 ): Promise<ProjectUnregisterResult> {
-  return invoke<ProjectUnregisterResult>("project_unregister", { request });
+  return tauriInvoke<ProjectUnregisterResult>("project_unregister", { request });
 }
 
 export async function previewKeyGenerate(projectId: string): Promise<EnvDiffPreview> {
-  return invoke<EnvDiffPreview>("project_artisan_preview_key_generate", { projectId });
+  return tauriInvoke<EnvDiffPreview>("project_artisan_preview_key_generate", { projectId });
 }
 
 export async function runProjectArtisan(
@@ -97,7 +98,7 @@ export async function runProjectArtisan(
   action: ArtisanAction,
   taskId: string | null = null,
 ): Promise<ArtisanExecutionResult> {
-  return invoke<ArtisanExecutionResult>("project_artisan_run", {
+  return tauriInvoke<ArtisanExecutionResult>("project_artisan_run", {
     projectId,
     action,
     taskId,
@@ -105,7 +106,7 @@ export async function runProjectArtisan(
 }
 
 export async function listProjectLogs(projectId: string): Promise<LaravelLogFile[]> {
-  return invoke<LaravelLogFile[]>("project_list_logs", { projectId });
+  return tauriInvoke<LaravelLogFile[]>("project_list_logs", { projectId });
 }
 
 export async function readProjectLogTail(
@@ -114,7 +115,7 @@ export async function readProjectLogTail(
   maxLines = 200,
   offsetFromEnd = 0,
 ): Promise<LaravelLogTailResult> {
-  return invoke<LaravelLogTailResult>("project_read_logs", {
+  return tauriInvoke<LaravelLogTailResult>("project_read_logs", {
     projectId,
     filename,
     maxLines,
@@ -126,14 +127,14 @@ export async function readProjectEnv(
   projectId: string,
   revealKeys: string[] = [],
 ): Promise<EnvView> {
-  return invoke<EnvView>("project_env_read", { projectId, revealKeys });
+  return tauriInvoke<EnvView>("project_env_read", { projectId, revealKeys });
 }
 
 export async function previewProjectEnvUpdate(
   projectId: string,
   edits: EnvEdit[],
 ): Promise<EnvDiffPreview> {
-  return invoke<EnvDiffPreview>("project_env_preview_update", { projectId, edits });
+  return tauriInvoke<EnvDiffPreview>("project_env_preview_update", { projectId, edits });
 }
 
 export async function applyProjectEnvUpdate(
@@ -142,7 +143,7 @@ export async function applyProjectEnvUpdate(
   edits: EnvEdit[],
   confirmed: boolean,
 ): Promise<EnvApplyResult> {
-  return invoke<EnvApplyResult>("project_env_apply_update", {
+  return tauriInvoke<EnvApplyResult>("project_env_apply_update", {
     request: {
       project_id: projectId,
       expected_sha256: expectedSha256,
@@ -159,7 +160,7 @@ export async function previewProjectDbProvision(
   dbUser: string,
   dbHost = "127.0.0.1",
 ): Promise<DbProvisionPreview> {
-  return invoke<DbProvisionPreview>("project_provision_db_preview", {
+  return tauriInvoke<DbProvisionPreview>("project_provision_db_preview", {
     projectId,
     mysqlInstanceId,
     dbName,
@@ -178,7 +179,7 @@ export async function applyProjectDbProvision(
   expectedEnvSha256: string | null,
   confirmed: boolean,
 ): Promise<DbProvisionResult> {
-  return invoke<DbProvisionResult>("project_provision_db_apply", {
+  return tauriInvoke<DbProvisionResult>("project_provision_db_apply", {
     request: {
       project_id: projectId,
       mysql_instance_id: mysqlInstanceId,
@@ -193,43 +194,56 @@ export async function applyProjectDbProvision(
 }
 
 export async function openProjectFolder(projectId: string): Promise<void> {
-  return invoke<void>("project_open_folder", { projectId });
+  return tauriInvoke<void>("project_open_folder", { projectId });
 }
 
 export async function openProjectTerminal(projectId: string): Promise<void> {
-  return invoke<void>("project_open_terminal", { projectId });
+  return tauriInvoke<void>("project_open_terminal", { projectId });
 }
 
 export async function openProjectInBrowser(url: string): Promise<void> {
-  return invoke<void>("project_open_in_browser", { url });
+  return tauriInvoke<void>("project_open_in_browser", { url });
 }
 
 export async function configureProjectSqlite(
   projectId: string,
   runMigrations = true,
 ): Promise<SqliteConfigureResult> {
-  return invoke<SqliteConfigureResult>("project_configure_sqlite", {
+  return tauriInvoke<SqliteConfigureResult>("project_configure_sqlite", {
     projectId,
     runMigrations,
   });
 }
 
 export async function startProjectServer(projectId: string): Promise<ProjectServerStatus> {
-  return invoke<ProjectServerStatus>("project_server_start", { projectId });
+  return tauriInvoke<ProjectServerStatus>("project_server_start", { projectId });
 }
 
 export async function stopProjectServer(projectId: string): Promise<ProjectServerStatus> {
-  return invoke<ProjectServerStatus>("project_server_stop", { projectId });
+  return tauriInvoke<ProjectServerStatus>("project_server_stop", { projectId });
 }
 
 export async function restartProjectServer(projectId: string): Promise<ProjectServerStatus> {
-  return invoke<ProjectServerStatus>("project_server_restart", { projectId });
+  return tauriInvoke<ProjectServerStatus>("project_server_restart", { projectId });
 }
 
 export async function getProjectServerStatus(projectId: string): Promise<ProjectServerStatus> {
-  return invoke<ProjectServerStatus>("project_server_status", { projectId });
+  return tauriInvoke<ProjectServerStatus>("project_server_status", { projectId });
 }
 
 export async function listProjectServers(): Promise<ProjectServerStatus[]> {
-  return invoke<ProjectServerStatus[]>("project_list_servers");
+  return tauriInvoke<ProjectServerStatus[]>("project_list_servers");
+}
+
+export async function runProjectPhpInfo(
+  projectId: string,
+  flag: "version" | "modules",
+): Promise<ArtisanExecutionResult> {
+  return tauriInvoke<ArtisanExecutionResult>("project_run_php_info", { projectId, flag });
+}
+
+export async function getProjectServerLogs(
+  projectId: string,
+): Promise<ProjectServerLogsResult> {
+  return tauriInvoke<ProjectServerLogsResult>("project_get_server_logs", { projectId });
 }

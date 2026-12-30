@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { hasTauriBridge } from "../../api/client";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -168,6 +169,7 @@ export function ComposerManagerSection({
   const canExecute = Boolean(activePhp && activeId) && !busy;
 
   async function pickFile(target: "phar" | "sig" | "pub") {
+    if (!hasTauriBridge()) return;
     const filterMap = {
       phar: { name: "Composer PHAR", extensions: ["phar"] },
       sig: { name: "Signature File", extensions: ["sig"] },
@@ -185,6 +187,7 @@ export function ComposerManagerSection({
   }
 
   async function pickProjectDir() {
+    if (!hasTauriBridge()) return;
     const selected = await open({ multiple: false, directory: true });
     if (typeof selected === "string") setProjectDir(selected);
   }

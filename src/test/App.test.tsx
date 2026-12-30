@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { vi } from "vitest";
 import App from "../App";
+import { hasTauriBridge, installCoreBundle } from "../api/client";
+import { listProjects } from "../api/projects";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
   ProcessDiagnosticsPanel,
@@ -11,6 +13,7 @@ import { ComposerManagerSection } from "../features/runtimes/ComposerManagerSect
 import { MysqlManagerSection } from "../features/runtimes/MysqlManagerSection";
 import { DomainsPanel } from "../features/domains/DomainsPanel";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
+import { QuickSetupSection } from "../features/runtimes/QuickSetupSection";
 import { RuntimeManagerPanel } from "../features/runtimes/RuntimeManagerPanel";
 import { ALL_ERROR_CODES } from "../types/ipc";
 import type {
@@ -24,17 +27,34 @@ import type {
 } from "../types/ipc";
 
 describe("LocalDev Studio Shell & Diagnostics", () => {
-  it("renders navigation and preview notice without Tauri bridge", () => {
+  it("renders redesigned Overview dashboard, navigation, and preview notice without Tauri bridge", () => {
     render(<App />);
     expect(screen.getByText("LocalDev Studio")).toBeInTheDocument();
-    expect(screen.getByText("System Doctor")).toBeInTheDocument();
+    expect(screen.getAllByText("Overview").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Projects").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Databases")).toBeInTheDocument();
+    expect(screen.getByText("Services")).toBeInTheDocument();
+    expect(screen.getByText("Local Domains")).toBeInTheDocument();
     expect(screen.getByText("Runtimes")).toBeInTheDocument();
-    expect(screen.getByText("Processes")).toBeInTheDocument();
-    expect(screen.getByText("App Logs")).toBeInTheDocument();
-    expect(screen.getByText("Settings")).toBeInTheDocument();
+    expect(screen.getAllByText("System Doctor").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Logs")).toBeInTheDocument();
+    expect(screen.getAllByText("Settings").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Recent Activity")).toBeInTheDocument();
+    expect(screen.getByText("Framework & Runtime")).toBeInTheDocument();
+    expect(screen.getByText("Local URL")).toBeInTheDocument();
+    expect(screen.getByText("Actions")).toBeInTheDocument();
+    expect(screen.getAllByText("Terminal").length).toBeGreaterThanOrEqual(1);
     expect(
       screen.getByText(/without the Tauri native bridge/i),
     ).toBeInTheDocument();
+  });
+
+  it("toggles Light and Dark theme from the header button", () => {
+    render(<App />);
+    const toggle = screen.getByRole("button", { name: /Switch to Dark Mode|Switch to Light Mode/i });
+    const wasDark = document.documentElement.classList.contains("dark");
+    fireEvent.click(toggle);
+    expect(document.documentElement.classList.contains("dark")).toBe(!wasDark);
   });
 
   it("ConfirmDialog gates actions behind explicit user confirmation", () => {
@@ -689,5 +709,71 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
       "CONFLICT",
       "INTERNAL_ERROR",
     ]);
+  });
+
+  it("guards Tauri IPC calls when native bridge is missing or malformed", async () => {
+    const win = window as Window & { __TAURI_INTERNALS__?: { invoke?: unknown } };
+    const original = win.__TAURI_INTERNALS__;
+    try {
+      delete win.__TAURI_INTERNALS__;
+      expect(hasTauriBridge()).toBe(false);
+
+      await expect(installCoreBundle(true)).rejects.toMatchObject({
+        code: "PREREQUISITE_MISSING",
+        retryable: false,
+      });
+      await expect(listProjects()).rejects.toMatchObject({
+        code: "PREREQUISITE_MISSING",
+        retryable: false,
+      });
+
+      win.__TAURI_INTERNALS__ = {};
+      expect(hasTauriBridge()).toBe(false);
+    } finally {
+      if (original === undefined) delete win.__TAURI_INTERNALS__;
+      else win.__TAURI_INTERNALS__ = original;
+    }
+  });
+
+  it("disables QuickSetupSection native actions in browser preview mode", () => {
+    render(
+      <QuickSetupSection
+        bridgeAvailable={false}
+        phpOverview={null}
+        composerOverview={null}
+        apacheOverview={null}
+        mysqlOverview={null}
+        caBundle={null}
+        guides={[]}
+        detected={[]}
+        offers={[]}
+        offersLoading={false}
+        busy={false}
+        onRefreshOffers={vi.fn()}
+        onRequestDownloadInstall={vi.fn()}
+        onRequestInstallCoreBundle={vi.fn()}
+        onRequestQuickImport={vi.fn()}
+        onOpenOfficialUrl={vi.fn()}
+        onOpenTab={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Check Official Versions/i })).toBeDisabled();
+  });
+
+  it("disables Runtimes actions in App preview mode without throwing invoke error", () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /^Runtimes$/i }));
+
+    expect(
+      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Check Official Versions/i })).toBeDisabled();
+    expect(
+      screen.queryByText(/Cannot read properties of undefined \(reading 'invoke'\)/i),
+    ).not.toBeInTheDocument();
   });
 });

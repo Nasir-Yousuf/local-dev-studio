@@ -23,10 +23,12 @@ import type {
   MysqlOverview,
   MysqlState,
   MysqlUserInfo,
+  PhpMyAdminStatus,
 } from "../../types/ipc";
 
 interface MysqlManagerSectionProps {
   overview: MysqlOverview | null;
+  phpMyAdmin?: PhpMyAdminStatus | null;
   probe: MysqlIdentityProbe | null;
   databases: DatabaseInfo[];
   users: MysqlUserInfo[];
@@ -37,6 +39,9 @@ interface MysqlManagerSectionProps {
   onSetActiveRuntime: (runtimeId: string | null) => void;
   onCreateInstance: (runtimeId: string, instanceId: string, port: number) => void;
   onQuickSetup?: (runtimeId: string) => void;
+  onInstallPhpMyAdmin?: () => void;
+  onOpenPhpMyAdmin?: () => void;
+  onStopPhpMyAdmin?: () => void;
   onRequestInitialize: (inst: MysqlInstanceSummary) => void;
   onStart: (instanceId: string) => void;
   onStop: (instanceId: string) => void;
@@ -150,6 +155,7 @@ function InstallCard({
 
 export function MysqlManagerSection({
   overview,
+  phpMyAdmin,
   probe,
   databases,
   users,
@@ -160,6 +166,9 @@ export function MysqlManagerSection({
   onSetActiveRuntime,
   onCreateInstance,
   onQuickSetup,
+  onInstallPhpMyAdmin,
+  onOpenPhpMyAdmin,
+  onStopPhpMyAdmin,
   onRequestInitialize,
   onStart,
   onStop,
@@ -191,9 +200,125 @@ export function MysqlManagerSection({
   const instances = overview?.instances ?? [];
   const activeInst =
     instances.find((i) => i.id === selectedInstId) ?? instances[0] ?? null;
+  const activeInstRunning = Boolean(
+    activeInst &&
+      (activeInst.state === "Running" ||
+        activeInst.state === "Healthy" ||
+        activeInst.state === "Degraded"),
+  );
 
   return (
-    <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
+    <div className="space-y-4 text-xs">
+      {/* Quick Database Server Toggle + phpMyAdmin Bar */}
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="ld-card flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/10 text-sky-600 dark:text-sky-400">
+              <Database className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <div className="text-[13px] font-semibold text-slate-900 dark:text-zinc-100">
+                MySQL Server
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                {activeInst
+                  ? `${activeInst.id} · ${activeInst.bind_address}:${activeInst.port} · ${activeInstRunning ? "Running" : "Stopped"}`
+                  : "No initialized instance yet"}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2.5">
+            <span
+              className={`text-[11.5px] font-medium ${
+                activeInstRunning
+                  ? "text-emerald-600 dark:text-emerald-400"
+                  : "text-slate-500 dark:text-zinc-400"
+              }`}
+            >
+              {activeInstRunning ? "On" : "Off"}
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={activeInstRunning}
+              aria-label="Toggle MySQL Server"
+              disabled={busy || !activeInst?.initialized}
+              onClick={() => {
+                if (!activeInst) return;
+                if (activeInstRunning) onStop(activeInst.id);
+                else onStart(activeInst.id);
+              }}
+              className={`ld-switch ${activeInstRunning ? "ld-switch-on" : "ld-switch-off"}`}
+            >
+              <span
+                className={`ld-switch-thumb ${
+                  activeInstRunning ? "translate-x-[18px]" : "translate-x-0"
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+
+        <div className="ld-card flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-slate-900 dark:text-zinc-100">
+              <span>phpMyAdmin</span>
+              {phpMyAdmin?.installed && (
+                <span className={phpMyAdmin.running ? "ld-pill-ready" : "ld-pill-muted"}>
+                  {phpMyAdmin.running ? `Running :${phpMyAdmin.port}` : `v${phpMyAdmin.version ?? "Ready"}`}
+                </span>
+              )}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-zinc-400">
+              {phpMyAdmin?.installed
+                ? phpMyAdmin.chrome_detected
+                  ? "Opens locally in Google Chrome (127.0.0.1 only, cookie login)"
+                  : "Opens locally in your default browser (127.0.0.1 only)"
+                : "Optional GPLv2 database UI served on 127.0.0.1"}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {phpMyAdmin?.installed ? (
+              <>
+                {onOpenPhpMyAdmin && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onOpenPhpMyAdmin}
+                    className="ld-btn-primary"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    Open phpMyAdmin
+                  </button>
+                )}
+                {phpMyAdmin.running && onStopPhpMyAdmin && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onStopPhpMyAdmin}
+                    className="ld-btn"
+                  >
+                    Stop
+                  </button>
+                )}
+              </>
+            ) : (
+              onInstallPhpMyAdmin && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onInstallPhpMyAdmin}
+                  className="ld-btn-primary"
+                >
+                  Install phpMyAdmin
+                </button>
+              )
+            )}
+          </div>
+        </div>
+      </div>
+
+      <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
         <span className="inline-flex items-center gap-1.5 font-semibold">
           <Database className="h-3.5 w-3.5" /> MySQL Community Server (8.4 LTS)
@@ -725,5 +850,6 @@ export function MysqlManagerSection({
         </p>
       )}
     </section>
+    </div>
   );
 }

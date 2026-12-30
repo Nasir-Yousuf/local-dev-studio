@@ -248,12 +248,12 @@ export function DomainsPanel({
       {/* Hosts Diff Confirmation Modal */}
       {diffPreview && diffMode && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
           aria-labelledby="hosts-diff-title"
         >
-          <div className="w-full max-w-2xl space-y-3 rounded border border-slate-300 bg-white p-4 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+          <div className="glass-card w-full max-w-2xl space-y-3 rounded-2xl border border-white/15 p-5 shadow-2xl">
             <h2 id="hosts-diff-title" className="text-sm font-semibold">
               {diffMode === "remove"
                 ? "Remove LocalDev Managed Hosts Block?"

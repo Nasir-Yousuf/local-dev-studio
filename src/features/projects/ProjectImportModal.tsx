@@ -36,12 +36,12 @@ export function ProjectImportModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
       aria-label="Import Existing Laravel Project"
     >
-      <div className="w-full max-w-lg space-y-3 rounded border border-slate-300 bg-white p-4 text-xs shadow-lg dark:border-slate-700 dark:bg-slate-900">
+      <div className="glass-card w-full max-w-lg space-y-3 rounded-2xl border border-white/15 p-5 text-xs shadow-2xl">
         <div className="flex items-center justify-between">
           <h2 className="text-sm font-semibold">Import Existing Laravel Project</h2>
           <span className="text-[10px] text-slate-500">Read-only scan · zero file changes</span>

@@ -7,10 +7,10 @@ pub mod verify;
 
 pub use catalog::{
     ALLOWED_DOWNLOAD_HOSTS, AvailableRuntimeOffer, MAX_CA_BUNDLE_DOWNLOAD_BYTES,
-    MAX_COMPOSER_DOWNLOAD_BYTES, MAX_PHP_DOWNLOAD_BYTES, download_verified_file,
-    fetch_ca_bundle_latest, fetch_composer_latest, fetch_php_latest_nts_x64,
-    parse_composer_versions_json, parse_php_releases_json, parse_sha256_sum_line,
-    validate_allowed_download_url,
+    MAX_COMPOSER_DOWNLOAD_BYTES, MAX_PHP_DOWNLOAD_BYTES, MAX_PHPMYADMIN_DOWNLOAD_BYTES,
+    build_phpmyadmin_offer, download_verified_file, fetch_ca_bundle_latest, fetch_composer_latest,
+    fetch_php_latest_nts_x64, fetch_phpmyadmin_latest, parse_composer_versions_json,
+    parse_php_releases_json, parse_sha256_sum_line, validate_allowed_download_url,
 };
 pub use error::RuntimeError;
 pub use extract::{

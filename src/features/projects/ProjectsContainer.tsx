@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { cancelTask, listTasks } from "../../api/client";
+import { cancelTask, createBridgeUnavailableError, listTasks } from "../../api/client";
 import {
   applyProjectDbProvision,
   applyProjectEnvUpdate,
@@ -53,6 +53,9 @@ interface ProjectsContainerProps {
   composerOverview: ComposerOverview | null;
   mysqlOverview: MysqlOverview | null;
   apacheInstalled?: boolean;
+  autoOpenCreateKey?: number;
+  initialProjectId?: string | null;
+  onInitialProjectHandled?: () => void;
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
   onGoToRuntimes?: () => void;
@@ -75,6 +78,9 @@ export function ProjectsContainer({
   composerOverview,
   mysqlOverview,
   apacheInstalled = false,
+  autoOpenCreateKey = 0,
+  initialProjectId = null,
+  onInitialProjectHandled,
   onNotify,
   onError,
   onGoToRuntimes,
@@ -115,6 +121,15 @@ export function ProjectsContainer({
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridgeAvailable]);
+
+  useEffect(() => {
+    if (!initialProjectId || !bridgeAvailable) return;
+    void runBusy(async () => {
+      await reloadDetail(initialProjectId);
+      onInitialProjectHandled?.();
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialProjectId, bridgeAvailable]);
 
   async function runBusy(fn: () => Promise<void>) {
     setBusy(true);
@@ -207,6 +222,7 @@ export function ProjectsContainer({
       artisanResult={artisanResult}
       logTail={logTail}
       servers={servers}
+      autoOpenCreateKey={autoOpenCreateKey}
       busy={busy}
       onSelectProject={(id) =>
         void runBusy(async () => {
@@ -221,7 +237,10 @@ export function ProjectsContainer({
       }
       onClearSelection={() => setSelectedDetail(null)}
       onPickFolder={async () => {
-        if (!bridgeAvailable) return null;
+        if (!bridgeAvailable) {
+          onError(fmtErr(createBridgeUnavailableError()));
+          return null;
+        }
         const picked = await openDialog({ directory: true, multiple: false });
         return typeof picked === "string" ? picked : null;
       }}

@@ -11,7 +11,13 @@ use sha2::{Digest, Sha256};
 use crate::error::RuntimeError;
 use crate::model::ChecksumAlgorithm;
 
-pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["windows.php.net", "getcomposer.org", "curl.se"];
+pub const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "windows.php.net",
+    "getcomposer.org",
+    "curl.se",
+    "files.phpmyadmin.net",
+    "www.phpmyadmin.net",
+];
 
 pub const PHP_RELEASES_JSON_URL: &str = "https://windows.php.net/downloads/releases/releases.json";
 pub const PHP_RELEASES_BASE_URL: &str = "https://windows.php.net/downloads/releases/";
@@ -23,6 +29,9 @@ pub const CURL_CA_BUNDLE_SHA256_URL: &str = "https://curl.se/ca/cacert.pem.sha25
 pub const MAX_PHP_DOWNLOAD_BYTES: u64 = 150 * 1024 * 1024;
 pub const MAX_COMPOSER_DOWNLOAD_BYTES: u64 = 15 * 1024 * 1024;
 pub const MAX_CA_BUNDLE_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_PHPMYADMIN_DOWNLOAD_BYTES: u64 = 40 * 1024 * 1024;
+pub const PHPMYADMIN_FALLBACK_VERSION: &str = "5.2.2";
+pub const PHPMYADMIN_LATEST_JSON_URL: &str = "https://www.phpmyadmin.net/home_page/version.json";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FETCH_ATTEMPTS: usize = 3;
@@ -383,6 +392,64 @@ pub async fn download_verified_file(
     })?;
 
     Ok(dest_path.to_path_buf())
+}
+
+/// Parses `https://www.phpmyadmin.net/home_page/version.json` to discover the latest stable
+/// phpMyAdmin release and returns a verified download offer (with `.sha256` checksum).
+pub fn build_phpmyadmin_offer(version: &str, expected_sha256: String) -> Result<AvailableRuntimeOffer, RuntimeError> {
+    let clean_ver = version.trim();
+    if clean_ver.is_empty()
+        || !clean_ver
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(RuntimeError::Validation(format!(
+            "Invalid phpMyAdmin version string '{clean_ver}'."
+        )));
+    }
+    let sha = expected_sha256.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RuntimeError::Validation(
+            "phpMyAdmin SHA-256 checksum is invalid.".into(),
+        ));
+    }
+    let filename = format!("phpMyAdmin-{clean_ver}-all-languages.zip");
+    let download_url = format!("https://files.phpmyadmin.net/phpMyAdmin/{clean_ver}/{filename}");
+    validate_allowed_download_url(&download_url)?;
+    Ok(AvailableRuntimeOffer {
+        offer_kind: "phpmyadmin".into(),
+        display_name: format!("phpMyAdmin {clean_ver}"),
+        id: format!("phpmyadmin-{clean_ver}"),
+        version: clean_ver.to_string(),
+        arch: "all".into(),
+        filename,
+        download_url,
+        checksum_algorithm: ChecksumAlgorithm::Sha256,
+        expected_checksum: sha,
+        license: "GPLv2".into(),
+        notes: "Official phpMyAdmin web interface served locally on 127.0.0.1 only.".into(),
+    })
+}
+
+/// Fetches the latest stable phpMyAdmin release metadata and SHA-256 checksum from official HTTPS.
+pub async fn fetch_phpmyadmin_latest() -> Result<AvailableRuntimeOffer, RuntimeError> {
+    let client = build_http_client()?;
+    let json_text = get_text_with_retry(&client, PHPMYADMIN_LATEST_JSON_URL, "phpMyAdmin version.json").await?;
+    let val: serde_json::Value = serde_json::from_str(&json_text)
+        .map_err(|e| RuntimeError::Validation(format!("Invalid phpMyAdmin version.json: {e}")))?;
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or(PHPMYADMIN_FALLBACK_VERSION)
+        .trim()
+        .to_string();
+    let sha_url = format!(
+        "https://files.phpmyadmin.net/phpMyAdmin/{version}/phpMyAdmin-{version}-all-languages.zip.sha256"
+    );
+    let sha_text = get_text_with_retry(&client, &sha_url, "phpMyAdmin SHA-256").await?;
+    let sha = parse_sha256_sum_line(&sha_text)
+        .ok_or_else(|| RuntimeError::Validation("Could not parse phpMyAdmin SHA-256 checksum.".into()))?;
+    build_phpmyadmin_offer(&version, sha)
 }
 
 #[cfg(test)]

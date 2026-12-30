@@ -13,10 +13,10 @@
     "windows": [
       {
         "title": "LocalDev Studio",
-        "width": 1040,
-        "height": 700,
-        "minWidth": 820,
-        "minHeight": 560,
+        "width": 1280,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 620,
         "resizable": true
       }
     ],

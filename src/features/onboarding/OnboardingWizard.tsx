@@ -154,9 +154,9 @@ export function OnboardingWizard({
       aria-modal="true"
       aria-labelledby="onboarding-title"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded border border-slate-300 bg-white text-xs shadow-xl dark:border-slate-700 dark:bg-slate-900">
+      <div className="glass-card flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 text-xs shadow-2xl">
         {/* Header */}
-        <div className="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <div className="border-b border-white/10 bg-[#0b1022]/80 px-5 py-4">
           <div className="flex items-center justify-between gap-2">
             <div>
               <h2 id="onboarding-title" className="text-sm font-semibold">
@@ -185,10 +185,10 @@ export function OnboardingWizard({
                 type="button"
                 onClick={() => setStep(s)}
                 disabled={busy}
-                className={`rounded border px-2 py-1 text-center text-[11px] font-medium ${
+                className={`rounded-xl border px-2 py-1.5 text-center text-[11px] font-medium transition cursor-pointer ${
                   step === s
-                    ? "border-slate-900 bg-slate-900 text-white dark:border-sky-600 dark:bg-sky-600"
-                    : "border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                    ? "nav-pill-active text-white"
+                    : "border-white/10 bg-slate-900/60 text-slate-300 hover:bg-slate-800/80"
                 }`}
               >
                 {STEP_LABELS[s]}
@@ -484,7 +484,7 @@ export function OnboardingWizard({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50 px-4 py-2.5 dark:border-slate-800 dark:bg-slate-950">
+        <div className="flex items-center justify-between border-t border-white/10 bg-[#0b1022]/85 px-5 py-3">
           <button
             type="button"
             disabled={busy || step === 1}
