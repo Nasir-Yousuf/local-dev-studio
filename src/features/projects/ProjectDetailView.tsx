@@ -5,9 +5,12 @@ import {
   ArrowLeft,
   CheckCircle2,
   Database,
+  ExternalLink,
   FolderOpen,
   Globe,
+  Play,
   RefreshCw,
+  Square,
   Terminal,
   Trash2,
   XCircle,
@@ -22,6 +25,7 @@ import type {
   EnvView,
   LaravelLogTailResult,
   ProjectDetailView,
+  ProjectServerStatus,
 } from "../../types/projects";
 import { ProjectEnvEditor } from "./ProjectEnvEditor";
 
@@ -38,11 +42,17 @@ interface ProjectDetailViewProps {
   dbPreview: DbProvisionPreview | null;
   artisanResult: ArtisanExecutionResult | null;
   logTail: LaravelLogTailResult | null;
+  serverStatus?: ProjectServerStatus | null;
   busy: boolean;
   onBack: () => void;
   onCheckHealth: (id: string) => void;
   onOpenFolder: (id: string) => void;
   onOpenTerminal: (id: string) => void;
+  onOpenInBrowser?: (url: string) => void;
+  onStartServer?: (id: string) => void;
+  onStopServer?: (id: string) => void;
+  onRestartServer?: (id: string) => void;
+  onConfigureSqlite?: (id: string, runMigrations: boolean) => void;
   onUpdateRuntimes: (id: string, phpId: string | null, compId: string | null) => void;
   onSyncVhost: (id: string, domain: string, enabled: boolean) => void;
   onToggleEnabled: (id: string, enabled: boolean) => void;
@@ -80,11 +90,17 @@ export function ProjectDetailView({
   dbPreview,
   artisanResult,
   logTail,
+  serverStatus,
   busy,
   onBack,
   onCheckHealth,
   onOpenFolder,
   onOpenTerminal,
+  onOpenInBrowser,
+  onStartServer,
+  onStopServer,
+  onRestartServer,
+  onConfigureSqlite,
   onUpdateRuntimes,
   onSyncVhost,
   onToggleEnabled,
@@ -141,6 +157,66 @@ export function ProjectDetailView({
           )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          {serverStatus?.running ? (
+            <>
+              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                Dev server · {serverStatus.url}
+              </span>
+              {serverStatus.url && onOpenInBrowser && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onOpenInBrowser(serverStatus.url!)}
+                  className="inline-flex items-center gap-1 rounded bg-sky-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  <ExternalLink className="h-3 w-3" /> Open in Browser
+                </button>
+              )}
+              {onRestartServer && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onRestartServer(summary.id)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className="h-3 w-3" /> Restart
+                </button>
+              )}
+              {onStopServer && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onStopServer(summary.id)}
+                  className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-0.5 text-[11px] text-red-700 hover:bg-red-50 dark:border-red-800 dark:text-red-300"
+                >
+                  <Square className="h-3 w-3" /> Stop
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              {onStartServer && (
+                <button
+                  type="button"
+                  disabled={busy || !summary.php_runtime_id}
+                  onClick={() => onStartServer(summary.id)}
+                  className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  <Play className="h-3 w-3" /> Start
+                </button>
+              )}
+              {summary.effective_url && onOpenInBrowser && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onOpenInBrowser(summary.effective_url!)}
+                  className="inline-flex items-center gap-1 rounded bg-sky-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                >
+                  <ExternalLink className="h-3 w-3" /> Open in Browser
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             disabled={busy}
@@ -328,9 +404,46 @@ export function ProjectDetailView({
 
         {tab === "database" && (
           <div className="space-y-3">
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-              <Database className="h-3.5 w-3.5" /> Scoped MySQL 8.4 DB &amp; loopback user (max 32
-              chars). Credentials stored in Windows Credential Manager only.
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950">
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <Database className="h-3.5 w-3.5" />
+                  Current Database:{" "}
+                  <span className="uppercase">
+                    {discovery.database.connection ?? "Not configured"}
+                  </span>
+                </div>
+                <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                  {discovery.database.database ?? "No database configured in .env yet"}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onConfigureSqlite && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onConfigureSqlite(summary.id, true)}
+                    className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    {discovery.database.connection === "sqlite"
+                      ? "Verify SQLite & Migrate"
+                      : "Switch to SQLite & Migrate"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy || !summary.php_runtime_id}
+                  onClick={() => onRunArtisan(summary.id, { action: "migrate", confirmed: true })}
+                  className="rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700"
+                >
+                  Run Migrations
+                </button>
+              </div>
+            </div>
+
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+              Or switch to a scoped <strong>MySQL 8.4</strong> database &amp; loopback user (backs
+              up <code>.env</code>; never deletes any existing SQLite or MySQL database).
             </div>
             <div className="flex flex-wrap items-end gap-2">
               <label className="space-y-1">

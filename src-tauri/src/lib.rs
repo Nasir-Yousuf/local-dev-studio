@@ -1,4 +1,5 @@
 pub mod bundled;
+pub mod dev_server;
 pub mod domains_ipc;
 pub mod onboarding;
 pub mod orchestrator;
@@ -79,6 +80,11 @@ use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
+use crate::dev_server::{
+    DevServerRegistry, ProjectServerStatus, get_project_dev_server_status,
+    list_all_project_dev_servers, start_project_dev_server, stop_project_dev_server,
+    validate_local_browser_url,
+};
 use crate::domains_ipc::{
     DomainApplyRequest, DomainStatusView, DomainValidationResult, HostsApplyResult,
     apply_hosts_diff_impl, build_domain_status_list, check_resolution_impl, list_backups_impl,
@@ -110,9 +116,10 @@ use localdev_laravel::{
     ArtisanAction, ArtisanExecutionResult, CreateLaravelProjectRequest, CreateLaravelProjectResult,
     DbProvisionPreview, DbProvisionResult, EnvApplyResult, EnvDiffPreview, EnvEdit, EnvView,
     LaravelLogFile, LaravelLogTailResult, ProjectDiscoveryReport, ProvisionMysqlParams,
-    apply_env_updates, create_laravel_project, list_laravel_logs, preview_env_updates,
-    preview_key_generate_env_diff, preview_project_db_provisioning, provision_project_mysql_db,
-    read_env_view, read_laravel_log_tail, run_artisan_action,
+    SqliteConfigureResult, apply_env_updates, configure_project_sqlite, create_laravel_project,
+    list_laravel_logs, preview_env_updates, preview_key_generate_env_diff,
+    preview_project_db_provisioning, provision_project_mysql_db, read_env_view,
+    read_laravel_log_tail, run_artisan_action,
 };
 
 const ALLOWED_EXTERNAL_URLS: &[&str] = &[
@@ -138,6 +145,7 @@ pub struct AppState {
     db: Mutex<MetadataDb>,
     redactor: SecretRedactor,
     process_manager: ProcessManager,
+    dev_server_registry: DevServerRegistry,
     stack_op_lock: tokio::sync::Mutex<()>,
     hosts_op_lock: tokio::sync::Mutex<()>,
     task_registry: TaskRegistry,
@@ -3947,6 +3955,18 @@ async fn project_create(
             None,
         )
         .await?;
+    // Ensure required PHP extensions & CA bundle are enabled before Composer runs.
+    let pre_paths = paths.clone();
+    let pre_db = db_path.clone();
+    let pre_php = request.php_runtime_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(db) = MetadataDb::open(&pre_db) {
+            let _ = crate::bundled::ensure_default_laravel_extensions(&pre_paths, &db, &pre_php);
+            let _ = try_wire_ca_into_php(&pre_paths, &db, &pre_php);
+        }
+    })
+    .await;
+
     let timeout = std::time::Duration::from_secs(600);
     let res = create_laravel_project(&paths, &db_path, &request, timeout, &redactor, &cancel).await;
     match res {
@@ -4463,6 +4483,160 @@ async fn project_provision_db_apply(
 }
 
 #[tauri::command]
+fn project_open_in_browser(app: tauri::AppHandle, url: String) -> Result<(), ApiError> {
+    let safe_url = validate_local_browser_url(&url)?;
+    app.opener().open_url(safe_url, None::<&str>).map_err(|e| {
+        ApiError::new(
+            ErrorCode::IoError,
+            format!("Failed to open browser for local project URL: {e}"),
+        )
+    })
+}
+
+#[tauri::command]
+async fn project_server_start(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectServerStatus, ApiError> {
+    ensure_not_shutting_down(&state.allow_exit, "start project dev server")?;
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (paths.clone(), paths.metadata_db_path())
+    };
+    start_project_dev_server(
+        &state.process_manager,
+        &state.dev_server_registry,
+        &paths,
+        &db_path,
+        &project_id,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn project_server_stop(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectServerStatus, ApiError> {
+    stop_project_dev_server(
+        &state.process_manager,
+        &state.dev_server_registry,
+        &project_id,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn project_server_restart(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectServerStatus, ApiError> {
+    let _ = stop_project_dev_server(
+        &state.process_manager,
+        &state.dev_server_registry,
+        &project_id,
+    )
+    .await;
+    project_server_start(state, project_id).await
+}
+
+#[tauri::command]
+async fn project_server_status(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<ProjectServerStatus, ApiError> {
+    Ok(get_project_dev_server_status(
+        &state.process_manager,
+        &state.dev_server_registry,
+        &project_id,
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn project_list_servers(
+    state: State<'_, AppState>,
+) -> Result<Vec<ProjectServerStatus>, ApiError> {
+    Ok(list_all_project_dev_servers(&state.process_manager, &state.dev_server_registry).await)
+}
+
+#[tauri::command]
+async fn project_configure_sqlite(
+    state: State<'_, AppState>,
+    project_id: String,
+    run_migrations: bool,
+) -> Result<SqliteConfigureResult, ApiError> {
+    let proj_lock = state.task_registry.project_lock(&project_id).await;
+    let _held = proj_lock.lock().await;
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            state.redactor.clone(),
+        )
+    };
+    let (cfg_res, project_root, php_opt) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let row = db
+            .get_project(&project_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{project_id}' not found."),
+                )
+            })?;
+        let root = PathBuf::from(&row.root_path);
+        let cfg = configure_project_sqlite(&paths, &project_id, &root).map_err(ApiError::from)?;
+        let php_ctx = if run_migrations {
+            if let Some(ref pid) = row.php_runtime_id {
+                let _ = crate::bundled::ensure_default_laravel_extensions(&paths, &db, pid);
+                localdev_php::resolve_and_verify_cli_php(&paths, &db, pid).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok::<_, ApiError>((cfg, root, php_ctx))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    if run_migrations && let Some(php) = php_opt {
+        let (_, paths_m) = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+            current_paths(&db)?
+        };
+        let _ = run_artisan_action(
+            &PathBuf::from(php.php_exe),
+            php.php_ini.as_deref().map(Path::new),
+            &project_root,
+            Some(paths_m.data_root()),
+            &ArtisanAction::Migrate { confirmed: true },
+            std::time::Duration::from_secs(90),
+            &redactor,
+            &CancellationToken::new(),
+        )
+        .await;
+    }
+
+    Ok(cfg_res)
+}
+
+#[tauri::command]
 fn project_open_folder(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -4642,6 +4816,7 @@ pub fn run() {
             db: Mutex::new(db),
             redactor,
             process_manager,
+            dev_server_registry: DevServerRegistry::default(),
             stack_op_lock: tokio::sync::Mutex::new(()),
             hosts_op_lock: tokio::sync::Mutex::new(()),
             task_registry,
@@ -4768,7 +4943,14 @@ pub fn run() {
             project_provision_db_preview,
             project_provision_db_apply,
             project_open_folder,
+            project_open_in_browser,
             project_open_terminal,
+            project_configure_sqlite,
+            project_server_start,
+            project_server_stop,
+            project_server_restart,
+            project_server_status,
+            project_list_servers,
             mysql_list_installations,
             mysql_set_active_runtime,
             mysql_quick_setup,

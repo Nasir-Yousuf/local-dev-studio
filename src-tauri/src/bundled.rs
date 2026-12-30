@@ -3,7 +3,8 @@ use std::path::Path;
 use localdev_composer::discover_managed_composers;
 use localdev_core::{ApiError, MetadataDb, StoragePaths};
 use localdev_php::{
-    discover_managed_php_installations, import_ca_bundle, inspect_managed_ca_bundle,
+    ExtensionToggle, discover_managed_php_installations, ensure_managed_ini_from_template,
+    import_ca_bundle, inspect_managed_ca_bundle, update_managed_php_ini,
 };
 use localdev_runtime::{
     ChecksumAlgorithm, DistributionSource, ExtractionLimits, ImportRuntimeRequest, RuntimeArch,
@@ -14,6 +15,118 @@ use tokio_util::sync::CancellationToken;
 
 pub const BUNDLED_RUNTIMES_DIR_NAME: &str = "bundled-runtimes";
 pub const BUNDLED_MANIFEST_FILENAME: &str = "bundle-manifest.json";
+
+/// Extensions required out of the box so fresh Laravel (SQLite & MySQL) and Composer work immediately.
+pub const DEFAULT_LARAVEL_PHP_EXTENSIONS: &[&str] = &[
+    "openssl",
+    "mbstring",
+    "fileinfo",
+    "curl",
+    "pdo_sqlite",
+    "sqlite3",
+    "pdo_mysql",
+    "mysqli",
+    "zip",
+];
+
+/// Idempotently enables standard Laravel/Composer PHP extensions in a managed PHP's `php.ini`
+/// for every extension whose DLL exists in `ext/`. Returns the list of newly toggled extensions.
+pub fn ensure_default_laravel_extensions(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    runtime_id: &str,
+) -> Vec<String> {
+    let Ok(phps) = discover_managed_php_installations(paths, db) else {
+        return Vec::new();
+    };
+    let Some(php) = phps
+        .into_iter()
+        .find(|p| p.runtime_id.as_deref() == Some(runtime_id))
+    else {
+        return Vec::new();
+    };
+    let Some(install_dir) = Path::new(&php.executable_path).parent() else {
+        return Vec::new();
+    };
+    let Ok(ini_path) = ensure_managed_ini_from_template(paths, runtime_id, install_dir) else {
+        return Vec::new();
+    };
+    let ini_raw = std::fs::read_to_string(&ini_path).unwrap_or_default();
+    let ini_has_ext = |ext: &str| -> bool {
+        let lower = ext.to_ascii_lowercase();
+        let dll = format!("php_{lower}.dll");
+        ini_raw.lines().any(|raw_line| {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with(';') {
+                return false;
+            }
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim().eq_ignore_ascii_case("extension")
+            {
+                let val = v.trim().trim_matches('"').to_ascii_lowercase();
+                return val == lower || val == dll;
+            }
+            false
+        })
+    };
+
+    let mut toggles = Vec::new();
+    let mut enabled_names = Vec::new();
+    for &ext in DEFAULT_LARAVEL_PHP_EXTENSIONS {
+        let already = php
+            .enabled_extensions
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext))
+            || ini_has_ext(ext);
+        let dll = format!("php_{ext}.dll");
+        let dll_available = php
+            .available_extension_dlls
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(&dll));
+        if !already && dll_available {
+            toggles.push(ExtensionToggle {
+                name: ext.to_string(),
+                enabled: true,
+            });
+            enabled_names.push(ext.to_string());
+        }
+    }
+    let ext_dir = install_dir.join("ext");
+    let ext_dir_str = ext_dir
+        .display()
+        .to_string()
+        .strip_prefix(r"\\?\")
+        .map(str::to_string)
+        .unwrap_or_else(|| ext_dir.display().to_string());
+    let mut directives = std::collections::BTreeMap::new();
+    let needs_ext_dir = ext_dir.is_dir()
+        && php
+            .extension_dir
+            .as_deref()
+            .map(|cur| !cur.trim_matches('"').eq_ignore_ascii_case(&ext_dir_str))
+            .unwrap_or(true);
+    if needs_ext_dir {
+        directives.insert("extension_dir".into(), format!("\"{ext_dir_str}\""));
+    }
+
+    if toggles.is_empty() && directives.is_empty() {
+        return Vec::new();
+    }
+    if update_managed_php_ini(
+        paths,
+        runtime_id,
+        Path::new(&php.executable_path),
+        &ini_path,
+        &directives,
+        &toggles,
+    )
+    .is_ok()
+    {
+        enabled_names
+    } else {
+        Vec::new()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BundledManifest {
@@ -73,7 +186,8 @@ pub fn provision_bundled_runtimes_from_dir(
         }
     };
 
-    let manifest: BundledManifest = match serde_json::from_str(&raw) {
+    let raw_trimmed = raw.trim_start_matches('\u{feff}');
+    let manifest: BundledManifest = match serde_json::from_str(raw_trimmed) {
         Ok(m) => m,
         Err(e) => {
             return BundledProvisionReport {
@@ -174,6 +288,7 @@ pub fn provision_bundled_runtimes_from_dir(
                             settings.default_php_runtime_id = Some(meta.id.clone());
                             let _ = db.save_settings(&settings);
                         }
+                        let _ = ensure_default_laravel_extensions(paths, db, &meta.id);
                         let _ = wire_ca_fn(paths, db, &meta.id);
                         report.provisioned.push(format!("PHP {}", meta.version));
                     }
@@ -231,12 +346,14 @@ pub fn provision_bundled_runtimes_from_dir(
         }
     }
 
-    // Ensure CA bundle is wired if PHP already existed before CA bundle was provisioned.
+    // Ensure CA bundle is wired and default Laravel extensions enabled for active PHP.
     if let Ok(settings) = db.get_settings()
         && let Some(ref php_id) = settings.default_php_runtime_id
-        && inspect_managed_ca_bundle(paths).exists
     {
-        let _ = wire_ca_fn(paths, db, php_id);
+        let _ = ensure_default_laravel_extensions(paths, db, php_id);
+        if inspect_managed_ca_bundle(paths).exists {
+            let _ = wire_ca_fn(paths, db, php_id);
+        }
     }
 
     report

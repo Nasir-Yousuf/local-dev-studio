@@ -18,10 +18,12 @@ import type {
   ProjectDiscoveryReport,
   ProjectHealthCheckResult,
   ProjectRegisterRequest,
+  ProjectServerStatus,
   ProjectSummaryView,
   ProjectSyncVhostRequest,
   ProjectUnregisterRequest,
   ProjectUnregisterResult,
+  SqliteConfigureResult,
 } from "../types/projects";
 
 export async function listProjects(): Promise<ProjectSummaryView[]> {
@@ -196,4 +198,38 @@ export async function openProjectFolder(projectId: string): Promise<void> {
 
 export async function openProjectTerminal(projectId: string): Promise<void> {
   return invoke<void>("project_open_terminal", { projectId });
+}
+
+export async function openProjectInBrowser(url: string): Promise<void> {
+  return invoke<void>("project_open_in_browser", { url });
+}
+
+export async function configureProjectSqlite(
+  projectId: string,
+  runMigrations = true,
+): Promise<SqliteConfigureResult> {
+  return invoke<SqliteConfigureResult>("project_configure_sqlite", {
+    projectId,
+    runMigrations,
+  });
+}
+
+export async function startProjectServer(projectId: string): Promise<ProjectServerStatus> {
+  return invoke<ProjectServerStatus>("project_server_start", { projectId });
+}
+
+export async function stopProjectServer(projectId: string): Promise<ProjectServerStatus> {
+  return invoke<ProjectServerStatus>("project_server_stop", { projectId });
+}
+
+export async function restartProjectServer(projectId: string): Promise<ProjectServerStatus> {
+  return invoke<ProjectServerStatus>("project_server_restart", { projectId });
+}
+
+export async function getProjectServerStatus(projectId: string): Promise<ProjectServerStatus> {
+  return invoke<ProjectServerStatus>("project_server_status", { projectId });
+}
+
+export async function listProjectServers(): Promise<ProjectServerStatus[]> {
+  return invoke<ProjectServerStatus[]>("project_list_servers");
 }

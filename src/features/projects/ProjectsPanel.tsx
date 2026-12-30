@@ -2,10 +2,13 @@ import { useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   FolderGit2,
   FolderOpen,
+  Play,
   Plus,
   Search,
+  Square,
   Terminal,
   Upload,
   XCircle,
@@ -24,6 +27,7 @@ import type {
   ProjectDiscoveryReport,
   ProjectHealthStatus,
   ProjectRegisterRequest,
+  ProjectServerStatus,
   ProjectSummaryView,
 } from "../../types/projects";
 import { ProjectCreateWizard, type WizardSubmitPayload } from "./ProjectCreateWizard";
@@ -47,6 +51,7 @@ interface ProjectsPanelProps {
   dbPreview: DbProvisionPreview | null;
   artisanResult: ArtisanExecutionResult | null;
   logTail: LaravelLogTailResult | null;
+  servers?: Record<string, ProjectServerStatus>;
   busy: boolean;
   onSelectProject: (projectId: string) => void;
   onClearSelection: () => void;
@@ -57,6 +62,11 @@ interface ProjectsPanelProps {
   onCheckHealth: (id: string) => void;
   onOpenFolder: (id: string) => void;
   onOpenTerminal: (id: string) => void;
+  onOpenInBrowser?: (url: string) => void;
+  onStartServer?: (id: string) => void;
+  onStopServer?: (id: string) => void;
+  onRestartServer?: (id: string) => void;
+  onConfigureSqlite?: (id: string, runMigrations: boolean) => void;
   onUpdateRuntimes: (id: string, phpId: string | null, compId: string | null) => void;
   onSyncVhost: (id: string, domain: string, enabled: boolean) => void;
   onToggleEnabled: (id: string, enabled: boolean) => void;
@@ -135,11 +145,17 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
           dbPreview={props.dbPreview}
           artisanResult={props.artisanResult}
           logTail={props.logTail}
+          serverStatus={props.servers?.[props.selectedDetail.summary.id] ?? null}
           busy={props.busy}
           onBack={props.onClearSelection}
           onCheckHealth={props.onCheckHealth}
           onOpenFolder={props.onOpenFolder}
           onOpenTerminal={props.onOpenTerminal}
+          onOpenInBrowser={props.onOpenInBrowser}
+          onStartServer={props.onStartServer}
+          onStopServer={props.onStopServer}
+          onRestartServer={props.onRestartServer}
+          onConfigureSqlite={props.onConfigureSqlite}
           onUpdateRuntimes={props.onUpdateRuntimes}
           onSyncVhost={props.onSyncVhost}
           onToggleEnabled={props.onToggleEnabled}
@@ -312,8 +328,62 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
                     {p.db_name && (
                       <span className="text-[10px] text-slate-500">DB: {p.db_name}</span>
                     )}
+                    {props.servers?.[p.id]?.running && props.servers[p.id].url && (
+                      <code className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                        {props.servers[p.id].url}
+                      </code>
+                    )}
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {props.servers?.[p.id]?.running ? (
+                      <>
+                        {props.servers[p.id].url && props.onOpenInBrowser && (
+                          <button
+                            type="button"
+                            onClick={() => props.onOpenInBrowser!(props.servers![p.id].url!)}
+                            aria-label={`Open ${p.name} in browser`}
+                            className="inline-flex items-center gap-1 rounded bg-sky-600 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-sky-700"
+                          >
+                            <ExternalLink className="h-2.5 w-2.5" /> Open
+                          </button>
+                        )}
+                        {props.onStopServer && (
+                          <button
+                            type="button"
+                            disabled={props.busy}
+                            onClick={() => props.onStopServer!(p.id)}
+                            aria-label={`Stop ${p.name}`}
+                            className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-0.5 text-[10px] text-red-700 hover:bg-red-50 dark:border-red-800 dark:text-red-300"
+                          >
+                            <Square className="h-2.5 w-2.5" /> Stop
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        {props.onStartServer && (
+                          <button
+                            type="button"
+                            disabled={props.busy || !p.php_runtime_id}
+                            onClick={() => props.onStartServer!(p.id)}
+                            aria-label={`Start ${p.name}`}
+                            className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2 py-0.5 text-[10px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                          >
+                            <Play className="h-2.5 w-2.5" /> Start
+                          </button>
+                        )}
+                        {p.effective_url && props.onOpenInBrowser && (
+                          <button
+                            type="button"
+                            onClick={() => props.onOpenInBrowser!(p.effective_url!)}
+                            aria-label={`Open ${p.name} in browser`}
+                            className="inline-flex items-center gap-1 rounded border border-sky-300 px-2 py-0.5 text-[10px] text-sky-700 hover:bg-sky-50 dark:border-sky-800 dark:text-sky-300"
+                          >
+                            <ExternalLink className="h-2.5 w-2.5" /> Open
+                          </button>
+                        )}
+                      </>
+                    )}
                     <button
                       type="button"
                       onClick={() => props.onOpenFolder(p.id)}

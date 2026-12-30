@@ -211,6 +211,7 @@ export type ArtisanAction =
   | { action: "about" }
   | { action: "route_list"; json?: boolean }
   | { action: "migrate_status" }
+  | { action: "migrate"; confirmed: boolean }
   | { action: "config_clear" }
   | { action: "cache_clear" }
   | { action: "route_clear" }
@@ -302,3 +303,22 @@ export interface DbProvisionResult {
 }
 
 export type SyncVhostResponse = VirtualHostApplyResult;
+
+export interface ProjectServerStatus {
+  project_id: string;
+  mode: string;
+  running: boolean;
+  state: string;
+  port: number | null;
+  url: string | null;
+  pid: number | null;
+  last_error: string | null;
+}
+
+export interface SqliteConfigureResult {
+  db_path: string;
+  created_file: boolean;
+  env_updated: boolean;
+  env_backup_path: string | null;
+  env_created_from_example: boolean;
+}

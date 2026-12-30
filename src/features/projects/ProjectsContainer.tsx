@@ -5,11 +5,14 @@ import {
   applyProjectDbProvision,
   applyProjectEnvUpdate,
   checkProjectHealth,
+  configureProjectSqlite,
   createLaravelProject,
   discoverProject,
   getProjectDetail,
+  listProjectServers,
   listProjects,
   openProjectFolder,
+  openProjectInBrowser,
   openProjectTerminal,
   previewKeyGenerate,
   previewProjectDbProvision,
@@ -17,8 +20,11 @@ import {
   readProjectEnv,
   readProjectLogTail,
   registerProject,
+  restartProjectServer,
   runProjectArtisan,
   setProjectEnabled,
+  startProjectServer,
+  stopProjectServer,
   syncProjectVhost,
   unregisterProject,
   updateProjectRuntimes,
@@ -33,6 +39,7 @@ import type {
   LaravelLogTailResult,
   ProjectDetailView,
   ProjectDiscoveryReport,
+  ProjectServerStatus,
   ProjectSummaryView,
 } from "../../types/projects";
 import type { WizardSubmitPayload } from "./ProjectCreateWizard";
@@ -45,6 +52,7 @@ interface ProjectsContainerProps {
   phpOverview: PhpOverview | null;
   composerOverview: ComposerOverview | null;
   mysqlOverview: MysqlOverview | null;
+  apacheInstalled?: boolean;
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
   onGoToRuntimes?: () => void;
@@ -66,12 +74,14 @@ export function ProjectsContainer({
   phpOverview,
   composerOverview,
   mysqlOverview,
+  apacheInstalled = false,
   onNotify,
   onError,
   onGoToRuntimes,
   onInstallCoreBundle,
 }: ProjectsContainerProps) {
   const [projects, setProjects] = useState<ProjectSummaryView[]>([]);
+  const [servers, setServers] = useState<Record<string, ProjectServerStatus>>({});
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
   const [selectedDetail, setSelectedDetail] = useState<ProjectDetailView | null>(null);
   const [importDiscovery, setImportDiscovery] = useState<ProjectDiscoveryReport | null>(null);
@@ -86,9 +96,16 @@ export function ProjectsContainer({
   async function refresh() {
     if (!bridgeAvailable) return;
     try {
-      const [list, taskList] = await Promise.all([listProjects(), listTasks(50)]);
+      const [list, taskList, srvList] = await Promise.all([
+        listProjects(),
+        listTasks(50),
+        listProjectServers(),
+      ]);
       setProjects(list);
       setTasks(taskList);
+      const map: Record<string, ProjectServerStatus> = {};
+      for (const s of srvList) map[s.project_id] = s;
+      setServers(map);
     } catch (e) {
       onError(fmtErr(e));
     }
@@ -126,13 +143,6 @@ export function ProjectsContainer({
   async function handleCreateWizard(payload: WizardSubmitPayload) {
     await runBusy(async () => {
       const created = await createLaravelProject(payload.request);
-      if (payload.configureVhost && payload.domain) {
-        await syncProjectVhost({
-          project_id: created.project.id,
-          domain: payload.domain,
-          enabled: true,
-        });
-      }
       if (payload.provisionDb && payload.mysqlInstanceId) {
         const prev = await previewProjectDbProvision(
           created.project.id,
@@ -150,8 +160,31 @@ export function ProjectsContainer({
           prev.env_preview?.current_sha256 ?? null,
           true,
         );
+      } else {
+        // Default SQLite: create database.sqlite, configure .env, and run initial migrations!
+        await configureProjectSqlite(created.project.id, true);
       }
-      onNotify(`Created Laravel project "${created.project.name}".`);
+
+      if (apacheInstalled && payload.configureVhost && payload.domain) {
+        await syncProjectVhost({
+          project_id: created.project.id,
+          domain: payload.domain,
+          enabled: true,
+        });
+        onNotify(`Created Laravel project "${created.project.name}" with ${payload.domain}.`);
+      } else {
+        // No Apache installed yet: automatically start loopback dev server so it works immediately!
+        try {
+          const srv = await startProjectServer(created.project.id);
+          onNotify(
+            `Created "${created.project.name}"${srv.url ? ` — running at ${srv.url}` : ""}.`,
+          );
+        } catch {
+          onNotify(
+            `Created Laravel project "${created.project.name}". Click Start to run locally.`,
+          );
+        }
+      }
       await refresh();
     });
   }
@@ -173,6 +206,7 @@ export function ProjectsContainer({
       dbPreview={dbPreview}
       artisanResult={artisanResult}
       logTail={logTail}
+      servers={servers}
       busy={busy}
       onSelectProject={(id) =>
         void runBusy(async () => {
@@ -215,6 +249,40 @@ export function ProjectsContainer({
       }
       onOpenFolder={(id) => void runBusy(() => openProjectFolder(id))}
       onOpenTerminal={(id) => void runBusy(() => openProjectTerminal(id))}
+      onOpenInBrowser={(url) => void runBusy(() => openProjectInBrowser(url))}
+      onStartServer={(id) =>
+        void runBusy(async () => {
+          const srv = await startProjectServer(id);
+          onNotify(
+            srv.url ? `Dev server running at ${srv.url} (loopback only).` : "Dev server started.",
+          );
+          await refresh();
+        })
+      }
+      onStopServer={(id) =>
+        void runBusy(async () => {
+          await stopProjectServer(id);
+          onNotify("Stopped Laravel dev server.");
+          await refresh();
+        })
+      }
+      onRestartServer={(id) =>
+        void runBusy(async () => {
+          const srv = await restartProjectServer(id);
+          onNotify(srv.url ? `Dev server restarted at ${srv.url}.` : "Dev server restarted.");
+          await refresh();
+        })
+      }
+      onConfigureSqlite={(id, runMigrations) =>
+        void runBusy(async () => {
+          const res = await configureProjectSqlite(id, runMigrations);
+          onNotify(
+            `Configured SQLite (${res.created_file ? "created database.sqlite" : "kept existing DB"}${runMigrations ? ", ran migrations" : ""}).`,
+          );
+          await refresh();
+          await reloadDetail(id);
+        })
+      }
       onUpdateRuntimes={(id, phpId, compId) =>
         void runBusy(async () => {
           await updateProjectRuntimes(id, phpId, compId);

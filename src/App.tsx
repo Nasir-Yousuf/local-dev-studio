@@ -882,6 +882,7 @@ export default function App() {
               phpOverview={phpOverview}
               composerOverview={composerOverview}
               mysqlOverview={mysqlOverview}
+              apacheInstalled={(apacheOverview?.managed.length ?? 0) > 0}
               onNotify={(msg) => {
                 setError(null);
                 setNotice(msg);
