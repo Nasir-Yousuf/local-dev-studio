@@ -184,12 +184,19 @@ pub fn apply_ini_edits(
         // 2. Toggle matching extension line (active or commented).
         for (ext_name, enable) in &normalized_toggles {
             if let Some(was_commented) = matches_extension_line(line, ext_name) {
+                let already_enabled = handled_exts.get(ext_name).copied().unwrap_or(false);
                 if *enable {
-                    *line = format!("extension={ext_name}");
+                    // Never uncomment duplicate doc-comment lines like `;   extension=mysqli`!
+                    if !already_enabled {
+                        *line = format!("extension={ext_name}");
+                        handled_exts.insert(ext_name.clone(), true);
+                    }
                 } else if !was_commented {
                     *line = format!(";extension={ext_name}");
+                    handled_exts.insert(ext_name.clone(), true);
+                } else {
+                    handled_exts.insert(ext_name.clone(), true);
                 }
-                handled_exts.insert(ext_name.clone(), true);
                 break;
             }
         }

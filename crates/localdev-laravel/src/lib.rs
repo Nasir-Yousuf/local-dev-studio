@@ -7,6 +7,7 @@ pub mod error;
 pub mod logs;
 pub mod model;
 pub mod provision;
+pub mod sqlite;
 
 pub use artisan::{
     ArtisanAction, ArtisanExecutionResult, build_artisan_args, build_artisan_env,
@@ -34,3 +35,4 @@ pub use provision::{
     DbProvisionPreview, DbProvisionResult, ProvisionMysqlParams, preview_project_db_provisioning,
     project_db_credential_target, provision_project_mysql_db, suggest_project_db_identifiers,
 };
+pub use sqlite::{SQLITE_RELATIVE_PATH, SqliteConfigureResult, configure_project_sqlite};

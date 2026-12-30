@@ -133,5 +133,5 @@ $Manifest = [ordered]@{
     items  = $ManifestEntries
 }
 $ManifestPath = Join-Path $OutDir "bundle-manifest.json"
-$Manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ManifestPath -Encoding UTF8
+[System.IO.File]::WriteAllText($ManifestPath, ($Manifest | ConvertTo-Json -Depth 4), [System.Text.UTF8Encoding]::new($false))
 Write-Host "[prepare-runtimes] Wrote $ManifestPath"

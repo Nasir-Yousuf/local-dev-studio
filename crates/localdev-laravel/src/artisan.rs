@@ -30,6 +30,11 @@ pub enum ArtisanAction {
         json: bool,
     },
     MigrateStatus,
+    /// Requires explicit confirmation (`confirmed: true`) because it runs database migrations.
+    Migrate {
+        #[serde(default)]
+        confirmed: bool,
+    },
     ConfigClear,
     CacheClear,
     RouteClear,
@@ -53,6 +58,7 @@ impl ArtisanAction {
             ArtisanAction::About => "about",
             ArtisanAction::RouteList { .. } => "route:list",
             ArtisanAction::MigrateStatus => "migrate:status",
+            ArtisanAction::Migrate { .. } => "migrate",
             ArtisanAction::ConfigClear => "config:clear",
             ArtisanAction::CacheClear => "cache:clear",
             ArtisanAction::RouteClear => "route:clear",
@@ -66,7 +72,9 @@ impl ArtisanAction {
     pub fn requires_confirmation(&self) -> bool {
         matches!(
             self,
-            ArtisanAction::KeyGenerate { .. } | ArtisanAction::DbSeed { .. }
+            ArtisanAction::KeyGenerate { .. }
+                | ArtisanAction::DbSeed { .. }
+                | ArtisanAction::Migrate { .. }
         )
     }
 }
@@ -121,6 +129,15 @@ pub fn build_artisan_args(
             }
         }
         ArtisanAction::MigrateStatus => args.push("migrate:status".into()),
+        ArtisanAction::Migrate { confirmed } => {
+            if !*confirmed {
+                return Err(LaravelError::Validation(
+                    "Explicit confirmation is required before running 'artisan migrate'.".into(),
+                ));
+            }
+            args.push("migrate".into());
+            args.push("--force".into());
+        }
         ArtisanAction::ConfigClear => args.push("config:clear".into()),
         ArtisanAction::CacheClear => args.push("cache:clear".into()),
         ArtisanAction::RouteClear => args.push("route:clear".into()),
