@@ -48,6 +48,7 @@ import {
   importDetectedArchive,
   importRuntimeArchive,
   initializeMysqlInstance,
+  installCoreBundle,
   inspectCaBundle,
   inspectDataRoot,
   installComposerPhar,
@@ -66,6 +67,7 @@ import {
   openApprovedExternalUrl,
   previewHostsBackupRestore,
   previewHostsDiff,
+  quickSetupMysql,
   quitAppWithMode,
   readAppLogTail,
   readComposerConfig,
@@ -486,7 +488,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex items-center justify-between border-b border-slate-200 bg-white px-4 py-2.5 dark:border-slate-800 dark:bg-slate-900">
           <h1 className="text-sm font-semibold">
             {section === "overview" && "System Readiness & Port Conflicts"}
@@ -881,6 +883,20 @@ export default function App() {
                 setRuntimeTab("quick");
                 setSection("runtimes");
               }}
+              onInstallCoreBundle={async () => {
+                setLoading(true);
+                setError(null);
+                try {
+                  const res = await installCoreBundle(true);
+                  setNotice(res.message);
+                  await refreshAll();
+                } catch (e) {
+                  setError(formatError(e));
+                  throw e;
+                } finally {
+                  setLoading(false);
+                }
+              }}
             />
           )}
 
@@ -984,6 +1000,37 @@ export default function App() {
                         }
                       },
                     });
+                  }}
+                  onRequestInstallCoreBundle={() => {
+                    setPending({
+                      title: "Install PHP + Composer + CA Bundle?",
+                      description:
+                        "Downloads the latest official PHP (NTS x64) from windows.php.net, Composer from getcomposer.org, and Mozilla cacert.pem from curl.se.\n\nEach file is verified via SHA-256 (aborted on mismatch), extracted into your isolated Data Root, set as default if none is active, and wired for HTTPS. Existing installations are never overwritten.",
+                      confirmLabel: "Download & Install",
+                      run: async () => {
+                        setLoading(true);
+                        try {
+                          const res = await installCoreBundle(true);
+                          setNotice(res.message);
+                          await refreshAll();
+                        } finally {
+                          setLoading(false);
+                        }
+                      },
+                    });
+                  }}
+                  onRequestQuickSetupMysql={(runtimeId) => {
+                    setLoading(true);
+                    setError(null);
+                    void quickSetupMysql(runtimeId, null)
+                      .then((inst) => {
+                        setNotice(
+                          `MySQL instance '${inst.id}' created and initialized on 127.0.0.1:${inst.port}.`,
+                        );
+                        return refreshAll();
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
                   }}
                   onRequestQuickImport={(archive) => {
                     setPending({
@@ -1328,6 +1375,19 @@ export default function App() {
                   void createMysqlInstance(runtimeId, instanceId, "127.0.0.1", port)
                     .then((inst) => {
                       setNotice(`Created uninitialized MySQL instance '${inst.id}'.`);
+                      return refreshAll();
+                    })
+                    .catch((e) => setError(formatError(e)))
+                    .finally(() => setLoading(false));
+                }}
+                onQuickSetup={(runtimeId) => {
+                  setLoading(true);
+                  setError(null);
+                  void quickSetupMysql(runtimeId, null)
+                    .then((inst) => {
+                      setNotice(
+                        `MySQL instance '${inst.id}' created and initialized on 127.0.0.1:${inst.port}.`,
+                      );
                       return refreshAll();
                     })
                     .catch((e) => setError(formatError(e)))

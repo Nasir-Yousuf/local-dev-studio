@@ -48,6 +48,7 @@ interface ProjectsContainerProps {
   onNotify: (msg: string) => void;
   onError: (msg: string) => void;
   onGoToRuntimes?: () => void;
+  onInstallCoreBundle?: () => Promise<void>;
 }
 
 function fmtErr(err: unknown): string {
@@ -68,6 +69,7 @@ export function ProjectsContainer({
   onNotify,
   onError,
   onGoToRuntimes,
+  onInstallCoreBundle,
 }: ProjectsContainerProps) {
   const [projects, setProjects] = useState<ProjectSummaryView[]>([]);
   const [tasks, setTasks] = useState<TaskSnapshot[]>([]);
@@ -319,6 +321,7 @@ export function ProjectsContainer({
         })
       }
       onGoToRuntimes={onGoToRuntimes}
+      onInstallCoreBundle={onInstallCoreBundle}
     />
   );
 }

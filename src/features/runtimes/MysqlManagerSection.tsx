@@ -36,6 +36,7 @@ interface MysqlManagerSectionProps {
   onOpenOfficialUrl: (label: string, url: string) => void;
   onSetActiveRuntime: (runtimeId: string | null) => void;
   onCreateInstance: (runtimeId: string, instanceId: string, port: number) => void;
+  onQuickSetup?: (runtimeId: string) => void;
   onRequestInitialize: (inst: MysqlInstanceSummary) => void;
   onStart: (instanceId: string) => void;
   onStop: (instanceId: string) => void;
@@ -158,6 +159,7 @@ export function MysqlManagerSection({
   onOpenOfficialUrl,
   onSetActiveRuntime,
   onCreateInstance,
+  onQuickSetup,
   onRequestInitialize,
   onStart,
   onStop,
@@ -281,6 +283,24 @@ export function MysqlManagerSection({
             className="rounded bg-slate-900 px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600"
           >
             Create Uninitialized Instance
+          </button>
+        </div>
+      )}
+
+      {/* 1-Click Auto-Initialize Banner when managed runtime exists but no instance yet */}
+      {instances.length === 0 && (overview?.managed.length ?? 0) > 0 && onQuickSetup && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-200 bg-emerald-50/70 px-3 py-2.5 text-[11px] text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-100">
+          <span>
+            MySQL runtime is imported! Create and initialize your default local instance in one
+            click (automatically avoids port 3306 if occupied).
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => onQuickSetup(activeRuntime ?? overview!.managed[0].id)}
+            className="shrink-0 rounded bg-emerald-700 px-3 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+          >
+            1-Click Initialize MySQL
           </button>
         </div>
       )}

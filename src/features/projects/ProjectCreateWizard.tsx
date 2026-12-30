@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Download } from "lucide-react";
 import type { CreateLaravelProjectRequest } from "../../types/projects";
 
 export interface WizardSubmitPayload {
@@ -21,6 +21,7 @@ interface ProjectCreateWizardProps {
   mysqlInstanceIds: string[];
   busy: boolean;
   onGoToRuntimes?: () => void;
+  onInstallCoreBundle?: () => Promise<void>;
   onSubmit: (payload: WizardSubmitPayload) => void;
   onClose: () => void;
 }
@@ -49,6 +50,7 @@ export function ProjectCreateWizard({
   mysqlInstanceIds,
   busy,
   onGoToRuntimes,
+  onInstallCoreBundle,
   onSubmit,
   onClose,
 }: ProjectCreateWizardProps) {
@@ -65,6 +67,25 @@ export function ProjectCreateWizard({
   const [configureVhost, setConfigureVhost] = useState(true);
   const [domain, setDomain] = useState("");
   const [confirmAck, setConfirmAck] = useState(false);
+  const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
+  const [installingBundle, setInstallingBundle] = useState(false);
+
+  // Auto-select newly installed PHP/Composer/MySQL right after 1-click setup!
+  useEffect(() => {
+    if (!phpId && phpRuntimes.length > 0) {
+      setPhpId(phpRuntimes[0].id);
+    }
+  }, [phpId, phpRuntimes]);
+  useEffect(() => {
+    if (!compId && composerRuntimeIds.length > 0) {
+      setCompId(composerRuntimeIds[0]);
+    }
+  }, [compId, composerRuntimeIds]);
+  useEffect(() => {
+    if (!mysqlInstId && mysqlInstanceIds.length > 0) {
+      setMysqlInstId(mysqlInstanceIds[0]);
+    }
+  }, [mysqlInstId, mysqlInstanceIds]);
 
   if (!open) return null;
 
@@ -170,22 +191,71 @@ export function ProjectCreateWizard({
         {step === 2 && (
           <div className="space-y-3">
             {phpRuntimes.length === 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                <span>
-                  No managed PHP runtime installed yet. Install PHP &amp; Composer in{" "}
-                  <strong>Runtimes → Quick Setup</strong> first.
-                </span>
-                {onGoToRuntimes && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClose();
-                      onGoToRuntimes();
-                    }}
-                    className="rounded bg-amber-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-800"
-                  >
-                    Go to Runtimes
-                  </button>
+              <div className="space-y-2 rounded border border-amber-300 bg-amber-50 px-3 py-2.5 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    PHP &amp; Composer are not installed yet. Install them right here in one click
+                    (official HTTPS + SHA-256 verified).
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onInstallCoreBundle && !installConfirmOpen && (
+                      <button
+                        type="button"
+                        disabled={busy || installingBundle}
+                        onClick={() => setInstallConfirmOpen(true)}
+                        className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+                      >
+                        <Download className="h-3 w-3" /> Install PHP + Composer + CA Bundle
+                      </button>
+                    )}
+                    {onGoToRuntimes && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onGoToRuntimes();
+                        }}
+                        className="rounded border border-amber-400 px-2 py-1 text-[11px] font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40"
+                      >
+                        Open Runtimes
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {onInstallCoreBundle && installConfirmOpen && (
+                  <div className="space-y-2 rounded border border-amber-400 bg-white/80 p-2.5 text-[11px] text-slate-800 dark:border-amber-700 dark:bg-slate-900 dark:text-slate-200">
+                    <div>
+                      Downloads official releases from <code>windows.php.net</code>,{" "}
+                      <code>getcomposer.org</code>, and <code>curl.se</code>, verifies SHA-256
+                      checksums, extracts into your Data Root, and configures HTTPS certificates.
+                      Existing installs are never overwritten.
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        disabled={installingBundle}
+                        onClick={() => setInstallConfirmOpen(false)}
+                        className="rounded border border-slate-300 px-2.5 py-1 text-[11px] dark:border-slate-600"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={installingBundle}
+                        onClick={() => {
+                          setInstallingBundle(true);
+                          void onInstallCoreBundle()
+                            .finally(() => {
+                              setInstallingBundle(false);
+                              setInstallConfirmOpen(false);
+                            });
+                        }}
+                        className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        {installingBundle ? "Installing…" : "Confirm & Install Now"}
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             )}
@@ -230,13 +300,19 @@ export function ProjectCreateWizard({
             )}
 
             <div className="space-y-2 rounded border border-slate-200 p-3 dark:border-slate-800">
+              {!provisionDb && (
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                  <strong>Database: SQLite</strong> (Laravel default — works immediately, no MySQL
+                  setup required).
+                </div>
+              )}
               <label className="flex cursor-pointer items-center gap-2 font-medium">
                 <input
                   type="checkbox"
                   checked={provisionDb}
                   onChange={(e) => setProvisionDb(e.target.checked)}
                 />
-                Provision scoped MySQL database &amp; loopback user after creation (optional)
+                Use MySQL instead (optional — provision scoped database &amp; loopback user)
               </label>
               {provisionDb && (
                 <div className="space-y-2 pt-1">

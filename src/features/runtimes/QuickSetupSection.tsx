@@ -33,6 +33,8 @@ interface QuickSetupSectionProps {
   busy: boolean;
   onRefreshOffers: () => void;
   onRequestDownloadInstall: (offer: AvailableRuntimeOffer) => void;
+  onRequestInstallCoreBundle?: () => void;
+  onRequestQuickSetupMysql?: (runtimeId: string) => void;
   onRequestQuickImport: (archive: DetectedArchive) => void;
   onOpenOfficialUrl: (label: string, url: string) => void;
   onOpenTab: (tab: RuntimeKind | "import") => void;
@@ -51,6 +53,8 @@ export function QuickSetupSection({
   busy,
   onRefreshOffers,
   onRequestDownloadInstall,
+  onRequestInstallCoreBundle,
+  onRequestQuickSetupMysql,
   onRequestQuickImport,
   onOpenOfficialUrl,
   onOpenTab,
@@ -77,6 +81,10 @@ export function QuickSetupSection({
 
   const detectedApache = detected.find((d) => d.guessed_kind === "apache");
   const detectedMysql = detected.find((d) => d.guessed_kind === "mysql");
+  const caReady = Boolean(caBundle?.exists && caBundle.certificate_count > 0);
+  const coreReady = phpManaged.length > 0 && compManaged.length > 0 && caReady;
+  const mysqlNeedsInit =
+    mysqlManaged.length > 0 && !(mysqlOverview?.instances.some((i) => i.initialized) ?? false);
 
   const rows: {
     key: string;
@@ -204,13 +212,27 @@ export function QuickSetupSection({
     {
       key: "mysql",
       title: "MySQL 8.4 LTS",
-      subtitle: "Optional local database server (GPLv2 — downloaded directly from Oracle)",
-      ready: mysqlManaged.length > 0,
-      readyLabel: mysqlManaged[0] ? `MySQL ${mysqlManaged[0].info.version.raw}` : "Ready",
+      subtitle: "Optional local database server (GPLv2 — SQLite works without MySQL)",
+      ready: mysqlManaged.length > 0 && !mysqlNeedsInit,
+      readyLabel: mysqlManaged[0]
+        ? mysqlNeedsInit
+          ? `MySQL ${mysqlManaged[0].info.version.raw} (needs init)`
+          : `MySQL ${mysqlManaged[0].info.version.raw}`
+        : "Ready",
       tab: "mysql",
       primary: (
         <div className="flex flex-wrap items-center gap-1.5">
-          {detectedMysql && (
+          {mysqlNeedsInit && onRequestQuickSetupMysql && mysqlManaged[0] && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onRequestQuickSetupMysql(mysqlManaged[0].id)}
+              className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+            >
+              1-Click Initialize MySQL
+            </button>
+          )}
+          {detectedMysql && mysqlManaged.length === 0 && (
             <button
               type="button"
               disabled={busy}
@@ -220,7 +242,7 @@ export function QuickSetupSection({
               <FolderDown className="h-3 w-3" /> Import {detectedMysql.guessed_version ?? "ZIP"}
             </button>
           )}
-          {mysqlGuide && (
+          {mysqlGuide && mysqlManaged.length === 0 && (
             <button
               type="button"
               onClick={() => onOpenOfficialUrl(mysqlGuide.display_name, mysqlGuide.official_url)}
@@ -236,6 +258,28 @@ export function QuickSetupSection({
 
   return (
     <div className="space-y-4 text-xs">
+      {/* One-Click Core Stack Banner */}
+      {!coreReady && onRequestInstallCoreBundle && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-sky-300 bg-sky-50 px-3 py-3 text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-100">
+          <div className="min-w-0 flex-1">
+            <div className="font-semibold">Fastest Way to Start Laravel</div>
+            <p className="mt-0.5 text-[11px] text-sky-900 dark:text-sky-200">
+              Install <strong>PHP (NTS x64)</strong>, <strong>Composer</strong>, and{" "}
+              <strong>CA Bundle</strong> in one click (official HTTPS + SHA-256 verified). SQLite
+              works out of the box — no MySQL download needed!
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onRequestInstallCoreBundle}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+          >
+            <Download className="h-3.5 w-3.5" /> Install PHP + Composer + CA Bundle
+          </button>
+        </section>
+      )}
+
       {/* Main Quick Setup Checklist */}
       <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">

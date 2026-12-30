@@ -16,6 +16,7 @@ import type {
   ComposerExecutionResult,
   ComposerInstallation,
   ComposerOverview,
+  CoreBundleInstallResult,
   DatabaseInfo,
   DataRootInspection,
   DetectedArchive,
@@ -157,6 +158,24 @@ export async function downloadAndInstallRuntime(
   return invoke<QuickInstallResult>("runtime_download_and_install", {
     offer,
     confirmed,
+  });
+}
+
+export async function installCoreBundle(
+  confirmed: boolean,
+): Promise<CoreBundleInstallResult> {
+  return invoke<CoreBundleInstallResult>("runtime_install_core_bundle", {
+    confirmed,
+  });
+}
+
+export async function quickSetupMysql(
+  runtimeId: string,
+  port: number | null = null,
+): Promise<MysqlInstanceSummary> {
+  return invoke<MysqlInstanceSummary>("mysql_quick_setup", {
+    runtimeId,
+    port,
   });
 }
 

@@ -276,6 +276,16 @@ export interface QuickInstallResult {
   message: string;
 }
 
+export interface CoreBundleInstallResult {
+  php_runtime_id: string | null;
+  composer_runtime_id: string | null;
+  ca_bundle_certs: number | null;
+  ca_wired: boolean;
+  installed_items: string[];
+  skipped_items: string[];
+  message: string;
+}
+
 export interface ImportRuntimeRequest {
   id: string;
   kind: RuntimeKind;

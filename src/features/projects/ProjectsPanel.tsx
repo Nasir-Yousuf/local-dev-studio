@@ -64,6 +64,7 @@ interface ProjectsPanelProps {
   onApplyDb: (id: string, preview: DbProvisionPreview, updateEnv: boolean) => void;
   onRunArtisan: (id: string, action: ArtisanAction) => void;
   onGoToRuntimes?: () => void;
+  onInstallCoreBundle?: () => Promise<void>;
   onPreviewKeyGenerate: (id: string) => void;
   onLoadEnv: (id: string, revealKeys: string[]) => void;
   onPreviewEnv: (id: string, edits: EnvEdit[]) => void;
@@ -218,10 +219,10 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
   }
 
   return (
-    <div className="space-y-4">
-      <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
+    <div className="min-w-0 space-y-4">
+      <section className="min-w-0 overflow-hidden rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
-          <span className="inline-flex items-center gap-1.5 font-semibold">
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-semibold">
             <FolderGit2 className="h-3.5 w-3.5" /> Laravel Projects ({props.projects.length})
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -229,7 +230,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
               type="button"
               disabled={props.busy}
               onClick={() => setShowImport(true)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:hover:bg-slate-800"
             >
               <Upload className="h-3 w-3" /> Import Existing
             </button>
@@ -237,7 +238,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
               type="button"
               disabled={props.busy}
               onClick={() => setShowCreate(true)}
-              className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600"
+              className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600"
             >
               <Plus className="h-3 w-3" /> Create Project
             </button>
@@ -245,7 +246,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950">
-          <div className="relative min-w-[200px] flex-1">
+          <div className="relative min-w-[140px] flex-1">
             <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-slate-400" />
             <input
               aria-label="Search projects"
@@ -260,7 +261,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
             aria-label="Filter by health"
             value={healthFilter}
             onChange={(e) => setHealthFilter(e.target.value as "all" | "healthy" | "attention")}
-            className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
+            className="shrink-0 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-900"
           >
             <option value="all">All health states</option>
             <option value="healthy">Healthy only</option>
@@ -361,6 +362,7 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
         mysqlInstanceIds={props.mysqlInstanceIds}
         busy={props.busy}
         onGoToRuntimes={props.onGoToRuntimes}
+        onInstallCoreBundle={props.onInstallCoreBundle}
         onSubmit={(payload) => {
           props.onCreateWizardSubmit(payload);
           setShowCreate(false);

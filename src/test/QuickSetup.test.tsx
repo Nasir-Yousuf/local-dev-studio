@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import { QuickSetupSection } from "../features/runtimes/QuickSetupSection";
 import { ProjectCreateWizard } from "../features/projects/ProjectCreateWizard";
@@ -76,8 +76,9 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
     expect(screen.getByText(/PHP: 1 external build/i)).toBeInTheDocument();
   });
 
-  it("shows Go to Runtimes callout in ProjectCreateWizard when no managed PHP exists", () => {
+  it("shows inline 1-click install and SQLite default in ProjectCreateWizard when no managed PHP exists", async () => {
     const onGoToRuntimes = vi.fn();
+    const onInstallCoreBundle = vi.fn().mockResolvedValue(undefined);
     const onClose = vi.fn();
     render(
       <ProjectCreateWizard
@@ -89,6 +90,7 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
         mysqlInstanceIds={[]}
         busy={false}
         onGoToRuntimes={onGoToRuntimes}
+        onInstallCoreBundle={onInstallCoreBundle}
         onSubmit={vi.fn()}
         onClose={onClose}
       />,
@@ -96,9 +98,18 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
 
     fireEvent.change(screen.getByPlaceholderText(/Shop App/i), { target: { value: "My Blog" } });
     fireEvent.click(screen.getByRole("button", { name: /Next/i }));
-    expect(screen.getByText(/No managed PHP runtime installed yet/i)).toBeInTheDocument();
+    expect(screen.getByText(/Database: SQLite/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
+    ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Go to Runtimes" }));
+    fireEvent.click(screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & Install Now/i }));
+    await waitFor(() => {
+      expect(onInstallCoreBundle).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Runtimes" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onGoToRuntimes).toHaveBeenCalledTimes(1);
   });
