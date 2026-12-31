@@ -27,6 +27,7 @@ import type {
   HostsBackupRow,
   HostsDiffPreview,
 } from "../../types/ipc";
+import { formatError, stripVerbatimPath } from "../../utils/format";
 
 interface DomainsPanelProps {
   domains: DomainStatusView[];
@@ -118,7 +119,7 @@ export function DomainsPanel({
     setHttpsBusy(true);
     void previewLocalHttpsCert(domain)
       .then((prev) => setHttpsPreview(prev))
-      .catch((e) => setHttpsErr(String(e)))
+      .catch((e) => setHttpsErr(formatError(e)))
       .finally(() => setHttpsBusy(false));
   }
 
@@ -281,7 +282,7 @@ export function DomainsPanel({
                     </div>
                   </div>
                   <div className="font-mono text-[10px] text-slate-500">
-                    docroot: {d.document_root}
+                    docroot: {stripVerbatimPath(d.document_root)}
                   </div>
                   <div className="text-[10px] text-slate-600 dark:text-slate-400">
                     {d.state_detail}
@@ -316,7 +317,7 @@ export function DomainsPanel({
                 className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[10px]"
               >
                 <div>
-                  <span className="font-mono">{b.file_path}</span>{" "}
+                  <span className="font-mono">{stripVerbatimPath(b.file_path)}</span>{" "}
                   <span className="text-slate-400">({b.size_bytes} B)</span>
                 </div>
                 <button
@@ -485,7 +486,9 @@ export function DomainsPanel({
               </div>
               <div className="grid grid-cols-[140px_1fr] gap-2 px-3 py-1.5">
                 <span className="text-slate-500">CA Cert Path</span>
-                <code className="break-all font-mono text-[10px]">{httpsPreview.ca_cert_path}</code>
+                <code className="break-all font-mono text-[10px]">
+                  {stripVerbatimPath(httpsPreview.ca_cert_path)}
+                </code>
               </div>
             </div>
 
@@ -544,7 +547,7 @@ export function DomainsPanel({
                       );
                       refreshHttpsStatus();
                     })
-                    .catch((e) => setHttpsErr(String(e)))
+                    .catch((e) => setHttpsErr(formatError(e)))
                     .finally(() => setHttpsBusy(false));
                 }}
                 className="rounded border border-slate-300 bg-white px-3 py-1 text-xs font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-800"
@@ -564,7 +567,7 @@ export function DomainsPanel({
                       setAckTrustCa(false);
                       refreshHttpsStatus();
                     })
-                    .catch((e) => setHttpsErr(String(e)))
+                    .catch((e) => setHttpsErr(formatError(e)))
                     .finally(() => setHttpsBusy(false));
                 }}
                 className="rounded bg-emerald-700 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
@@ -635,7 +638,7 @@ export function DomainsPanel({
                       setAckRemoveCa(false);
                       refreshHttpsStatus();
                     })
-                    .catch((e) => setHttpsErr(String(e)))
+                    .catch((e) => setHttpsErr(formatError(e)))
                     .finally(() => setHttpsBusy(false));
                 }}
                 className="rounded bg-amber-700 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800 disabled:opacity-50"

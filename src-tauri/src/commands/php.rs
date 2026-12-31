@@ -253,6 +253,7 @@ pub fn php_wire_ca_bundle(
 pub async fn php_fix_laravel_extensions(
     state: State<'_, AppState>,
     runtime_id: String,
+    extra_extensions: Option<Vec<String>>,
 ) -> Result<PhpInspection, ApiError> {
     let (paths, db_path) = {
         let db = state
@@ -263,10 +264,12 @@ pub async fn php_fix_laravel_extensions(
         let db_path = paths.metadata_db_path();
         (paths, db_path)
     };
+    let extras = extra_extensions.unwrap_or_default();
 
     tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
-        let _ = crate::bundled::ensure_default_laravel_extensions(&paths, &db, &runtime_id);
+        crate::bundled::try_ensure_default_laravel_extensions(&paths, &db, &runtime_id, &extras)
+            .map_err(|e| ApiError::new(ErrorCode::ConfigError, e))?;
         let _ = crate::commands::runtime::try_wire_ca_into_php(&paths, &db, &runtime_id);
         let info = discover_managed_php_installations(&paths, &db)
             .map_err(ApiError::from)?

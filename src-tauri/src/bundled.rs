@@ -29,28 +29,26 @@ pub const DEFAULT_LARAVEL_PHP_EXTENSIONS: &[&str] = &[
     "zip",
 ];
 
-/// Idempotently enables standard Laravel/Composer PHP extensions in a managed PHP's `php.ini`
-/// for every extension whose DLL exists in `ext/`. Returns the list of newly toggled extensions.
-pub fn ensure_default_laravel_extensions(
+/// Idempotently enables standard Laravel/Composer PHP extensions (plus optional extra extensions
+/// whose DLL exists in `ext/`) in a managed PHP's `php.ini`. Returns an error if `php.ini` update
+/// or validation fails so callers like `php_fix_laravel_extensions` can surface real diagnostics.
+pub fn try_ensure_default_laravel_extensions(
     paths: &StoragePaths,
     db: &MetadataDb,
     runtime_id: &str,
-) -> Vec<String> {
-    let Ok(phps) = discover_managed_php_installations(paths, db) else {
-        return Vec::new();
-    };
-    let Some(php) = phps
+    extra_extensions: &[String],
+) -> Result<Vec<String>, String> {
+    let phps = discover_managed_php_installations(paths, db)
+        .map_err(|e| format!("Failed to inspect managed PHP runtimes: {e}"))?;
+    let php = phps
         .into_iter()
         .find(|p| p.runtime_id.as_deref() == Some(runtime_id))
-    else {
-        return Vec::new();
-    };
-    let Some(install_dir) = Path::new(&php.executable_path).parent() else {
-        return Vec::new();
-    };
-    let Ok(ini_path) = ensure_managed_ini_from_template(paths, runtime_id, install_dir) else {
-        return Vec::new();
-    };
+        .ok_or_else(|| format!("Managed PHP runtime '{runtime_id}' not found."))?;
+    let install_dir = Path::new(&php.executable_path)
+        .parent()
+        .ok_or_else(|| format!("Invalid PHP executable path: {}", php.executable_path))?;
+    let ini_path = ensure_managed_ini_from_template(paths, runtime_id, install_dir)
+        .map_err(|e| format!("Failed to prepare managed php.ini: {e}"))?;
     let ini_raw = std::fs::read_to_string(&ini_path).unwrap_or_default();
     let ini_has_ext = |ext: &str| -> bool {
         let lower = ext.to_ascii_lowercase();
@@ -63,16 +61,34 @@ pub fn ensure_default_laravel_extensions(
             if let Some((k, v)) = trimmed.split_once('=')
                 && k.trim().eq_ignore_ascii_case("extension")
             {
-                let val = v.trim().trim_matches('"').to_ascii_lowercase();
+                let val = v
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_ascii_lowercase();
                 return val == lower || val == dll;
             }
             false
         })
     };
 
+    let mut desired: Vec<String> = DEFAULT_LARAVEL_PHP_EXTENSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for ext in extra_extensions {
+        let norm = ext.trim().to_ascii_lowercase();
+        if !norm.is_empty()
+            && norm.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !desired.iter().any(|e| e == &norm)
+        {
+            desired.push(norm);
+        }
+    }
+
     let mut toggles = Vec::new();
     let mut enabled_names = Vec::new();
-    for &ext in DEFAULT_LARAVEL_PHP_EXTENSIONS {
+    for ext in &desired {
         let already = php
             .enabled_extensions
             .iter()
@@ -98,6 +114,14 @@ pub fn ensure_default_laravel_extensions(
         .strip_prefix(r"\\?\")
         .map(str::to_string)
         .unwrap_or_else(|| ext_dir.display().to_string());
+    let normalize_dir = |s: &str| {
+        s.trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
     let mut directives = std::collections::BTreeMap::new();
     // Inspect the actual active `extension_dir` directive inside `php.ini` — never rely on
     // `php.extension_dir` alone because `probe_php_binary` falls back to `install_dir\ext`.
@@ -105,21 +129,16 @@ pub fn ensure_default_laravel_extensions(
     let needs_ext_dir = ext_dir.is_dir()
         && active_ini_directives
             .get("extension_dir")
-            .map(|cur| {
-                !cur.trim()
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .eq_ignore_ascii_case(&ext_dir_str)
-            })
+            .map(|cur| normalize_dir(cur) != normalize_dir(&ext_dir_str))
             .unwrap_or(true);
     if needs_ext_dir {
         directives.insert("extension_dir".into(), format!("\"{ext_dir_str}\""));
     }
 
     if toggles.is_empty() && directives.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    if update_managed_php_ini(
+    update_managed_php_ini(
         paths,
         runtime_id,
         Path::new(&php.executable_path),
@@ -127,11 +146,23 @@ pub fn ensure_default_laravel_extensions(
         &directives,
         &toggles,
     )
-    .is_ok()
-    {
-        enabled_names
-    } else {
-        Vec::new()
+    .map_err(|e| format!("Failed to update and validate managed php.ini: {e}"))?;
+    Ok(enabled_names)
+}
+
+/// Idempotently enables standard Laravel/Composer PHP extensions in a managed PHP's `php.ini`
+/// for every extension whose DLL exists in `ext/`. Returns the list of newly toggled extensions.
+pub fn ensure_default_laravel_extensions(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    runtime_id: &str,
+) -> Vec<String> {
+    match try_ensure_default_laravel_extensions(paths, db, runtime_id, &[]) {
+        Ok(names) => names,
+        Err(err) => {
+            tracing::warn!(runtime_id = %runtime_id, error = %err, "Failed to ensure default Laravel PHP extensions");
+            Vec::new()
+        }
     }
 }
 
@@ -551,6 +582,17 @@ mod tests {
         assert!(!rep.manifest_found);
         assert!(rep.provisioned.is_empty());
         assert!(rep.errors.is_empty());
+    }
+
+    #[test]
+    fn try_ensure_default_laravel_extensions_reports_missing_runtime_clearly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data")).unwrap();
+        paths.ensure_layout().unwrap();
+        let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
+        let err =
+            try_ensure_default_laravel_extensions(&paths, &db, "php-missing", &[]).unwrap_err();
+        assert!(err.contains("not found"));
     }
 
     #[test]

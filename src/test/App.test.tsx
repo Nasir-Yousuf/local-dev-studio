@@ -27,22 +27,40 @@ import type {
 } from "../types/ipc";
 
 describe("LocalDev Studio Shell & Diagnostics", () => {
-  it("renders redesigned Overview dashboard, navigation, and preview notice without Tauri bridge", () => {
+  it("renders Laragon-minimal Overview dashboard, collapsible sidebar, and 5-button action bar", () => {
     render(<App />);
     expect(screen.getByText("LocalDev Studio")).toBeInTheDocument();
     expect(screen.getAllByText("Overview").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("Projects").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Databases")).toBeInTheDocument();
-    expect(screen.getByText("Services")).toBeInTheDocument();
-    expect(screen.getByText("Local Domains")).toBeInTheDocument();
+    expect(screen.getByText("Domains")).toBeInTheDocument();
     expect(screen.getByText("Runtimes")).toBeInTheDocument();
-    expect(screen.getAllByText("System Doctor").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Services")).toBeInTheDocument();
+    expect(screen.getByText("Doctor")).toBeInTheDocument();
     expect(screen.getByText("Logs")).toBeInTheDocument();
     expect(screen.getAllByText("Settings").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("Recent Activity")).toBeInTheDocument();
+
+    // Simple Mode default: Recent Activity hidden on Overview
+    expect(screen.queryByText("Recent Activity")).not.toBeInTheDocument();
+
+    // Classic Laragon 5-button bottom action bar
+    const toolbar = screen.getByRole("toolbar", { name: "Quick stack actions" });
+    expect(toolbar).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Start All|Stop All/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Database \(phpMyAdmin\)/i })).toBeInTheDocument();
-    expect(screen.getAllByText("Terminal").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole("button", { name: /^Web$/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Database$/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /^Terminal$/i }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByRole("button", { name: /^Root$/i })).toBeInTheDocument();
+
+    // Collapsible sidebar button works
+    const collapseBtn = screen.getByRole("button", { name: "Collapse sidebar" });
+    fireEvent.click(collapseBtn);
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeInTheDocument();
+
+    // No verbatim Windows prefix leaked anywhere on Overview
+    expect(document.body.textContent ?? "").not.toContain("\\\\?\\");
     expect(
       screen.getByText(/without the Tauri native bridge/i),
     ).toBeInTheDocument();

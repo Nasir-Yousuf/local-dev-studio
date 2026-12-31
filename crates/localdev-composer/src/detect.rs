@@ -86,6 +86,9 @@ pub fn probe_composer_with_php(
     }
 
     let mut cmd = Command::new(&clean_php);
+    // Always pass `-n` before `-c <ini>` so ambient Windows registry / XAMPP / Laragon php.ini
+    // and PHP_INI_SCAN_DIR can never leak into managed Composer probing.
+    cmd.arg("-n");
     if let Some(ini) = php_ini
         && ini.is_file()
     {
@@ -95,6 +98,11 @@ pub fn probe_composer_with_php(
         .arg("--version")
         .arg("--no-interaction")
         .arg("--no-ansi")
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
+        .env_remove("COMPOSER")
+        .env_remove("COMPOSER_HOME")
+        .env_remove("COMPOSER_CACHE_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

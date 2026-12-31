@@ -21,6 +21,7 @@ import type {
   ComposerOverview,
   InstallComposerRequest,
 } from "../../types/ipc";
+import { stripVerbatimPath } from "../../utils/format";
 
 interface ComposerManagerSectionProps {
   overview: ComposerOverview | null;
@@ -108,8 +109,8 @@ function ComposerCard({
       </div>
 
       <div className="mt-1 space-y-0.5 font-mono text-[10px] text-slate-500">
-        <div>phar: {item.phar_path}</div>
-        {item.verified_with_php && <div>php: {item.verified_with_php}</div>}
+        <div>phar: {stripVerbatimPath(item.phar_path)}</div>
+        {item.verified_with_php && <div>php: {stripVerbatimPath(item.verified_with_php)}</div>}
         {item.signature && (
           <div>signature: {item.signature.verified ? "OpenSSL verified" : item.signature.note}</div>
         )}
@@ -402,7 +403,9 @@ export function ComposerManagerSection({
               Isolated Managed Config (backed up on save)
             </span>
             {overview?.config_path && (
-              <code className="text-[10px] text-slate-500">{overview.config_path}</code>
+              <code className="text-[10px] text-slate-500">
+                {stripVerbatimPath(overview.config_path)}
+              </code>
             )}
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">

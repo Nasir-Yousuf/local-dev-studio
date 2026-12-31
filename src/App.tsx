@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
-  Bell,
   Database,
   FileText,
   FolderGit2,
@@ -11,7 +10,8 @@ import {
   Home,
   Moon,
   Package,
-  RefreshCw,
+  PanelLeftClose,
+  PanelLeftOpen,
   Search,
   Server,
   Settings as SettingsIcon,
@@ -68,8 +68,9 @@ import {
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
-  openDataRootFolder,
   openPhpMyAdminInChrome,
+  openProjectsRootFolder,
+  openSystemTerminal,
   previewHostsBackupRestore,
   previewHostsDiff,
   quickSetupMysql,
@@ -129,7 +130,7 @@ import { useOnboarding } from "./hooks/useOnboarding";
 import { useStackStatus } from "./hooks/useStackStatus";
 import { useTheme } from "./hooks/useTheme";
 import { useTechnicalDetails } from "./hooks/useTechnicalDetails";
-import { stripVerbatimPath } from "./utils/format";
+import { formatError, stripVerbatimPath } from "./utils/format";
 import { ProjectTerminalPanel } from "./features/projects/ProjectTerminalPanel";
 import {
   listProjectServers,
@@ -138,6 +139,7 @@ import {
   openProjectTerminal,
   runProjectArtisan,
   startProjectServer,
+  stopProjectServer,
 } from "./api/projects";
 import type { ProjectServerStatus, ProjectSummaryView } from "./types/projects";
 import {
@@ -156,7 +158,6 @@ import type {
   ApacheDiagnostics,
   ApacheLogResult,
   ApacheOverview,
-  ApiError,
   AppSettings,
   AvailableRuntimeOffer,
   BackupRecord,
@@ -205,20 +206,18 @@ interface PendingAction {
   run: () => Promise<void>;
 }
 
-function formatError(err: unknown): string {
-  if (typeof err === "object" && err !== null && "message" in err) {
-    const apiErr = err as ApiError;
-    return apiErr.remediation ? `${apiErr.message} ${apiErr.remediation}` : apiErr.message;
-  }
-  return String(err);
-}
-
 export default function App() {
   const bridgeAvailable = hasTauriBridge();
   const [section, setSection] = useState<NavSection>("overview");
   const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("quick");
   const mainScrollRef = useRef<HTMLDivElement | null>(null);
-  const [globalQuery, setGlobalQuery] = useState("");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("localdev.sidebarCollapsed") === "true";
+    } catch {
+      return false;
+    }
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [updateReport, setUpdateReport] = useState<RuntimeUpdateReport | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -266,9 +265,6 @@ export default function App() {
     setNotice,
     bundledError,
     setBundledError,
-    notifOpen,
-    setNotifOpen,
-    notifCount,
   } = useNotifications(Boolean(onboardingStatus?.data_root_missing));
   const [offers, setOffers] = useState<AvailableRuntimeOffer[]>([]);
   const [offersLoading, setOffersLoading] = useState(false);
@@ -660,6 +656,180 @@ export default function App() {
     };
   }, [bridgeAvailable, section, runtimeTab]);
 
+  function toggleSidebar() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("localdev.sidebarCollapsed", next ? "true" : "false");
+      } catch {
+        /* ignore storage errors */
+      }
+      return next;
+    });
+  }
+
+  function handleSmartStartAll() {
+    if (!ensureBridge()) return;
+    const hasApache = Boolean(apacheOverview?.managed.length);
+    const mysqlInst = mysqlOverview?.instances.find((i) => i.initialized);
+    const hasMysql = Boolean(mysqlInst);
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+
+    void (async () => {
+      try {
+        if (hasApache && hasMysql) {
+          const rep = await startStackAll();
+          setLastStackReport(rep);
+          if (rep.succeeded) setNotice(rep.message);
+          else setError(rep.message);
+          return;
+        }
+        const started: string[] = [];
+        const errors: string[] = [];
+        if (mysqlInst && !mysqlUp) {
+          try {
+            await startMysql(mysqlInst.id);
+            started.push(`MySQL (${mysqlInst.id})`);
+          } catch (e) {
+            errors.push(`MySQL: ${formatError(e)}`);
+          }
+        }
+        if (hasApache && !apacheUp) {
+          try {
+            await startApache();
+            started.push("Apache");
+          } catch (e) {
+            errors.push(`Apache: ${formatError(e)}`);
+          }
+        }
+        if (!hasApache && homeProjects.length > 0) {
+          const targetProj =
+            homeProjects.find((p) => !homeProjectServers[p.id]?.running && p.php_runtime_id) ??
+            null;
+          if (targetProj) {
+            try {
+              const srv = await startProjectServer(targetProj.id);
+              started.push(
+                srv.url ? `${targetProj.name} (${srv.url})` : targetProj.name,
+              );
+            } catch (e) {
+              errors.push(`${targetProj.name}: ${formatError(e)}`);
+            }
+          }
+        }
+        if (started.length > 0) {
+          setNotice(`Started ${started.join(", ")}.`);
+        } else if (errors.length === 0) {
+          if (hasApache || hasMysql || Object.values(homeProjectServers).some((s) => s.running)) {
+            setNotice("All configured services are already running.");
+          } else {
+            setNotice(
+              "Nothing configured to start yet. Create a Laravel project or set up Apache/MySQL in Runtimes.",
+            );
+          }
+        }
+        if (errors.length > 0) {
+          setError(errors.join(" • "));
+        }
+      } finally {
+        await refreshAll();
+        setLoading(false);
+      }
+    })();
+  }
+
+  function handleSmartStopAll() {
+    if (!ensureBridge()) return;
+    setLoading(true);
+    setError(null);
+    setNotice(null);
+
+    void (async () => {
+      try {
+        const stopped: string[] = [];
+        const errors: string[] = [];
+        if (apacheUp && mysqlUp) {
+          const rep = await stopStackAll();
+          setLastStackReport(rep);
+          if (rep.succeeded) stopped.push("Apache & MySQL");
+          else errors.push(rep.message);
+        } else {
+          if (apacheUp) {
+            try {
+              await stopApache();
+              stopped.push("Apache");
+            } catch (e) {
+              errors.push(`Apache: ${formatError(e)}`);
+            }
+          }
+          if (mysqlUp) {
+            const inst = mysqlOverview?.instances.find((i) => i.initialized);
+            if (inst) {
+              try {
+                await stopMysql(inst.id);
+                stopped.push(`MySQL (${inst.id})`);
+              } catch (e) {
+                errors.push(`MySQL: ${formatError(e)}`);
+              }
+            }
+          }
+        }
+        if (mailCatcherStatus?.running) {
+          try {
+            const st = await stopMailCatcher();
+            setMailCatcherStatus(st);
+            stopped.push("Mail Catcher");
+          } catch (e) {
+            errors.push(`Mail Catcher: ${formatError(e)}`);
+          }
+        }
+        for (const srv of Object.values(homeProjectServers)) {
+          if (srv.running) {
+            try {
+              await stopProjectServer(srv.project_id);
+              stopped.push(
+                homeProjects.find((p) => p.id === srv.project_id)?.name ?? srv.project_id,
+              );
+            } catch (e) {
+              errors.push(`${srv.project_id}: ${formatError(e)}`);
+            }
+          }
+        }
+        if (stopped.length > 0) setNotice(`Stopped ${stopped.join(", ")}.`);
+        if (errors.length > 0) setError(errors.join(" • "));
+      } finally {
+        await refreshAll();
+        setLoading(false);
+      }
+    })();
+  }
+
+  function handleOpenWeb() {
+    const runningServer = Object.values(homeProjectServers).find((s) => s.running && s.url);
+    if (runningServer?.url) {
+      void openProjectInBrowser(runningServer.url).catch((e) => setError(formatError(e)));
+      return;
+    }
+    const activeVhost = homeProjects.find(
+      (p) => p.vhost_enabled && p.effective_url && apacheUp,
+    );
+    if (activeVhost?.effective_url) {
+      void openProjectInBrowser(activeVhost.effective_url).catch((e) =>
+        setError(formatError(e)),
+      );
+      return;
+    }
+    if (apacheUp && bridgeAvailable) {
+      const port = stackStatus?.apache_port ?? settings?.apache_port ?? 80;
+      const url = port === 80 ? "http://127.0.0.1/" : `http://127.0.0.1:${port}/`;
+      void openProjectInBrowser(url).catch((e) => setError(formatError(e)));
+      return;
+    }
+    setSection("projects");
+  }
+
   interface NavItemDef {
     id: NavSection;
     label: string;
@@ -668,87 +838,37 @@ export default function App() {
     onClick?: () => void;
   }
   const workspaceNavItems: NavItemDef[] = [
-    { id: "overview", label: "Overview", icon: <Home className="h-[16px] w-[16px]" /> },
+    { id: "overview", label: "Overview", icon: <Home className="h-[15px] w-[15px]" /> },
     {
       id: "projects",
       label: "Projects",
-      icon: <FolderGit2 className="h-[16px] w-[16px]" />,
+      icon: <FolderGit2 className="h-[15px] w-[15px]" />,
       badge: bridgeAvailable ? homeProjects.length : 3,
     },
     {
       id: "databases",
       label: "Databases",
-      icon: <Database className="h-[16px] w-[16px]" />,
+      icon: <Database className="h-[15px] w-[15px]" />,
       onClick: () => {
         setRuntimeTab("mysql");
         setSection("databases");
       },
     },
-    { id: "domains", label: "Local Domains", icon: <Globe className="h-[16px] w-[16px]" /> },
+    { id: "domains", label: "Domains", icon: <Globe className="h-[15px] w-[15px]" /> },
   ];
   const systemNavItems: NavItemDef[] = [
-    { id: "processes", label: "Services", icon: <Server className="h-[16px] w-[16px]" /> },
-    { id: "runtimes", label: "Runtimes", icon: <Package className="h-[16px] w-[16px]" /> },
-    { id: "doctor", label: "System Doctor", icon: <Activity className="h-[16px] w-[16px]" /> },
-    { id: "logs", label: "Logs", icon: <FileText className="h-[16px] w-[16px]" /> },
-    { id: "settings", label: "Settings", icon: <SettingsIcon className="h-[16px] w-[16px]" /> },
+    { id: "runtimes", label: "Runtimes", icon: <Package className="h-[15px] w-[15px]" /> },
+    { id: "processes", label: "Services", icon: <Server className="h-[15px] w-[15px]" /> },
+    { id: "doctor", label: "Doctor", icon: <Activity className="h-[15px] w-[15px]" /> },
+    { id: "logs", label: "Logs", icon: <FileText className="h-[15px] w-[15px]" /> },
+    { id: "settings", label: "Settings", icon: <SettingsIcon className="h-[15px] w-[15px]" /> },
   ];
   const navItems: NavItemDef[] = [...workspaceNavItems, ...systemNavItems];
 
-  // Global search quick-jump matches
-  const q = globalQuery.trim().toLowerCase();
-  const searchResults = q
-    ? [
-        ...navItems
-          .filter((n) => n.label.toLowerCase().includes(q))
-          .map((n) => ({
-            key: `nav-${n.id}`,
-            title: n.label,
-            kind: "Page",
-            run: () => {
-              if (n.onClick) n.onClick();
-              else setSection(n.id);
-              setGlobalQuery("");
-            },
-          })),
-        ...homeProjects
-          .filter(
-            (p) =>
-              p.name.toLowerCase().includes(q) ||
-              (p.domain ?? "").toLowerCase().includes(q),
-          )
-          .map((p) => ({
-            key: `proj-${p.id}`,
-            title: p.name,
-            kind: "Project",
-            run: () => {
-              setInitialProjectId(p.id);
-              setSection("projects");
-              setGlobalQuery("");
-            },
-          })),
-        ...(
-          [
-            { key: "rt-php", title: "PHP Runtime", tab: "php" as RuntimeTab },
-            { key: "rt-composer", title: "Composer Manager", tab: "composer" as RuntimeTab },
-            { key: "rt-mysql", title: "MySQL Databases", tab: "mysql" as RuntimeTab },
-            { key: "rt-apache", title: "Apache HTTP Server", tab: "apache" as RuntimeTab },
-          ] as const
-        )
-          .filter((r) => r.title.toLowerCase().includes(q))
-          .map((r) => ({
-            key: r.key,
-            title: r.title,
-            kind: "Runtime",
-            run: () => {
-              setRuntimeTab(r.tab);
-              setSection("runtimes");
-              setGlobalQuery("");
-            },
-          })),
-      ].slice(0, 6)
-    : [];
-
+  const phpShortVersion = bridgeAvailable
+    ? phpOverview?.managed[0]?.info.version ?? phpOverview?.external[0]?.info.version ?? "PHP"
+    : "8.4.29";
+  const cleanRoot = stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev");
 
   const coreReady = bridgeAvailable
     ? Boolean(phpOverview?.managed.length) &&
@@ -761,200 +881,186 @@ export default function App() {
       Boolean(apacheOverview?.managed.length) &&
       Boolean(mysqlOverview?.instances.some((i) => i.initialized))
     : false;
-  const headerStatusLabel = fullStackReady
+  const statusDotClass = fullStackReady || coreReady ? "bg-emerald-500" : "bg-amber-500";
+  const statusDotTitle = fullStackReady
     ? "Full Stack Ready"
     : coreReady
-      ? "Core Ready (SQLite/CLI)"
+      ? "Core Ready"
       : "Setup Needed";
-  const headerStatusTone = fullStackReady
-    ? { pill: "ld-pill-ready", dot: "bg-emerald-500" }
-    : coreReady
-      ? { pill: "ld-pill-core", dot: "bg-sky-500" }
-      : { pill: "ld-pill-muted", dot: "bg-amber-500" };
   const pageTitleMap: Record<NavSection, string> = {
     overview: "Overview",
     projects: "Projects",
     databases: "Databases",
     processes: "Services",
-    domains: "Local Domains",
+    domains: "Domains",
     runtimes: "Runtimes",
-    doctor: "System Doctor",
+    doctor: "Doctor",
     logs: "Logs",
     settings: "Settings",
   };
 
   return (
     <div className="studio-backdrop flex h-screen overflow-hidden">
-      {/* Native Sidebar matching Image 1 (Light) & Image 2 (Dark) */}
-      <aside className="studio-sidebar flex w-[212px] shrink-0 flex-col px-2.5 pb-3 pt-4">
-        {/* Brand */}
-        <button
-          type="button"
-          onClick={() => setSection("overview")}
-          className="mb-4 flex items-center gap-2.5 px-2 text-left cursor-pointer"
+      {/* Slim, collapsible Laragon-minimal sidebar */}
+      <aside
+        className={`studio-sidebar flex shrink-0 flex-col pb-3 pt-3.5 transition-[width] duration-150 ${
+          sidebarCollapsed ? "w-[56px] px-1.5" : "w-[196px] px-2.5"
+        }`}
+      >
+        {/* Brand + Collapse Toggle */}
+        <div
+          className={`mb-4 flex items-center ${
+            sidebarCollapsed ? "flex-col gap-2" : "justify-between px-1.5"
+          }`}
         >
-          <LocalDevLogoMark className="h-7 w-7 shrink-0" />
-          <div className="min-w-0">
-            <div className="truncate text-[13.5px] font-semibold leading-tight tracking-tight text-slate-900 dark:text-zinc-100">
-              LocalDev Studio
-            </div>
-            <div className="hidden text-[10.5px] text-zinc-400 dark:block">v0.1.0</div>
-          </div>
-        </button>
+          <button
+            type="button"
+            onClick={() => setSection("overview")}
+            title="LocalDev Studio"
+            className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
+          >
+            <LocalDevLogoMark className="h-6 w-6 shrink-0" />
+            {!sidebarCollapsed && (
+              <span className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--ld-text)]">
+                LocalDev Studio
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="rounded-md p-1 text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)] cursor-pointer"
+          >
+            {sidebarCollapsed ? (
+              <PanelLeftOpen className="h-4 w-4" />
+            ) : (
+              <PanelLeftClose className="h-4 w-4" />
+            )}
+          </button>
+        </div>
 
-        {/* Primary Nav — grouped into Workspace & System */}
-        <nav className="flex-1 space-y-3 overflow-y-auto" aria-label="Primary navigation">
-          {(
-            [
-              { heading: "Workspace", items: workspaceNavItems },
-              { heading: "System", items: systemNavItems },
-            ] as const
-          ).map((group) => (
-            <div key={group.heading} className="space-y-0.5">
-              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
-                {group.heading}
-              </div>
-              {group.items.map((item) => {
-                const active = section === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
-                    className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition cursor-pointer ${
-                      active
-                        ? "nav-pill-active"
-                        : "text-slate-600 hover:bg-[var(--ld-bg-hover)] hover:text-slate-900 dark:text-zinc-300 dark:hover:text-zinc-100"
-                    }`}
-                  >
-                    <span className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        className={
-                          active
-                            ? "text-blue-600 dark:text-zinc-100"
-                            : "text-slate-400 dark:text-zinc-400"
-                        }
-                      >
-                        {item.icon}
-                      </span>
-                      <span className="truncate">{item.label}</span>
+        {/* Minimal Primary Navigation */}
+        <nav className="flex-1 space-y-2 overflow-y-auto" aria-label="Primary navigation">
+          <div className="space-y-0.5">
+            {workspaceNavItems.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={sidebarCollapsed ? item.label : undefined}
+                  aria-label={sidebarCollapsed ? item.label : undefined}
+                  onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
+                  className={`flex w-full items-center rounded-md py-1.5 text-[12.5px] transition cursor-pointer ${
+                    sidebarCollapsed ? "justify-center px-0" : "justify-between gap-2 px-2.5 text-left"
+                  } ${
+                    active
+                      ? "nav-pill-active"
+                      : "text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={
+                        active ? "text-[var(--ld-text-active-nav)]" : "opacity-75"
+                      }
+                    >
+                      {item.icon}
                     </span>
-                    {typeof item.badge === "number" && (
-                      <span className="rounded-full bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-zinc-600/70 dark:text-zinc-200">
-                        {item.badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </span>
+                  {!sidebarCollapsed && typeof item.badge === "number" && (
+                    <span className="rounded-full bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-[var(--ld-text-secondary)] dark:bg-white/10">
+                      {item.badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mx-2 border-t border-[var(--ld-border)]" />
+
+          <div className="space-y-0.5">
+            {systemNavItems.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  title={sidebarCollapsed ? item.label : undefined}
+                  aria-label={sidebarCollapsed ? item.label : undefined}
+                  onClick={() => (item.onClick ? item.onClick() : setSection(item.id))}
+                  className={`flex w-full items-center rounded-md py-1.5 text-[12.5px] transition cursor-pointer ${
+                    sidebarCollapsed ? "justify-center px-0" : "justify-between gap-2 px-2.5 text-left"
+                  } ${
+                    active
+                      ? "nav-pill-active"
+                      : "text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)]"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={
+                        active ? "text-[var(--ld-text-active-nav)]" : "opacity-75"
+                      }
+                    >
+                      {item.icon}
+                    </span>
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
-        {/* Bottom Local Services Mini-Status (Image 2 style) */}
-        <div className="mt-3 border-t border-[var(--ld-border)] px-2 pt-3 text-[11px]">
-          <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-slate-400 dark:text-zinc-500">
-            Local Services
+        {/* Ultra-compact Bottom Status */}
+        {!sidebarCollapsed && (
+          <div
+            className="mt-3 truncate border-t border-[var(--ld-border)] px-2 pt-2.5 text-[11px] text-[var(--ld-text-secondary)]"
+            title={`PHP ${phpShortVersion} • ${cleanRoot}`}
+          >
+            PHP {phpShortVersion} • {cleanRoot}
           </div>
-          <div className="space-y-1 text-slate-600 dark:text-zinc-300">
-            <div className="flex items-center justify-between gap-1">
-              <span className="truncate">Apache (:{settings?.apache_port ?? 80})</span>
-              <span
-                className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
-                  apacheUp ? "text-emerald-600 dark:text-emerald-400" : "text-slate-400"
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    apacheUp ? "bg-emerald-500" : "bg-slate-400"
-                  }`}
-                />
-                {apacheUp ? "Running" : "Stopped"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-1">
-              <span className="truncate">MySQL (:{settings?.mysql_port ?? 3306})</span>
-              <span
-                className={`inline-flex items-center gap-1 text-[10.5px] font-medium ${
-                  mysqlUp ? "text-emerald-600 dark:text-emerald-400" : "text-slate-400"
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    mysqlUp ? "bg-emerald-500" : "bg-slate-400"
-                  }`}
-                />
-                {mysqlUp ? "Running" : "Stopped"}
-              </span>
-            </div>
-          </div>
-          <div className="mt-2.5 truncate border-t border-[var(--ld-border)] pt-2 text-[10.5px] text-slate-400 dark:text-zinc-500">
-            Data Root: {settings?.data_root ?? "C:\\LocalDev"} •{" "}
-            {onboardingStatus?.data_root_missing ? "Missing" : "Ready"}
-          </div>
-        </div>
+        )}
       </aside>
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top Header — responsive down to 900px window minWidth */}
-        <header className="studio-header relative z-20 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 lg:px-5">
-          <div className="flex min-w-0 items-center gap-2">
-            <h1 className="truncate text-[16px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100 lg:text-[17px]">
+        {/* Minimal, Responsive Top Header (fits cleanly down to minWidth: 900) */}
+        <header className="studio-header relative z-20 flex h-[52px] shrink-0 items-center justify-between gap-3 px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <h1 className="truncate text-[16px] font-semibold tracking-tight text-[var(--ld-text)]">
               {pageTitleMap[section]}
             </h1>
-            <span className={`shrink-0 ${headerStatusTone.pill}`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${headerStatusTone.dot}`} />
-              {headerStatusLabel}
-            </span>
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`}
+              title={statusDotTitle}
+              aria-label={statusDotTitle}
+            />
           </div>
 
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5 lg:gap-2">
-            {/* Search Input */}
-            <div className="relative hidden w-40 sm:block md:w-48 lg:w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                aria-label="Global search"
-                value={globalQuery}
-                onChange={(e) => setGlobalQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && searchResults[0]) {
-                    searchResults[0].run();
-                  } else if (e.key === "Escape") {
-                    setGlobalQuery("");
-                  }
-                }}
-                placeholder="Search projects..."
-                className="w-full rounded-md border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] py-1.5 pl-8 pr-10 text-[12px] text-[var(--ld-text)] placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
-              />
-              <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 lg:inline-flex">
-                Ctrl+K
-              </span>
-              {searchResults.length > 0 && (
-                <div className="ld-card absolute left-0 right-0 top-[calc(100%+6px)] z-40 overflow-hidden py-1 shadow-lg">
-                  {searchResults.map((res) => (
-                    <button
-                      key={res.key}
-                      type="button"
-                      onClick={res.run}
-                      className="flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
-                    >
-                      <span>{res.title}</span>
-                      <span className="text-[10px] text-slate-400">{res.kind}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Search (Ctrl+K)"
+              className="ld-btn h-8 px-2.5 text-[12px] text-[var(--ld-text-secondary)]"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Search</span>
+              <span className="ld-kbd ml-1">Ctrl+K</span>
+            </button>
 
-            {/* Day / Night Mode Toggle */}
             <button
               type="button"
               aria-label={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
               title={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
               onClick={() => setThemeMode(isDarkEffective ? "light" : "dark")}
-              className="ld-btn h-8 w-8 shrink-0 p-0"
+              className="ld-btn h-8 w-8 p-0"
             >
               {isDarkEffective ? (
                 <Sun className="h-3.5 w-3.5 text-amber-400" />
@@ -963,82 +1069,35 @@ export default function App() {
               )}
             </button>
 
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                aria-label="Notifications"
-                onClick={() => setNotifOpen((v) => !v)}
-                className="ld-btn relative h-8 w-8 p-0"
-              >
-                <Bell className="h-3.5 w-3.5 text-slate-500 dark:text-zinc-300" />
-                {notifCount > 0 && (
-                  <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-blue-500" />
-                )}
-              </button>
-              {notifOpen && (
-                <div className="ld-card absolute right-0 top-[calc(100%+6px)] z-40 w-72 p-3 shadow-xl">
-                  <div className="mb-2 flex items-center justify-between text-[12px] font-semibold">
-                    <span>Notifications</span>
-                    <button
-                      type="button"
-                      onClick={() => setNotifOpen(false)}
-                      className="text-[11px] font-normal text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      Close
-                    </button>
-                  </div>
-                  <div className="space-y-1.5 text-[11.5px]">
-                    {error && (
-                      <div className="rounded border border-rose-400/30 bg-rose-500/10 p-2 text-rose-700 dark:text-rose-200">
-                        {error}
-                      </div>
-                    )}
-                    {bundledError && (
-                      <div className="rounded border border-rose-400/30 bg-rose-500/10 p-2 text-rose-700 dark:text-rose-200">
-                        Bundled runtime setup error ({bundledError.errors.length})
-                      </div>
-                    )}
-                    {notice && (
-                      <div className="rounded border border-emerald-400/30 bg-emerald-500/10 p-2 text-emerald-700 dark:text-emerald-200">
-                        {notice}
-                      </div>
-                    )}
-                    {!error && !bundledError && !notice && (
-                      <p className="py-2 text-center text-slate-400">All quiet.</p>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-
             <button
               type="button"
-              onClick={() => void refreshAll()}
-              disabled={!bridgeAvailable || loading}
-              title="Refresh"
-              aria-label="Refresh"
-              className="ld-btn h-8 w-8 shrink-0 p-0"
+              aria-label="Open Settings"
+              title="Settings"
+              onClick={() => setSection("settings")}
+              className="ld-btn h-8 w-8 p-0"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <SettingsIcon className="h-3.5 w-3.5 text-[var(--ld-text-secondary)]" />
             </button>
 
             <button
               type="button"
-              aria-label="New Laravel Project"
+              aria-label="New Project"
               onClick={() => {
                 setAutoOpenCreateKey((k) => k + 1);
                 setSection("projects");
               }}
-              className="ld-btn-primary h-8 shrink-0 whitespace-nowrap px-2.5 lg:px-3"
+              className="ld-btn-primary h-8 whitespace-nowrap px-3"
             >
-              + New <span className="hidden xl:inline">Laravel </span>Project
+              + New Project
             </button>
           </div>
         </header>
 
         <div
           ref={mainScrollRef}
-          className="studio-content flex-1 space-y-4 overflow-y-auto px-5 py-4"
+          className={`studio-content flex-1 overflow-y-auto px-5 py-4 ${
+            section === "overview" ? "flex flex-col" : "space-y-4"
+          }`}
         >
           {!bridgeAvailable && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-[11.5px] text-amber-800 backdrop-blur-sm dark:border-amber-400/25 dark:text-amber-200">
@@ -1295,6 +1354,7 @@ export default function App() {
               projectServers={homeProjectServers}
               dataRoot={stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev")}
               showTechnicalDetails={showTechnicalDetails}
+              onToggleTechnicalDetails={toggleTechnicalDetails}
               busy={loading}
               onCreateProject={() => {
                 setAutoOpenCreateKey((k) => k + 1);
@@ -1321,6 +1381,17 @@ export default function App() {
                   .catch((e) => setError(formatError(e)))
                   .finally(() => setLoading(false));
               }}
+              onStopProjectServer={(projectId) => {
+                setLoading(true);
+                setError(null);
+                void stopProjectServer(projectId)
+                  .then(() => {
+                    setNotice("Dev server stopped.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
               onOpenRuntimesTab={(tab) => {
                 setRuntimeTab(tab);
                 setSection("runtimes");
@@ -1331,53 +1402,48 @@ export default function App() {
               }}
               onOpenDoctor={() => setSection("doctor")}
               onOpenMailCatcher={() => setSection("processes")}
-              onStartAll={() => {
-                setLoading(true);
-                setError(null);
-                void startStackAll()
-                  .then((rep) => {
-                    setLastStackReport(rep);
-                    if (rep.succeeded) setNotice(rep.message);
-                    else setError(rep.message);
-                    return refreshAll();
-                  })
-                  .catch((e) => setError(formatError(e)))
-                  .finally(() => setLoading(false));
-              }}
-              onStopAll={() => {
-                setLoading(true);
-                setError(null);
-                void stopStackAll()
-                  .then((rep) => {
-                    setLastStackReport(rep);
-                    if (rep.succeeded) setNotice(rep.message);
-                    else setError(rep.message);
-                    return refreshAll();
-                  })
-                  .catch((e) => setError(formatError(e)))
-                  .finally(() => setLoading(false));
-              }}
+              onStartAll={handleSmartStartAll}
+              onStopAll={handleSmartStopAll}
+              onOpenWeb={handleOpenWeb}
               onOpenPhpMyAdmin={() => {
                 if (!bridgeAvailable) {
                   setRuntimeTab("mysql");
                   setSection("databases");
                   return;
                 }
+                const mysqlReady = Boolean(mysqlOverview?.instances.some((i) => i.initialized));
+                if (!mysqlReady || !phpMyAdminStatus?.installed) {
+                  setRuntimeTab("mysql");
+                  setSection("databases");
+                  return;
+                }
                 setLoading(true);
                 setError(null);
-                void openPhpMyAdminInChrome()
-                  .then((st) => {
+                void (async () => {
+                  try {
+                    const inst = mysqlOverview?.instances.find((i) => i.initialized);
+                    if (inst && !mysqlUp) {
+                      await startMysql(inst.id);
+                    }
+                    const st = await openPhpMyAdminInChrome();
                     setPhpMyAdminStatus(st);
                     setNotice(st.url ? `phpMyAdmin opened at ${st.url}.` : "phpMyAdmin launched.");
-                  })
-                  .catch(() => {
+                  } catch {
                     setRuntimeTab("mysql");
                     setSection("databases");
-                  })
-                  .finally(() => setLoading(false));
+                  } finally {
+                    await refreshAll();
+                    setLoading(false);
+                  }
+                })();
+              }}
+              onOpenSystemTerminal={() => {
+                if (!ensureBridge()) return;
+                void openSystemTerminal(null).catch((e) => setError(formatError(e)));
               }}
               onOpenDataRoot={() => {
-                void openDataRootFolder().catch((e) => setError(formatError(e)));
+                if (!ensureBridge()) return;
+                void openProjectsRootFolder().catch((e) => setError(formatError(e)));
               }}
               onRequestPortChange={requestPortChange}
               onToggleApache={(start) => {
@@ -1386,6 +1452,17 @@ export default function App() {
                 void (start ? startApache() : stopApache())
                   .then(() => {
                     setNotice(start ? "Apache started." : "Apache stopped gracefully.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onReloadApache={() => {
+                setLoading(true);
+                setError(null);
+                void reloadApache()
+                  .then(() => {
+                    setNotice("Apache reloaded after preflight validation.");
                     return refreshAll();
                   })
                   .catch((e) => setError(formatError(e)))

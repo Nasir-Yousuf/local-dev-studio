@@ -21,6 +21,7 @@ import type {
   RuntimeMetadata,
   VerificationStatus,
 } from "../../types/ipc";
+import { stripVerbatimPath } from "../../utils/format";
 
 interface RuntimeManagerPanelProps {
   bridgeAvailable?: boolean;
@@ -208,7 +209,7 @@ export function RuntimeManagerPanel({
                   {expanded && (
                     <dl className="mt-2 grid grid-cols-[110px_1fr] gap-y-1 rounded bg-slate-50 p-2 font-mono text-[10px] dark:bg-slate-950">
                       <dt className="text-slate-500">Directory</dt>
-                      <dd className="break-all">{rt.install_dir}</dd>
+                      <dd className="break-all">{stripVerbatimPath(rt.install_dir)}</dd>
                       <dt className="text-slate-500">{rt.checksum.algorithm.toUpperCase()}</dt>
                       <dd className="break-all">{rt.checksum.actual}</dd>
                       <dt className="text-slate-500">Signature</dt>

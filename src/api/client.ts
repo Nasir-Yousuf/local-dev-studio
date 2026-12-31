@@ -102,6 +102,14 @@ export async function openDataRootFolder(): Promise<void> {
   return tauriInvoke<void>("system_open_data_root");
 }
 
+export async function openProjectsRootFolder(): Promise<void> {
+  return tauriInvoke<void>("system_open_projects_root");
+}
+
+export async function openSystemTerminal(projectId: string | null = null): Promise<void> {
+  return tauriInvoke<void>("system_open_terminal", { projectId });
+}
+
 export async function getSettings(): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("settings_get");
 }

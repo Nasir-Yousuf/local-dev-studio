@@ -165,6 +165,7 @@ pub(crate) fn install_downloaded_offer_blocking(
                 db.save_settings(&settings).map_err(ApiError::from)?;
                 set_as_default = true;
             }
+            let _ = crate::bundled::ensure_default_laravel_extensions(paths, db, &meta.id);
             let ca_wired = try_wire_ca_into_php(paths, db, &meta.id);
             Ok(QuickInstallResult {
                 offer_kind: "php".into(),

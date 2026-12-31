@@ -246,6 +246,17 @@ pub fn launch_url_in_chrome(url: &str) -> Result<bool, ApiError> {
     Ok(true)
 }
 
+fn clean_display_path(p: &Path) -> String {
+    let raw = p.display().to_string();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
 pub async fn build_phpmyadmin_status(
     paths: &StoragePaths,
     manager: &ProcessManager,
@@ -257,8 +268,8 @@ pub async fn build_phpmyadmin_status(
     let version = web_dir.as_deref().and_then(read_phpmyadmin_version);
     let install_dir = web_dir
         .as_ref()
-        .map(|d| d.display().to_string())
-        .unwrap_or_else(|| phpmyadmin_root_dir(paths).display().to_string());
+        .map(|d| clean_display_path(d))
+        .unwrap_or_else(|| clean_display_path(&phpmyadmin_root_dir(paths)));
     let chrome = detect_chrome_executable();
 
     let (running, port, last_error) = match manager.diagnostics(PHPMYADMIN_PROCESS_ID).await {
@@ -291,7 +302,7 @@ pub async fn build_phpmyadmin_status(
         url,
         mysql_port,
         chrome_detected: chrome.is_some(),
-        chrome_path: chrome.map(|p| p.display().to_string()),
+        chrome_path: chrome.map(|p| clean_display_path(&p)),
         last_error,
     }
 }
@@ -469,16 +480,36 @@ pub async fn start_phpmyadmin_server(
         return Ok(p);
     }
 
+    let mut avoid_ports = vec![mysql_port];
+    for s in manager.list_summaries().await {
+        if let Some(p) = s.expected_port
+            && matches!(
+                s.state,
+                ProcessState::Starting
+                    | ProcessState::Running
+                    | ProcessState::Healthy
+                    | ProcessState::Degraded
+            )
+            && !avoid_ports.contains(&p)
+        {
+            avoid_ports.push(p);
+        }
+    }
     let port = match preferred_port {
-        Some(p) if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() => p,
-        _ => find_free_loopback_port(&[mysql_port])?,
+        Some(p)
+            if !avoid_ports.contains(&p)
+                && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() =>
+        {
+            p
+        }
+        _ => find_free_loopback_port(&avoid_ports)?,
     };
     let clean = |p: &Path| {
         let s = p.display().to_string();
         s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
     };
 
-    let mut args = Vec::new();
+    let mut args = vec!["-n".to_string()];
     if let Some(ini) = php_ini
         && ini.is_file()
     {

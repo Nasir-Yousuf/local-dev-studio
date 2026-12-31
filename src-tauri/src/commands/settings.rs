@@ -100,6 +100,126 @@ pub fn system_open_data_root(
         })
 }
 
+/// Opens `<DataRoot>\projects` directly in Windows File Explorer (Laragon "Root" button).
+#[tauri::command]
+pub fn system_open_projects_root(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), ApiError> {
+    let paths = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        paths
+    };
+    let projects_dir = paths.default_projects_dir();
+    let target = if projects_dir.is_dir() {
+        projects_dir
+    } else if paths.data_root().is_dir() {
+        let _ = std::fs::create_dir_all(&projects_dir);
+        if projects_dir.is_dir() {
+            projects_dir
+        } else {
+            paths.data_root().to_path_buf()
+        }
+    } else {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            format!(
+                "Projects folder does not exist: {}",
+                clean_display_path(projects_dir.display().to_string())
+            ),
+        ));
+    };
+    app.opener()
+        .open_path(
+            clean_display_path(target.display().to_string()),
+            None::<&str>,
+        )
+        .map_err(|e| {
+            ApiError::new(ErrorCode::IoError, "Failed to open Projects folder.")
+                .with_detail(e.to_string())
+        })
+}
+
+/// Launches PowerShell pre-wired with active managed PHP + Composer in child-only `PATH`
+/// (zero global `PATH` mutation) inside the active/first project folder or `<DataRoot>\projects`.
+#[tauri::command]
+pub fn system_open_terminal(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<(), ApiError> {
+    let (settings, paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (settings, paths) = current_paths(&db)?;
+        (settings, paths.clone(), paths.metadata_db_path())
+    };
+    let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+    let chosen_project = project_id
+        .as_deref()
+        .and_then(|id| db.get_project(id).ok().flatten())
+        .or_else(|| {
+            db.list_projects()
+                .ok()
+                .and_then(|list| list.into_iter().next())
+        });
+
+    let working_dir = if let Some(ref proj) = chosen_project
+        && PathBuf::from(&proj.root_path).is_dir()
+    {
+        PathBuf::from(&proj.root_path)
+    } else {
+        let projects_dir = paths.default_projects_dir();
+        if projects_dir.is_dir() {
+            projects_dir
+        } else if paths.data_root().is_dir() {
+            let _ = std::fs::create_dir_all(&projects_dir);
+            if projects_dir.is_dir() {
+                projects_dir
+            } else {
+                paths.data_root().to_path_buf()
+            }
+        } else {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Data Root folder does not exist: {}",
+                    clean_display_path(paths.data_root().display().to_string())
+                ),
+            ));
+        }
+    };
+
+    let php_id = chosen_project
+        .as_ref()
+        .and_then(|p| p.php_runtime_id.as_deref())
+        .or(settings.default_php_runtime_id.as_deref());
+    let php = php_id.and_then(|id| localdev_php::resolve_and_verify_cli_php(&paths, &db, id).ok());
+
+    let composer_id = chosen_project
+        .as_ref()
+        .and_then(|p| p.composer_runtime_id.as_deref())
+        .or(settings.default_composer_runtime_id.as_deref());
+    let composer_dir = composer_id
+        .and_then(|cid| db.get_runtime(cid).ok().flatten())
+        .map(|r| PathBuf::from(r.install_path));
+
+    let plan = crate::projects_ipc::build_terminal_launch_plan(
+        &working_dir,
+        php.as_ref().map(|p| std::path::Path::new(&p.php_exe)),
+        php.as_ref()
+            .and_then(|p| p.php_ini.as_deref())
+            .map(std::path::Path::new),
+        composer_dir.as_deref(),
+    )?;
+    crate::projects_ipc::spawn_project_terminal(&plan)
+}
+
 #[tauri::command]
 pub fn system_get_doctor(state: State<'_, AppState>) -> Result<DoctorSnapshot, ApiError> {
     let (settings, paths) = {

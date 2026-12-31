@@ -24,6 +24,7 @@ import type {
   VirtualHostDbRow,
   VirtualHostSpec,
 } from "../../types/ipc";
+import { stripVerbatimPath } from "../../utils/format";
 
 interface ApacheManagerSectionProps {
   overview: ApacheOverview | null;
@@ -113,11 +114,13 @@ function ApacheCard({
       </div>
 
       <div className="mt-1 space-y-0.5 font-mono text-[10px] text-slate-500">
-        <div>httpd: {item.info.httpd_exe}</div>
+        <div>httpd: {stripVerbatimPath(item.info.httpd_exe)}</div>
         <div>
           dist: {item.info.distribution_label} · {item.info.modules_count} modules
         </div>
-        {item.info.fcgid_module_path && <div>mod_fcgid: {item.info.fcgid_module_path}</div>}
+        {item.info.fcgid_module_path && (
+          <div>mod_fcgid: {stripVerbatimPath(item.info.fcgid_module_path)}</div>
+        )}
       </div>
 
       {item.validation.errors.map((err) => (
@@ -319,15 +322,15 @@ export function ApacheManagerSection({
 
         {status && (
           <div className="grid grid-cols-1 gap-y-0.5 font-mono text-[10px] text-slate-500 sm:grid-cols-2">
-            <div>config: {status.config_path}</div>
-            <div>docroot: {status.document_root}</div>
+            <div>config: {stripVerbatimPath(status.config_path)}</div>
+            <div>docroot: {stripVerbatimPath(status.document_root)}</div>
             <div>
               http health: {status.http_healthy ? "Healthy (200 OK)" : "Not healthy"}
               {status.last_health_message ? ` — ${status.last_health_message}` : ""}
             </div>
             <div>
               fastcgi: {status.fastcgi_enabled ? "Enabled" : "Disabled"}
-              {status.selected_php_cgi ? ` (${status.selected_php_cgi})` : ""}
+              {status.selected_php_cgi ? ` (${stripVerbatimPath(status.selected_php_cgi)})` : ""}
             </div>
           </div>
         )}
@@ -481,7 +484,7 @@ export function ApacheManagerSection({
         <div className="border-t border-slate-200 p-3 dark:border-slate-800">
           <div className="mb-1 flex items-center justify-between text-[11px]">
             <span className="font-semibold">Apache {logs.log_kind}.log</span>
-            <code className="text-[10px] text-slate-500">{logs.file_path}</code>
+            <code className="text-[10px] text-slate-500">{stripVerbatimPath(logs.file_path)}</code>
           </div>
           <pre className="max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
             {logs.lines.length > 0 ? logs.lines.join("\n") : "(log is empty)"}
@@ -566,7 +569,7 @@ export function ApacheManagerSection({
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-semibold">{v.domain}</span>
-                    <code className="text-slate-500">{v.document_root}</code>
+                    <code className="text-slate-500">{stripVerbatimPath(v.document_root)}</code>
                     {v.php_runtime_id && (
                       <code className="rounded bg-slate-100 px-1 dark:bg-slate-800">
                         {v.php_runtime_id}

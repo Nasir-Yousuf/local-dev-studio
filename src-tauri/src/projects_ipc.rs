@@ -687,14 +687,20 @@ pub fn build_terminal_launch_plan(
         }
     }
 
+    let strip_v = |p: &Path| -> String {
+        let raw = p.display().to_string();
+        raw.strip_prefix(r"\\?\UNC\")
+            .map(|r| format!(r"\\{r}"))
+            .unwrap_or_else(|| raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string())
+    };
     let mut path_parts = Vec::new();
     if let Some(php) = php_exe
         && let Some(dir) = php.parent()
     {
-        path_parts.push(dir.display().to_string());
+        path_parts.push(strip_v(dir));
     }
     if let Some(cdir) = composer_dir {
-        path_parts.push(cdir.display().to_string());
+        path_parts.push(strip_v(cdir));
     }
     path_parts.push(format!(r"{sys_root}\System32"));
     path_parts.push(sys_root.clone());
@@ -704,13 +710,13 @@ pub fn build_terminal_launch_plan(
     if let Some(ini) = php_ini
         && let Some(ini_dir) = ini.parent()
     {
-        env.insert("PHPRC".into(), ini_dir.display().to_string());
+        env.insert("PHPRC".into(), strip_v(ini_dir));
     }
 
     Ok(TerminalLaunchPlan {
         executable: ps_exe.display().to_string(),
         args: vec!["-NoExit".into(), "-NoProfile".into()],
-        working_dir: clean_root.display().to_string(),
+        working_dir: strip_v(&clean_root),
         env,
     })
 }

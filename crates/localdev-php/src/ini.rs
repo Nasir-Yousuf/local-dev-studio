@@ -273,14 +273,27 @@ pub fn ensure_managed_ini_from_template(
     Ok(target_ini)
 }
 
+fn clean_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.display().to_string();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Validates a candidate `php.ini` file using the real `php.exe` binary.
 /// Uses `-n -c <ini_path>` (and strips `PHPRC` / `PHP_INI_SCAN_DIR`) so PHP loads ONLY the
 /// candidate ini file and ignores Windows registry, `C:\Windows\php.ini`, or XAMPP scan dirs.
 pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, PhpError> {
-    let output = Command::new(php_exe)
+    let clean_exe = clean_verbatim_path(php_exe);
+    let clean_ini = clean_verbatim_path(ini_path);
+    let output = Command::new(&clean_exe)
         .arg("-n")
         .arg("-c")
-        .arg(ini_path)
+        .arg(&clean_ini)
         .args([
             "-d",
             "display_startup_errors=1",
@@ -289,13 +302,16 @@ pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, 
         ])
         .env_remove("PHPRC")
         .env_remove("PHP_INI_SCAN_DIR")
+        .env_remove("COMPOSER")
+        .env_remove("COMPOSER_HOME")
+        .env_remove("COMPOSER_CACHE_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .map_err(|source| PhpError::Io {
-            path: php_exe.display().to_string(),
+            path: clean_exe.display().to_string(),
             source,
         })?;
 

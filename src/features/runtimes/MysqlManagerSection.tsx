@@ -3,6 +3,7 @@ import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { hasTauriBridge } from "../../api/client";
 import { importMysqlSqlFile } from "../../api/tools";
 import { ErrorExplainerButton } from "../../components/ErrorExplainerButton";
+import { formatError, stripVerbatimPath } from "../../utils/format";
 import {
   AlertTriangle,
   Archive,
@@ -135,7 +136,7 @@ function InstallCard({
         )}
       </div>
       <div className="mt-1 font-mono text-[10px] text-slate-500">
-        mysqld: {item.info.mysqld_exe}
+        mysqld: {stripVerbatimPath(item.info.mysqld_exe)}
       </div>
       {item.validation.errors.map((err) => (
         <div
@@ -236,7 +237,7 @@ export function MysqlManagerSection({
       setSqlImportMsg(msg);
       onLoadMetadata(instanceId);
     } catch (e) {
-      setSqlImportErr(String(e));
+      setSqlImportErr(formatError(e));
     }
   }
 
@@ -285,7 +286,7 @@ export function MysqlManagerSection({
             >
               <span
                 className={`ld-switch-thumb ${
-                  activeInstRunning ? "translate-x-[18px]" : "translate-x-0"
+                  activeInstRunning ? "translate-x-[16px]" : "translate-x-0"
                 }`}
               />
             </button>
@@ -553,8 +554,8 @@ export function MysqlManagerSection({
                   </div>
                 </div>
                 <div className="font-mono text-[10px] text-slate-500">
-                  <div>datadir: {inst.data_dir}</div>
-                  <div>config: {inst.config_path}</div>
+                  <div>datadir: {stripVerbatimPath(inst.data_dir)}</div>
+                  <div>config: {stripVerbatimPath(inst.config_path)}</div>
                 </div>
               </div>
             );

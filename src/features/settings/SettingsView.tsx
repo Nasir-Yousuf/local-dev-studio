@@ -1,6 +1,7 @@
 import { Moon, Settings as SettingsIcon, Sun } from "lucide-react";
 import type { ThemeMode } from "../../hooks/useTheme";
 import type { AppSettings } from "../../types/ipc";
+import { stripVerbatimPath } from "../../utils/format";
 
 interface SettingsViewProps {
   themeMode: ThemeMode;
@@ -133,7 +134,7 @@ export function SettingsView({
             <input
               id="data_root"
               type="text"
-              value={draftSettings.data_root}
+              value={stripVerbatimPath(draftSettings.data_root)}
               onChange={(e) =>
                 onChangeDraft({ ...draftSettings, data_root: e.target.value })
               }
@@ -242,7 +243,7 @@ export function SettingsView({
               className={`ld-switch ${showTechnicalDetails ? "ld-switch-on" : "ld-switch-off"}`}
             >
               <span
-                className={`ld-switch-thumb ${showTechnicalDetails ? "translate-x-[18px]" : "translate-x-0"}`}
+                className={`ld-switch-thumb ${showTechnicalDetails ? "translate-x-[16px]" : "translate-x-0"}`}
               />
             </button>
           </div>

@@ -238,7 +238,21 @@ pub async fn start_project_dev_server(
         ));
     }
 
-    let avoid: Vec<u16> = registry.snapshot_ports().into_values().collect();
+    let mut avoid: Vec<u16> = registry.snapshot_ports().into_values().collect();
+    for s in manager.list_summaries().await {
+        if let Some(p) = s.expected_port
+            && matches!(
+                s.state,
+                ProcessState::Starting
+                    | ProcessState::Running
+                    | ProcessState::Healthy
+                    | ProcessState::Degraded
+            )
+            && !avoid.contains(&p)
+        {
+            avoid.push(p);
+        }
+    }
     let port = find_free_loopback_port(&avoid)?;
     let mut args = Vec::new();
     // Always pass `-n` before `-c <ini>` so Windows registry, C:\Windows\php.ini,
@@ -478,5 +492,18 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].project_id, project_id);
         assert_eq!(listed[0].port, Some(8012));
+
+        // Verify collecting active ports from both registry and process manager avoids collisions.
+        let mut avoid: Vec<u16> = registry.snapshot_ports().into_values().collect();
+        for s in manager.list_summaries().await {
+            if let Some(p) = s.expected_port
+                && !avoid.contains(&p)
+            {
+                avoid.push(p);
+            }
+        }
+        assert!(avoid.contains(&8012));
+        let next = find_free_loopback_port(&avoid).unwrap();
+        assert_ne!(next, 8012);
     }
 }

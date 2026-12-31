@@ -318,8 +318,8 @@ describe("Batch 2–6 New Features & Regressions", () => {
     );
 
     expect(container.querySelectorAll('button[role="switch"]').length).toBe(0);
-    expect(screen.getAllByText("External (Read-only)")).toHaveLength(2);
-    const setupButtons = screen.getAllByRole("button", { name: "Setup Managed →" });
+    expect(screen.getAllByText("External detected")).toHaveLength(2);
+    const setupButtons = screen.getAllByRole("button", { name: "Setup →" });
     expect(setupButtons).toHaveLength(2);
     fireEvent.click(setupButtons[0]);
     fireEvent.click(setupButtons[1]);
@@ -327,7 +327,7 @@ describe("Batch 2–6 New Features & Regressions", () => {
     expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(2, "mysql");
   });
 
-  it("HomeDashboard shows Not Installed / Not Initialized without disabled switches when unmanaged", () => {
+  it("HomeDashboard shows Not installed / Not initialized without disabled switches when unmanaged", () => {
     const { container } = render(
       <HomeDashboard
         bridgeAvailable
@@ -338,6 +338,7 @@ describe("Batch 2–6 New Features & Regressions", () => {
         mysqlOverview={makeMysqlOverview([makeMysqlInstall(true)], [], [makeMysqlInstance(false)])}
         apacheOverview={makeApacheOverview([], [])}
         stackStatus={null}
+        dataRoot={"\\\\?\\C:\\LocalDev"}
         showTechnicalDetails
         logs={{
           file_path: "C:\\LocalDev\\logs\\localdev.jsonl",
@@ -364,9 +365,15 @@ describe("Batch 2–6 New Features & Regressions", () => {
     );
 
     expect(container.querySelectorAll('button[role="switch"]').length).toBe(0);
-    expect(screen.getByText("Not Initialized")).toBeInTheDocument();
-    expect(screen.getAllByText("Not Installed").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/^\[\d{2}:\d{2}:\d{2}\] INFO  LocalDev Studio started$/, { normalizer: (s) => s })).toBeInTheDocument();
+    expect(screen.getByText("C:\\LocalDev")).toBeInTheDocument();
+    expect(container.textContent ?? "").not.toContain("\\\\?\\");
+    expect(screen.getByText("Not initialized")).toBeInTheDocument();
+    expect(screen.getAllByText("Not installed").length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getByText(/^\[\d{2}:\d{2}:\d{2}\] INFO  LocalDev Studio started$/, {
+        normalizer: (s) => s,
+      }),
+    ).toBeInTheDocument();
     expect(screen.getByText("Plain fallback activity line")).toBeInTheDocument();
     expect(formatActivityLine("not json")).toBe("not json");
     expect(
@@ -374,6 +381,61 @@ describe("Batch 2–6 New Features & Regressions", () => {
         '{"timestamp":"2026-12-31T10:15:09Z","level":"warn","fields":{"message":"Port busy"}}',
       ),
     ).toMatch(/^\[\d{2}:\d{2}:\d{2}\] WARN  Port busy$/);
+  });
+
+  it("HomeDashboard shows clean port conflict action and never renders [object Object]", () => {
+    const onRequestPortChange = vi.fn();
+    render(
+      <HomeDashboard
+        bridgeAvailable
+        doctor={{
+          data_root: "\\\\?\\C:\\LocalDev",
+          metadata_dir: "C:\\Meta",
+          app_logs_dir: "C:\\Logs",
+          path_warnings: { has_spaces: false, exceeds_recommended_length: false, in_program_files: false },
+          prerequisites: [],
+          port_conflicts: [
+            {
+              service: "apache",
+              configured_port: 80,
+              in_use: true,
+              owners: [],
+              suggested_port: 8080,
+              explanation: "Laragon Apache is listening on port 80.",
+            },
+          ],
+          is_loopback_bind: true,
+        }}
+        onboardingStatus={null}
+        phpOverview={null}
+        composerOverview={null}
+        mysqlOverview={null}
+        apacheOverview={null}
+        stackStatus={null}
+        logs={null}
+        projects={[]}
+        projectServers={{}}
+        busy={false}
+        onCreateProject={vi.fn()}
+        onOpenProjectDetail={vi.fn()}
+        onOpenProjectUrl={vi.fn()}
+        onOpenProjectTerminal={vi.fn()}
+        onStartProjectServer={vi.fn()}
+        onOpenRuntimesTab={vi.fn()}
+        onOpenDatabases={vi.fn()}
+        onRequestPortChange={onRequestPortChange}
+        onToggleApache={vi.fn()}
+        onToggleMysql={vi.fn()}
+      />,
+    );
+
+    const useAltBtn = screen.getByRole("button", { name: "Use 8080" });
+    fireEvent.click(useAltBtn);
+    expect(onRequestPortChange).toHaveBeenCalledTimes(1);
+    expect(formatError({ message: "Port 1025 in use.", remediation: "Stop Mailpit." })).toBe(
+      "Port 1025 in use. Stop Mailpit.",
+    );
+    expect(formatError({ message: "Port 1025 in use." })).not.toContain("[object Object]");
   });
 
   it("EditorPickerButton supports 0-editor toast error, 1-click launch, and multi-editor dropdown", async () => {

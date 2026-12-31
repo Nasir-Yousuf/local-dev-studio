@@ -56,7 +56,7 @@ import type {
 import { ProjectEnvEditor } from "./ProjectEnvEditor";
 import { ProjectHealthStrip } from "./ProjectHealthStrip";
 import { ProjectTerminalPanel } from "./ProjectTerminalPanel";
-import { stripVerbatimPath } from "../../utils/format";
+import { formatError, stripVerbatimPath } from "../../utils/format";
 
 type DetailTab = "overview" | "env" | "database" | "domain" | "logs_runtime";
 
@@ -173,10 +173,7 @@ export function ProjectDetailView({
   const [manifestReport, setManifestReport] = useState<ManifestApplyReport | null>(null);
 
   function extractErrMessage(err: unknown): string {
-    if (err && typeof err === "object" && "message" in err) {
-      return String((err as { message: unknown }).message);
-    }
-    return String(err);
+    return formatError(err);
   }
 
   function openManifestModal() {
@@ -259,6 +256,21 @@ export function ProjectDetailView({
   }
 
   useEffect(() => {
+    setPhpDraft(summary.php_runtime_id ?? "");
+    setCompDraft(summary.composer_runtime_id ?? "");
+    setDomainDraft(summary.domain ?? "");
+    setDbNameDraft(summary.db_name ?? "");
+    setDbUserDraft(summary.db_user ?? "");
+  }, [
+    summary.id,
+    summary.php_runtime_id,
+    summary.composer_runtime_id,
+    summary.domain,
+    summary.db_name,
+    summary.db_user,
+  ]);
+
+  useEffect(() => {
     if (!hasTauriBridge()) return;
     let active = true;
     void getProjectEnvDbSyncStatus(detail.summary.id)
@@ -319,7 +331,8 @@ export function ProjectDetailView({
   function handleFixExtensions() {
     if (!summary.php_runtime_id) return;
     setFixingExts(true);
-    void fixPhpLaravelExtensions(summary.php_runtime_id)
+    const extras = discovery.required_extensions ?? [];
+    void fixPhpLaravelExtensions(summary.php_runtime_id, extras)
       .then(() => {
         onNotify?.(
           `Enabled required Laravel PHP extensions and CA bundle on ${summary.php_runtime_id}.`,
@@ -772,7 +785,7 @@ export function ProjectDetailView({
             {shellResult && (
               <div className="space-y-1.5 rounded border border-emerald-400/30 bg-emerald-500/10 p-2.5 text-[11px]">
                 <div className="font-semibold text-emerald-800 dark:text-emerald-200">
-                  Generated <code className="font-mono">{shellResult.script_path}</code> (global PATH untouched)
+                  Generated <code className="font-mono">{stripVerbatimPath(shellResult.script_path)}</code> (global PATH untouched)
                 </div>
                 <pre className="overflow-x-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-slate-200">
                   {shellResult.vscode_profile_snippet}
@@ -867,7 +880,7 @@ export function ProjectDetailView({
                       setSyncMessage(null);
                       void previewProjectEnvSync(summary.id)
                         .then(setSyncPreview)
-                        .catch((e) => setSyncMessage(String(e)));
+                        .catch((e) => setSyncMessage(formatError(e)));
                     }}
                     className="rounded border border-sky-300 bg-sky-50 px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-300 cursor-pointer"
                   >
@@ -920,7 +933,7 @@ export function ProjectDetailView({
                           setSyncMessage(`Synced ${res.applied_changes} .env key(s) with backup.`);
                           return getProjectEnvDbSyncStatus(summary.id).then(setSyncStatus);
                         })
-                        .catch((e) => setSyncMessage(String(e)));
+                        .catch((e) => setSyncMessage(formatError(e)));
                     }}
                     className="rounded bg-sky-700 px-3 py-1 text-[11px] font-medium text-white disabled:opacity-50 cursor-pointer"
                   >
@@ -1250,7 +1263,7 @@ export function ProjectDetailView({
               </button>
               {manifestPath && (
                 <code className="truncate font-mono text-[10px] text-slate-500">
-                  Source: {manifestPath}
+                  Source: {stripVerbatimPath(manifestPath)}
                 </code>
               )}
             </div>

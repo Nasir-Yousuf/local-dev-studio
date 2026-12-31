@@ -333,6 +333,8 @@ pub fn run() {
             commands::settings::system_get_doctor,
             commands::settings::system_get_port_conflicts,
             commands::settings::system_open_data_root,
+            commands::settings::system_open_projects_root,
+            commands::settings::system_open_terminal,
             commands::settings::logs_read_app_tail,
             commands::settings::system_open_official_url,
             commands::settings::stack_get_status,

@@ -262,8 +262,14 @@ export async function runProjectTerminalComposer(
   return tauriInvoke<ArtisanExecutionResult>("project_terminal_composer", { projectId, args });
 }
 
-export async function fixPhpLaravelExtensions(runtimeId: string): Promise<void> {
-  await tauriInvoke<unknown>("php_fix_laravel_extensions", { runtimeId });
+export async function fixPhpLaravelExtensions(
+  runtimeId: string,
+  extraExtensions: string[] = [],
+): Promise<void> {
+  await tauriInvoke<unknown>("php_fix_laravel_extensions", {
+    runtimeId,
+    extraExtensions: extraExtensions.length > 0 ? extraExtensions : null,
+  });
 }
 
 export async function getProjectServerLogs(

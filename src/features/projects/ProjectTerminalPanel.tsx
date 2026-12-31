@@ -8,6 +8,7 @@ import {
 } from "../../api/projects";
 import { hasTauriBridge } from "../../api/client";
 import type { ArtisanAction } from "../../types/projects";
+import { formatError } from "../../utils/format";
 
 export interface TerminalEntry {
   id: string;
@@ -235,7 +236,7 @@ export function ProjectTerminalPanel({
           })),
         ]);
       } catch (e) {
-        append([{ id: `perr-${Date.now()}`, text: String(e), tone: "error" }]);
+        append([{ id: `perr-${Date.now()}`, text: formatError(e), tone: "error" }]);
       } finally {
         setBusy(false);
       }
@@ -268,7 +269,7 @@ export function ProjectTerminalPanel({
             },
           ]);
         } catch (e) {
-          append([{ id: `pa-e-${Date.now()}`, text: String(e), tone: "error" }]);
+          append([{ id: `pa-e-${Date.now()}`, text: formatError(e), tone: "error" }]);
         } finally {
           setBusy(false);
         }
@@ -324,11 +325,7 @@ export function ProjectTerminalPanel({
             ]);
           }
         } catch (e) {
-          const msg =
-            typeof e === "object" && e !== null && "message" in e
-              ? String((e as { message: unknown }).message)
-              : String(e);
-          append([{ id: `ta-err-${Date.now()}`, text: msg, tone: "error" }]);
+          append([{ id: `ta-err-${Date.now()}`, text: formatError(e), tone: "error" }]);
         } finally {
           setBusy(false);
         }
@@ -374,11 +371,7 @@ export function ProjectTerminalPanel({
             ]);
           }
         } catch (e) {
-          const msg =
-            typeof e === "object" && e !== null && "message" in e
-              ? String((e as { message: unknown }).message)
-              : String(e);
-          append([{ id: `tc-err-${Date.now()}`, text: msg, tone: "error" }]);
+          append([{ id: `tc-err-${Date.now()}`, text: formatError(e), tone: "error" }]);
         } finally {
           setBusy(false);
         }
@@ -496,7 +489,7 @@ export function ProjectTerminalPanel({
                       ]),
                     )
                     .catch((e) =>
-                      append([{ id: `er-${Date.now()}`, text: String(e), tone: "error" }]),
+                      append([{ id: `er-${Date.now()}`, text: formatError(e), tone: "error" }]),
                     )
                     .finally(() => setBusy(false));
                 }}
