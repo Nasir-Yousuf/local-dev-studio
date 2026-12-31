@@ -43,9 +43,13 @@ pub struct StackOperationReport {
 pub struct StackStatus {
     pub mysql_instance_id: Option<String>,
     pub mysql_port: Option<u16>,
+    #[serde(default)]
+    pub mysql_auto_port_from: Option<u16>,
     pub mysql_state: String,
     pub mysql_pid: Option<u32>,
     pub apache_port: Option<u16>,
+    #[serde(default)]
+    pub apache_auto_port_from: Option<u16>,
     pub apache_state: String,
     pub apache_pid: Option<u32>,
     pub any_running: bool,
@@ -648,6 +652,20 @@ pub async fn execute_stack_start_all(
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            if let Err(e) = crate::commands::mysql::ensure_mysql_root_password_rotated_if_needed(
+                manager,
+                paths,
+                &mysql_info,
+                &inst_id,
+                &mysql_bind,
+                mysql_port,
+                &data_dir,
+                redactor,
+            )
+            .await
+            {
+                return Err(e.message);
+            }
             let mut conn =
                 connect_instance(&inst_id, &mysql_bind, mysql_port, &data_dir, redactor, None)
                     .await
@@ -976,9 +994,11 @@ pub async fn build_stack_status(
     StackStatus {
         mysql_instance_id: mysql_instance.as_ref().map(|(id, _)| id.clone()),
         mysql_port: mysql_instance.map(|(_, p)| p),
+        mysql_auto_port_from: None,
         mysql_state,
         mysql_pid,
         apache_port,
+        apache_auto_port_from: None,
         apache_state,
         apache_pid,
         any_running,

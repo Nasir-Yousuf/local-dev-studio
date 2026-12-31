@@ -200,6 +200,7 @@ pub fn run() {
     };
 
     let redactor = SecretRedactor::new();
+    let setup_redactor = redactor.clone();
     let process_manager = ProcessManager::new(redactor.clone());
     let task_registry = TaskRegistry::new(redactor.clone());
     let mail_catcher = crate::mail_catcher::MailCatcherState::new(redactor.clone());
@@ -263,18 +264,24 @@ pub fn run() {
                     crate::bundled::resolve_bundled_runtimes_dir(res_dir.as_deref())
             {
                 let paths = active_paths.clone();
+                let redactor_for_setup = setup_redactor.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if let Ok(db) = MetadataDb::open(&paths.metadata_db_path()) {
-                        let rep = crate::bundled::provision_bundled_runtimes_from_dir(
+                        let progress_handle = app_handle.clone();
+                        let rep = crate::bundled::provision_bundled_runtimes_with_redactor(
                             &bundle_dir,
                             &paths,
                             &db,
+                            &redactor_for_setup,
                             crate::commands::runtime::try_wire_ca_into_php,
+                            |ev| {
+                                let _ = progress_handle.emit("localdev://bundled-progress", ev);
+                            },
                         );
                         if !rep.provisioned.is_empty() {
                             tracing::info!(
                                 provisioned = ?rep.provisioned,
-                                "Auto-provisioned bundled core runtimes at startup"
+                                "Auto-provisioned bundled runtimes at startup"
                             );
                             let _ = app_handle.emit("localdev://bundled-ready", rep.provisioned);
                         }
@@ -287,7 +294,7 @@ pub fn run() {
                                 "localdev://bundled-error",
                                 crate::bundled::BundledErrorEvent {
                                     errors: rep.errors,
-                                    remediation: "Click Retry Setup to re-run bundled PHP, Composer, and CA certificate provisioning."
+                                    remediation: "Click Retry Setup to re-run bundled PHP, Composer, CA certificate, MySQL 8.4 LTS, and phpMyAdmin provisioning."
                                         .into(),
                                 },
                             );
@@ -454,6 +461,7 @@ pub fn run() {
             commands::mysql::mysql_update_config,
             commands::mysql::mysql_start,
             commands::mysql::mysql_stop,
+            commands::mysql::mysql_get_root_password,
             commands::mysql::mysql_test_connection,
             commands::mysql::mysql_list_databases,
             commands::mysql::mysql_create_database,

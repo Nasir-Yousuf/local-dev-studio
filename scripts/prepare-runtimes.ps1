@@ -1,7 +1,9 @@
-# Stages verified permissive-licensed core runtimes (PHP NTS x64, Composer, cacert.pem)
-# into `src-tauri/bundled-runtimes/` for Tauri NSIS bundling.
+# Stages verified standalone runtimes (PHP NTS x64, Composer, cacert.pem,
+# MySQL 8.4 LTS Win64, phpMyAdmin 5.2.3) into `src-tauri/bundled-runtimes/` for Tauri NSIS bundling.
+# - MySQL 8.4 LTS (GPLv2) and phpMyAdmin (GPLv2) are bundled as separate unmodified archives
+#   (mere aggregation, never linked into the MIT Rust binary).
 # - Reuses existing verified local files (cache or already staged) so rebuilds stay fast/offline.
-# - Never bundles MySQL (GPLv2) or Apache Lounge builds.
+# - Never bundles or re-hosts Apache Lounge builds.
 # - Fails closed on any SHA-256 mismatch.
 [CmdletBinding()]
 param()
@@ -61,6 +63,38 @@ $Items = @(
             "C:\LocalDev\cache\downloads\cacert.pem",
             (Join-Path $env:USERPROFILE "Downloads\cacert.pem")
         )
+    },
+    @{
+        kind     = "mysql"
+        id       = "mysql-8.4.13.1"
+        version  = "8.4.13.1"
+        arch     = "x64"
+        filename = "mysql-8.4.13.1-winx64.zip"
+        url      = "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip"
+        sha256   = "b96b13299bd0e74deaf543ae77d7aea5dac57bfae24ae30902d8899912a43382"
+        license  = "GPLv2"
+        sources  = @(
+            (Join-Path $OutDir "mysql-8.4.13.1-winx64.zip"),
+            "C:\LocalDev\cache\downloads\mysql-8.4.13.1-winx64.zip",
+            "C:\LocalDev\cache\mysql-8.4.13.1-winx64.zip",
+            (Join-Path $env:USERPROFILE "Downloads\mysql-8.4.13.1-winx64.zip")
+        )
+    },
+    @{
+        kind     = "phpmyadmin"
+        id       = "phpmyadmin-5.2.3"
+        version  = "5.2.3"
+        arch     = "all"
+        filename = "phpMyAdmin-5.2.3-all-languages.zip"
+        url      = "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip"
+        sha256   = "2d2e13c735366d318425c78e4ee2cc8fc648d77faba3ddea2cd516e43885733f"
+        license  = "GPLv2"
+        sources  = @(
+            (Join-Path $OutDir "phpMyAdmin-5.2.3-all-languages.zip"),
+            "C:\LocalDev\cache\downloads\phpMyAdmin-5.2.3-all-languages.zip",
+            "C:\LocalDev\cache\phpMyAdmin-5.2.3-all-languages.zip",
+            (Join-Path $env:USERPROFILE "Downloads\phpMyAdmin-5.2.3-all-languages.zip")
+        )
     }
 )
 
@@ -92,7 +126,7 @@ function Ensure-VerifiedItem($Item) {
     for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
         try {
             if (Test-Path -LiteralPath $Tmp) { Remove-Item -LiteralPath $Tmp -Force }
-            Invoke-WebRequest -Uri $Item.url -OutFile $Tmp -UseBasicParsing -TimeoutSec 120
+            Invoke-WebRequest -Uri $Item.url -OutFile $Tmp -UseBasicParsing -TimeoutSec 600
             $Actual = Get-LowerSha256 $Tmp
             if ($Actual -ne $Expected) {
                 Remove-Item -LiteralPath $Tmp -Force -ErrorAction SilentlyContinue

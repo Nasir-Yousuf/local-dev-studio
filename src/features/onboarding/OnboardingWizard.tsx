@@ -420,7 +420,11 @@ export function OnboardingWizard({
           {step === 3 && (
             <div className="space-y-3">
               <p className="text-slate-600 dark:text-slate-300">
-                LocalDev Studio does <strong>not</strong> bundle or automatically download PHP, Apache, MySQL 8.4 LTS (GPLv2), or Composer. All runtimes below are optional during setup — import verified official archives later in the <strong>Runtimes</strong> screen.
+                LocalDev Studio pre-bundles standalone verified archives for <strong>PHP 8.4 LTS</strong>,{" "}
+                <strong>Composer</strong>, <strong>Mozilla CA Bundle</strong>,{" "}
+                <strong>MySQL 8.4 LTS (GPLv2)</strong>, and <strong>phpMyAdmin (GPLv2)</strong> so
+                you can start immediately with zero downloads. <strong>Apache 2.4 + mod_fcgid</strong>{" "}
+                remains optional via guided official import in <strong>Runtimes</strong>.
               </p>
 
               <div className="divide-y divide-slate-200 rounded border border-slate-200 dark:divide-slate-800 dark:border-slate-700">

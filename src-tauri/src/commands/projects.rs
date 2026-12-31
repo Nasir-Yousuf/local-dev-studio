@@ -165,6 +165,44 @@ pub async fn project_create(
     let res = create_laravel_project(&paths, &db_path, &request, timeout, &redactor, &cancel).await;
     match res {
         Ok(ok) => {
+            // Sync DB_PORT automatically when active managed MySQL runs on an auto-shifted port.
+            let sync_paths = paths.clone();
+            let sync_db = db_path.clone();
+            let proj_id_sync = ok.project.id.clone();
+            let proj_root_sync = PathBuf::from(&ok.project.root_path);
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(db) = MetadataDb::open(&sync_db) else {
+                    return;
+                };
+                let Ok(settings) = db.get_settings() else {
+                    return;
+                };
+                let mysql_port = settings
+                    .active_mysql_instance_id
+                    .as_deref()
+                    .and_then(|id| db.get_mysql_instance(id).ok().flatten())
+                    .map(|r| r.port)
+                    .unwrap_or(settings.mysql_port);
+                if mysql_port != 3306 && proj_root_sync.join(".env").is_file() {
+                    let edits = vec![EnvEdit {
+                        key: "DB_PORT".into(),
+                        value: mysql_port.to_string(),
+                        remove: false,
+                    }];
+                    if let Ok(prev) = preview_env_updates(&proj_root_sync, &edits) {
+                        let _ = apply_env_updates(
+                            &sync_paths,
+                            &proj_id_sync,
+                            &proj_root_sync,
+                            &prev.current_sha256,
+                            &edits,
+                            true,
+                        );
+                    }
+                }
+            })
+            .await;
+
             state
                 .task_registry
                 .finish_task(&snap.id, TaskStatus::Succeeded, None, Some(&mut guard))

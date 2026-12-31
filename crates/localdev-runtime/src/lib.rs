@@ -27,7 +27,7 @@ pub use registry::{
     ImportRuntimeRequest, RecoveryReport, ValidationReport, detect_downloaded_archives,
     detect_downloaded_archives_in_dirs, discover_runtimes_from_disk, import_runtime_archive,
     kind_base_dir, list_registered_runtimes, recover_interrupted_imports, remove_managed_runtime,
-    validate_runtime_installation,
+    unwrap_single_mysql_wrapper_dir, validate_runtime_installation,
 };
 pub use verify::{
     ArchiveFormat, compute_file_hash, inspect_signature_file, validate_archive_magic,

@@ -204,6 +204,67 @@ fn resolve_process_info(pid: u32) -> (Option<String>, Option<String>) {
     (name, Some(path))
 }
 
+/// Returns `true` if a loopback TCP port is neither listed in `GetExtendedTcpTable` nor
+/// fails an immediate `127.0.0.1` bind probe. Purely read-only (probe listener drops immediately).
+pub fn is_loopback_port_available(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let occupied: BTreeSet<u16> = list_listening_tcp_ports()
+        .into_iter()
+        .map(|l| l.port)
+        .collect();
+    is_loopback_port_available_with_set(port, &occupied)
+}
+
+fn is_loopback_port_available_with_set(port: u16, occupied: &BTreeSet<u16>) -> bool {
+    if port == 0 || occupied.contains(&port) {
+        return false;
+    }
+    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+/// Pure helper selecting the first free port: tries `preferred` first, then
+/// `fallback_start..=fallback_start.saturating_add(max_offset)`.
+/// Returns `(chosen_port, shifted_from)` where `shifted_from` is `Some(preferred)` only when
+/// `preferred` was occupied and a fallback port had to be selected.
+pub fn pick_free_loopback_port(
+    preferred: u16,
+    fallback_start: u16,
+    max_offset: u16,
+    is_free: impl Fn(u16) -> bool,
+) -> Option<(u16, Option<u16>)> {
+    if preferred != 0 && is_free(preferred) {
+        return Some((preferred, None));
+    }
+    let end = fallback_start.saturating_add(max_offset);
+    for candidate in fallback_start..=end {
+        if candidate == 0 || candidate == preferred {
+            continue;
+        }
+        if is_free(candidate) {
+            return Some((candidate, (preferred != 0).then_some(preferred)));
+        }
+    }
+    None
+}
+
+/// Finds the first genuinely free loopback TCP port on `127.0.0.1`, checking both
+/// `GetExtendedTcpTable` (IPv4 + IPv6 listeners) and a live loopback bind probe.
+pub fn allocate_loopback_port(
+    preferred: u16,
+    fallback_start: u16,
+    max_offset: u16,
+) -> Option<(u16, Option<u16>)> {
+    let occupied: BTreeSet<u16> = list_listening_tcp_ports()
+        .into_iter()
+        .map(|l| l.port)
+        .collect();
+    pick_free_loopback_port(preferred, fallback_start, max_offset, |p| {
+        is_loopback_port_available_with_set(p, &occupied)
+    })
+}
+
 fn find_free_fallback(preferred: u16, occupied: &BTreeSet<u16>) -> u16 {
     if !occupied.contains(&preferred) {
         return preferred;
@@ -332,5 +393,34 @@ mod tests {
         occupied.insert(8080);
         occupied.insert(8081);
         assert_eq!(find_free_fallback(8080, &occupied), 8082);
+    }
+
+    #[test]
+    fn pick_free_loopback_port_reports_auto_shift_accurately() {
+        // Preferred free -> no shift
+        assert_eq!(
+            pick_free_loopback_port(3306, 3307, 10, |p| p == 3306),
+            Some((3306, None))
+        );
+        // 3306 and 3307 occupied -> picks 3308 with shifted_from = Some(3306)
+        assert_eq!(
+            pick_free_loopback_port(3306, 3307, 10, |p| p >= 3308),
+            Some((3308, Some(3306)))
+        );
+        // Apache 80 occupied -> jumps to 8080 (or 8081 if 8080 also busy)
+        assert_eq!(
+            pick_free_loopback_port(80, 8080, 10, |p| p == 8081),
+            Some((8081, Some(80)))
+        );
+        // Exhausted range -> None
+        assert_eq!(pick_free_loopback_port(1025, 1026, 5, |_| false), None);
+
+        // Live loopback bind detection works with TcpListener
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy = held.local_addr().unwrap().port();
+        assert!(!is_loopback_port_available(busy));
+        let (picked, shifted) = allocate_loopback_port(busy, busy.saturating_add(1), 20).unwrap();
+        assert_ne!(picked, busy);
+        assert_eq!(shifted, Some(busy));
     }
 }

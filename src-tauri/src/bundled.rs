@@ -1,17 +1,24 @@
 use std::path::Path;
 
 use localdev_composer::discover_managed_composers;
-use localdev_core::{ApiError, MetadataDb, StoragePaths};
+use localdev_core::{ApiError, MetadataDb, SecretRedactor, StoragePaths};
+use localdev_mysql::{
+    MysqlConfigSettings, apply_managed_my_ini, create_mysql_instance,
+    discover_managed_mysql_installations, initialize_mysql_instance,
+};
 use localdev_php::{
     ExtensionToggle, discover_managed_php_installations, ensure_managed_ini_from_template,
     import_ca_bundle, inspect_managed_ca_bundle, update_managed_php_ini,
 };
 use localdev_runtime::{
     ChecksumAlgorithm, DistributionSource, ExtractionLimits, ImportRuntimeRequest, RuntimeArch,
-    RuntimeKind, import_runtime_archive,
+    RuntimeKind, VerificationStatus, extract_zip_securely, import_runtime_archive,
+    verify_archive_checksum,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_MYSQL_INSTANCE_ID: &str = "default";
 
 pub const BUNDLED_RUNTIMES_DIR_NAME: &str = "bundled-runtimes";
 pub const BUNDLED_MANIFEST_FILENAME: &str = "bundle-manifest.json";
@@ -174,7 +181,7 @@ pub struct BundledManifest {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BundledRuntimeItem {
-    /// `"php"`, `"composer"`, or `"ca_bundle"`.
+    /// `"php"`, `"composer"`, `"ca_bundle"`, `"mysql"`, or `"phpmyadmin"`.
     pub kind: String,
     pub id: String,
     pub version: String,
@@ -245,6 +252,100 @@ pub fn provision_bundled_runtimes_with_progress(
     wire_ca_fn: impl Fn(&StoragePaths, &MetadataDb, &str) -> bool,
     on_progress: impl Fn(BundledProgressEvent),
 ) -> BundledProvisionReport {
+    let redactor = SecretRedactor::new();
+    provision_bundled_runtimes_with_redactor(
+        bundle_dir,
+        paths,
+        db,
+        &redactor,
+        wire_ca_fn,
+        on_progress,
+    )
+}
+
+/// Idempotently creates and initializes the default managed MySQL instance (`<DataRoot>\data\mysql\default`)
+/// if **no** managed MySQL instance exists yet. Picks the first conflict-free loopback port
+/// (`3306` -> `3307` -> ...) so existing Laragon/XAMPP MySQL servers remain completely untouched.
+fn auto_init_default_mysql_instance(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    runtime_id: &str,
+    redactor: &SecretRedactor,
+) -> Result<Option<(String, u16, Option<u16>)>, String> {
+    let existing = db
+        .list_mysql_instances()
+        .map_err(|e| format!("Failed to list MySQL instances: {e}"))?;
+    if !existing.is_empty() {
+        return Ok(None);
+    }
+
+    let managed = discover_managed_mysql_installations(paths, db)
+        .map_err(|e| format!("Failed to inspect managed MySQL runtimes: {e}"))?;
+    let Some(inst) = managed.into_iter().find(|m| m.id == runtime_id) else {
+        return Err(format!("Managed MySQL runtime '{runtime_id}' not found."));
+    };
+
+    let mut settings = db
+        .get_settings()
+        .map_err(|e| format!("Failed to read settings: {e}"))?;
+    let preferred = settings.mysql_port;
+    let fallback_start = if preferred == 3306 {
+        3307
+    } else {
+        preferred.saturating_add(1)
+    };
+    let (chosen_port, shifted_from) =
+        localdev_win::allocate_loopback_port(preferred, fallback_start, 50)
+            .unwrap_or((fallback_start, Some(preferred)));
+
+    let row = create_mysql_instance(
+        paths,
+        db,
+        runtime_id,
+        DEFAULT_MYSQL_INSTANCE_ID,
+        "127.0.0.1",
+        chosen_port,
+    )
+    .map_err(|e| format!("Failed to create default MySQL instance: {e}"))?;
+
+    if settings.default_mysql_runtime_id.is_none() {
+        settings.default_mysql_runtime_id = Some(runtime_id.to_string());
+    }
+    if settings.active_mysql_instance_id.is_none() {
+        settings.active_mysql_instance_id = Some(row.id.clone());
+    }
+    settings.mysql_port = chosen_port;
+    settings.mysql_auto_port_from = shifted_from;
+    db.save_settings(&settings)
+        .map_err(|e| format!("Failed to save MySQL port settings: {e}"))?;
+
+    initialize_mysql_instance(paths, db, &inst.info, &row.id, redactor)
+        .map_err(|e| format!("Failed to initialize default MySQL instance: {e}"))?;
+
+    let cfg = MysqlConfigSettings {
+        bind_address: "127.0.0.1".into(),
+        port: chosen_port,
+        ..Default::default()
+    };
+    apply_managed_my_ini(paths, &row.id, &inst.info, Path::new(&row.data_dir), &cfg)
+        .map_err(|e| format!("Failed to write default MySQL my.ini: {e}"))?;
+
+    // Sync phpMyAdmin config if already installed.
+    if let Some(pma_dir) = crate::phpmyadmin::find_phpmyadmin_web_dir(paths) {
+        let _ = crate::phpmyadmin::ensure_phpmyadmin_config(&pma_dir, chosen_port);
+    }
+
+    Ok(Some((row.id, chosen_port, shifted_from)))
+}
+
+pub fn provision_bundled_runtimes_with_redactor(
+    bundle_dir: &Path,
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    redactor: &SecretRedactor,
+    wire_ca_fn: impl Fn(&StoragePaths, &MetadataDb, &str) -> bool,
+    on_progress: impl Fn(BundledProgressEvent),
+) -> BundledProvisionReport {
     let manifest_path = bundle_dir.join(BUNDLED_MANIFEST_FILENAME);
     if !manifest_path.is_file() {
         return BundledProvisionReport::default();
@@ -278,13 +379,15 @@ pub fn provision_bundled_runtimes_with_progress(
         ..Default::default()
     };
 
-    // Process CA bundle first so it can be wired straight into PHP below.
+    // Provision in dependency order: CA -> PHP -> Composer -> MySQL -> phpMyAdmin.
     let mut items = manifest.items;
     items.sort_by_key(|it| match it.kind.as_str() {
         "ca_bundle" => 0,
         "php" => 1,
         "composer" => 2,
-        _ => 3,
+        "mysql" => 3,
+        "phpmyadmin" => 4,
+        _ => 5,
     });
 
     let total_steps = items.len().max(1);
@@ -294,6 +397,8 @@ pub fn provision_bundled_runtimes_with_progress(
             "ca_bundle" => "Mozilla CA Bundle (cacert.pem)".to_string(),
             "php" => format!("PHP {} (NTS x64)", item.version),
             "composer" => format!("Composer {}", item.version),
+            "mysql" => format!("MySQL {} LTS", item.version),
+            "phpmyadmin" => format!("phpMyAdmin {}", item.version),
             other => other.to_string(),
         };
         on_progress(BundledProgressEvent {
@@ -466,6 +571,13 @@ pub fn provision_bundled_runtimes_with_progress(
                 let existing = discover_managed_composers(paths, db, None).unwrap_or_default();
                 if !existing.is_empty() {
                     report.skipped.push("composer".into());
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "skipped".into(),
+                        detail: "Already installed.".into(),
+                    });
                     continue;
                 }
                 let req = ImportRuntimeRequest {
@@ -508,6 +620,215 @@ pub fn provision_bundled_runtimes_with_progress(
                     }
                     Err(e) => {
                         let msg = format!("Bundled Composer import failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                    }
+                }
+            }
+            "mysql" => {
+                let existing = discover_managed_mysql_installations(paths, db).unwrap_or_default();
+                let mysql_runtime_id = if let Some(first) = existing.first() {
+                    report.skipped.push("mysql".into());
+                    Some(first.id.clone())
+                } else {
+                    let req = ImportRuntimeRequest {
+                        id: item.id.clone(),
+                        kind: RuntimeKind::Mysql,
+                        version: item.version.clone(),
+                        arch: RuntimeArch::X64,
+                        archive_path: archive_path.display().to_string(),
+                        signature_path: None,
+                        checksum_algorithm: ChecksumAlgorithm::Sha256,
+                        expected_checksum: Some(item.sha256.clone()),
+                        allow_unverified: false,
+                        required_relative_files: vec![],
+                        notes: Some(format!(
+                            "Bundled standalone archive ({}, mere aggregation)",
+                            item.license
+                        )),
+                        source: DistributionSource::OfficialGuide,
+                    };
+                    match import_runtime_archive(
+                        paths,
+                        db,
+                        &req,
+                        &ExtractionLimits::for_mysql(),
+                        &CancellationToken::new(),
+                    ) {
+                        Ok(meta) => {
+                            if let Ok(mut settings) = db.get_settings()
+                                && settings.default_mysql_runtime_id.is_none()
+                            {
+                                settings.default_mysql_runtime_id = Some(meta.id.clone());
+                                let _ = db.save_settings(&settings);
+                            }
+                            report.provisioned.push(format!("MySQL {}", meta.version));
+                            Some(meta.id)
+                        }
+                        Err(e) => {
+                            let msg = format!("Bundled MySQL import failed: {e}");
+                            on_progress(BundledProgressEvent {
+                                step: step_num,
+                                total: total_steps,
+                                label: step_label.clone(),
+                                status: "error".into(),
+                                detail: msg.clone(),
+                            });
+                            report.errors.push(msg);
+                            None
+                        }
+                    }
+                };
+
+                if let Some(rt_id) = mysql_runtime_id {
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label.clone(),
+                        status: "running".into(),
+                        detail: "Initializing default MySQL database…".into(),
+                    });
+                    match auto_init_default_mysql_instance(paths, db, &rt_id, redactor) {
+                        Ok(Some((inst_id, port, shifted_from))) => {
+                            let shift_note = shifted_from
+                                .map(|from| format!(" (auto-shifted from {from})"))
+                                .unwrap_or_default();
+                            let detail =
+                                format!("Initialized '{inst_id}' on 127.0.0.1:{port}{shift_note}.");
+                            on_progress(BundledProgressEvent {
+                                step: step_num,
+                                total: total_steps,
+                                label: step_label,
+                                status: "done".into(),
+                                detail,
+                            });
+                            report
+                                .provisioned
+                                .push(format!("MySQL instance '{inst_id}' (:{port})"));
+                        }
+                        Ok(None) => {
+                            on_progress(BundledProgressEvent {
+                                step: step_num,
+                                total: total_steps,
+                                label: step_label,
+                                status: "skipped".into(),
+                                detail: "Already installed & initialized.".into(),
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("Bundled MySQL auto-init failed: {e}");
+                            on_progress(BundledProgressEvent {
+                                step: step_num,
+                                total: total_steps,
+                                label: step_label.clone(),
+                                status: "error".into(),
+                                detail: msg.clone(),
+                            });
+                            report.errors.push(msg);
+                        }
+                    }
+                }
+            }
+            "phpmyadmin" => {
+                if crate::phpmyadmin::find_phpmyadmin_web_dir(paths).is_some() {
+                    report.skipped.push("phpmyadmin".into());
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "skipped".into(),
+                        detail: "Already installed.".into(),
+                    });
+                    continue;
+                }
+                let cancel = CancellationToken::new();
+                let verified = match verify_archive_checksum(
+                    &archive_path,
+                    ChecksumAlgorithm::Sha256,
+                    Some(&item.sha256),
+                    &cancel,
+                ) {
+                    Ok((_, status)) => status == VerificationStatus::Verified,
+                    Err(e) => {
+                        let msg = format!("Bundled phpMyAdmin verification failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                        continue;
+                    }
+                };
+                if !verified {
+                    let msg = format!(
+                        "Bundled phpMyAdmin checksum mismatch for '{}'.",
+                        item.filename
+                    );
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "error".into(),
+                        detail: msg.clone(),
+                    });
+                    report.errors.push(msg);
+                    continue;
+                }
+                let staging_dir = paths
+                    .cache_staging_dir()
+                    .join(format!("pma-{}", uuid::Uuid::new_v4().simple()));
+                let active_mysql_port = db
+                    .get_settings()
+                    .ok()
+                    .and_then(|s| {
+                        s.active_mysql_instance_id
+                            .as_deref()
+                            .and_then(|id| db.get_mysql_instance(id).ok().flatten())
+                            .map(|r| r.port)
+                            .or(Some(s.mysql_port))
+                    })
+                    .unwrap_or(3306);
+                let install_res = extract_zip_securely(
+                    &archive_path,
+                    &staging_dir,
+                    &ExtractionLimits::default(),
+                    &cancel,
+                )
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    let target = crate::phpmyadmin::phpmyadmin_root_dir(paths);
+                    crate::phpmyadmin::swap_phpmyadmin_dir_with_ops(
+                        &staging_dir,
+                        &target,
+                        active_mysql_port,
+                        |from, to| std::fs::rename(from, to),
+                    )
+                    .map_err(|e| e.message)
+                });
+                match install_res {
+                    Ok(_) => {
+                        let msg = format!("phpMyAdmin {}", item.version);
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "done".into(),
+                            detail: format!("Installed {msg} (127.0.0.1 only)."),
+                        });
+                        report.provisioned.push(msg);
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&staging_dir);
+                        let msg = format!("Bundled phpMyAdmin install failed: {e}");
                         on_progress(BundledProgressEvent {
                             step: step_num,
                             total: total_steps,
@@ -669,6 +990,94 @@ mod tests {
         assert!(is_safe_bundled_filename(
             "php-8.4.29-nts-Win32-vs17-x64.zip"
         ));
+    }
+
+    #[test]
+    fn rejects_mysql_and_phpmyadmin_checksum_mismatch_and_unsafe_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StoragePaths::new(tmp.path().join("meta"), tmp.path().join("data")).unwrap();
+        paths.ensure_layout().unwrap();
+        let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
+
+        let bundle = tmp.path().join("bundled");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("mysql-8.4.13.1-winx64.zip"), b"PK\x03\x04fake").unwrap();
+        std::fs::write(
+            bundle.join("phpMyAdmin-5.2.3-all-languages.zip"),
+            b"PK\x03\x04fake",
+        )
+        .unwrap();
+
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "items": [
+                {
+                    "kind": "mysql",
+                    "id": "mysql-8.4.13.1",
+                    "version": "8.4.13.1",
+                    "arch": "x64",
+                    "filename": "mysql-8.4.13.1-winx64.zip",
+                    "sha256": "1".repeat(64),
+                    "license": "GPLv2",
+                    "url": "https://cdn.mysql.com/Downloads/MySQL-8.4/mysql-8.4.13.1-winx64.zip"
+                },
+                {
+                    "kind": "phpmyadmin",
+                    "id": "phpmyadmin-5.2.3",
+                    "version": "5.2.3",
+                    "arch": "all",
+                    "filename": "phpMyAdmin-5.2.3-all-languages.zip",
+                    "sha256": "2".repeat(64),
+                    "license": "GPLv2",
+                    "url": "https://files.phpmyadmin.net/phpMyAdmin/5.2.3/phpMyAdmin-5.2.3-all-languages.zip"
+                },
+                {
+                    "kind": "phpmyadmin",
+                    "id": "pma-escape",
+                    "version": "5.2.3",
+                    "arch": "all",
+                    "filename": "../evil-pma.zip",
+                    "sha256": "3".repeat(64),
+                    "license": "GPLv2",
+                    "url": "https://files.phpmyadmin.net/"
+                }
+            ]
+        });
+        std::fs::write(
+            bundle.join(BUNDLED_MANIFEST_FILENAME),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let progress_labels = std::cell::RefCell::new(Vec::new());
+        let rep = provision_bundled_runtimes_with_progress(
+            &bundle,
+            &paths,
+            &db,
+            |_, _, _| false,
+            |ev| progress_labels.borrow_mut().push(ev.label),
+        );
+        let progress_labels = progress_labels.into_inner();
+        assert!(rep.manifest_found);
+        assert!(rep.provisioned.is_empty());
+        assert_eq!(rep.errors.len(), 3);
+        assert!(rep.errors.iter().any(|e| e.contains("MySQL import failed")));
+        assert!(rep.errors.iter().any(|e| e.contains("checksum mismatch")));
+        assert!(
+            rep.errors
+                .iter()
+                .any(|e| e.contains("unsafe bundled filename"))
+        );
+        assert!(
+            progress_labels
+                .iter()
+                .any(|l| l.contains("MySQL 8.4.13.1 LTS"))
+        );
+        assert!(
+            progress_labels
+                .iter()
+                .any(|l| l.contains("phpMyAdmin 5.2.3"))
+        );
     }
 
     #[cfg(windows)]

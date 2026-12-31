@@ -586,8 +586,13 @@ pub async fn runtime_import_detected_archive(
             source: DistributionSource::LocalImport,
         };
         let cancel = CancellationToken::new();
-        let meta = import_runtime_archive(&paths, &db, &req, &ExtractionLimits::default(), &cancel)
-            .map_err(ApiError::from)?;
+        let limits = if req.kind == RuntimeKind::Mysql {
+            ExtractionLimits::for_mysql()
+        } else {
+            ExtractionLimits::default()
+        };
+        let meta =
+            import_runtime_archive(&paths, &db, &req, &limits, &cancel).map_err(ApiError::from)?;
         let mut set_as_default = false;
         match meta.kind {
             RuntimeKind::Php if settings.default_php_runtime_id.is_none() => {
@@ -652,8 +657,12 @@ pub async fn runtime_import_archive(
     tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         let cancel = CancellationToken::new();
-        import_runtime_archive(&paths, &db, &request, &ExtractionLimits::default(), &cancel)
-            .map_err(ApiError::from)
+        let limits = if request.kind == RuntimeKind::Mysql {
+            ExtractionLimits::for_mysql()
+        } else {
+            ExtractionLimits::default()
+        };
+        import_runtime_archive(&paths, &db, &request, &limits, &cancel).map_err(ApiError::from)
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, format!("Import task failed: {e}")))?

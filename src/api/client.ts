@@ -102,8 +102,8 @@ export async function openDataRootFolder(): Promise<void> {
   return tauriInvoke<void>("system_open_data_root");
 }
 
-export async function openProjectsRootFolder(): Promise<void> {
-  return tauriInvoke<void>("system_open_projects_root");
+export async function openProjectsRootFolder(projectId: string | null = null): Promise<void> {
+  return tauriInvoke<void>("system_open_projects_root", { projectId });
 }
 
 export async function openSystemTerminal(projectId: string | null = null): Promise<void> {
@@ -434,6 +434,10 @@ export async function updateMysqlConfig(
 
 export async function startMysql(instanceId: string): Promise<ProcessSummary> {
   return tauriInvoke<ProcessSummary>("mysql_start", { instanceId });
+}
+
+export async function getMysqlRootPassword(instanceId: string | null = null): Promise<string> {
+  return tauriInvoke<string>("mysql_get_root_password", { instanceId });
 }
 
 export async function stopMysql(instanceId: string): Promise<ProcessSummary> {

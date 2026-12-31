@@ -406,3 +406,93 @@ pub fn update_my_ini_key_preserving(
 
     Ok(lines.join(eol))
 }
+
+/// Atomically updates `[mysqld]` and `[client]` `port` inside an existing managed `my.ini`,
+/// preserving all custom options, backing up the previous file, and validating via `mysqld --validate-config`.
+pub fn sync_managed_my_ini_port(
+    paths: &StoragePaths,
+    instance_id: &str,
+    info: &MysqlBuildInfo,
+    data_dir: &Path,
+    bind_address: &str,
+    new_port: u16,
+) -> Result<MysqlConfigUpdateResult, MysqlError> {
+    if new_port == 0 {
+        return Err(MysqlError::Validation(
+            "MySQL port must be between 1 and 65535.".into(),
+        ));
+    }
+    let target = managed_my_ini_path(paths, instance_id);
+    if !target.is_file() {
+        let cfg = MysqlConfigSettings {
+            bind_address: bind_address.to_string(),
+            port: new_port,
+            ..Default::default()
+        };
+        return apply_managed_my_ini(paths, instance_id, info, data_dir, &cfg);
+    }
+    StoragePaths::ensure_within(&paths.config_mysql_dir(), &target)?;
+    let raw = fs::read_to_string(&target).map_err(|source| MysqlError::Io {
+        path: target.display().to_string(),
+        source,
+    })?;
+    let port_str = new_port.to_string();
+    let updated = update_my_ini_key_preserving(&raw, "mysqld", "port", &port_str)?;
+    let updated = update_my_ini_key_preserving(&updated, "client", "port", &port_str)?;
+
+    let cfg_dir = paths.config_mysql_dir().join(instance_id);
+    fs::create_dir_all(&cfg_dir).map_err(|source| MysqlError::Io {
+        path: cfg_dir.display().to_string(),
+        source,
+    })?;
+    let candidate = cfg_dir.join("my.ini.candidate");
+    {
+        let mut f = File::create(&candidate).map_err(|source| MysqlError::Io {
+            path: candidate.display().to_string(),
+            source,
+        })?;
+        f.write_all(updated.as_bytes())
+            .map_err(|source| MysqlError::Io {
+                path: candidate.display().to_string(),
+                source,
+            })?;
+        f.sync_all().map_err(|source| MysqlError::Io {
+            path: candidate.display().to_string(),
+            source,
+        })?;
+    }
+
+    let (ok, val_output) = if info.capabilities.supports_validate_config {
+        validate_config_with_mysqld(Path::new(&info.mysqld_exe), &candidate).inspect_err(|_| {
+            let _ = fs::remove_file(&candidate);
+        })?
+    } else {
+        (true, "validate-config unsupported by this version".into())
+    };
+    if !ok {
+        let _ = fs::remove_file(&candidate);
+        return Err(MysqlError::ConfigValidationFailed(val_output));
+    }
+
+    let backup_path = backup_my_ini(paths, instance_id, &target)?;
+    if let Err(source) = fs::rename(&candidate, &target) {
+        let _ = fs::remove_file(&candidate);
+        if let Some(ref bak) = backup_path {
+            let _ = fs::copy(bak, &target);
+        }
+        return Err(MysqlError::Io {
+            path: target.display().to_string(),
+            source,
+        });
+    }
+
+    Ok(MysqlConfigUpdateResult {
+        config_path: strip_verbatim_path(&target).display().to_string(),
+        backup_path: backup_path.map(|p| p.display().to_string()),
+        validation_output: if val_output.is_empty() {
+            "Configuration valid (exit 0).".into()
+        } else {
+            val_output
+        },
+    })
+}

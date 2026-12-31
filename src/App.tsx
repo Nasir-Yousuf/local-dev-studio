@@ -38,6 +38,7 @@ import {
   getApacheLogs,
   getDoctorSnapshot,
   getMysqlLogs,
+  getMysqlRootPassword,
   getOnboardingStatus,
   getPhpMyAdminStatus,
   getProcessDiagnostics,
@@ -114,6 +115,12 @@ import {
   wireCaBundle,
 } from "./api/client";
 import { LocalDevLogoMark } from "./components/BrandIcons";
+
+const niydSidebarLogoModules = import.meta.glob<string>("./assets/niyd-logo.png", {
+  eager: true,
+  import: "default",
+});
+const OPTIONAL_NIYD_SIDEBAR_LOGO = Object.values(niydSidebarLogoModules)[0] ?? null;
 import { CommandPalette, type CommandPaletteItem } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ErrorExplainerButton } from "./components/ErrorExplainerButton";
@@ -228,6 +235,13 @@ export default function App() {
   const [mailCatcherStatus, setMailCatcherStatus] = useState<MailCatcherStatus | null>(null);
   const [homeProjects, setHomeProjects] = useState<ProjectSummaryView[]>([]);
   const [homeProjectServers, setHomeProjectServers] = useState<Record<string, ProjectServerStatus>>({});
+  const [selectedOverviewProjectId, setSelectedOverviewProjectId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem("localdev.selectedOverviewProjectId");
+    } catch {
+      return null;
+    }
+  });
   const { showTechnicalDetails, setShowTechnicalDetails, toggleTechnicalDetails } =
     useTechnicalDetails();
   const [userName, setUserName] = useState<string>(() => {
@@ -263,6 +277,7 @@ export default function App() {
     setError,
     notice,
     setNotice,
+    noticeAction,
     bundledError,
     setBundledError,
   } = useNotifications(Boolean(onboardingStatus?.data_root_missing));
@@ -668,61 +683,107 @@ export default function App() {
     });
   }
 
+  function selectOverviewProject(projectId: string) {
+    setSelectedOverviewProjectId(projectId);
+    try {
+      localStorage.setItem("localdev.selectedOverviewProjectId", projectId);
+    } catch {
+      /* ignore storage errors */
+    }
+  }
+
+  function resolveActiveOverviewProject(): ProjectSummaryView | null {
+    if (homeProjects.length === 0) return null;
+    if (selectedOverviewProjectId) {
+      const matched = homeProjects.find((p) => p.id === selectedOverviewProjectId);
+      if (matched) return matched;
+    }
+    const sorted = [...homeProjects].sort((a, b) =>
+      (b.updated_at || "").localeCompare(a.updated_at || ""),
+    );
+    return sorted[0] ?? homeProjects[0] ?? null;
+  }
+
+  const activeOverviewProject = resolveActiveOverviewProject();
+
   function handleSmartStartAll() {
     if (!ensureBridge()) return;
     const hasApache = Boolean(apacheOverview?.managed.length);
     const mysqlInst = mysqlOverview?.instances.find((i) => i.initialized);
     const hasMysql = Boolean(mysqlInst);
+    const targetProj =
+      activeOverviewProject &&
+      !homeProjectServers[activeOverviewProject.id]?.running &&
+      activeOverviewProject.php_runtime_id
+        ? activeOverviewProject
+        : null;
     setLoading(true);
     setError(null);
     setNotice(null);
 
     void (async () => {
       try {
+        const started: string[] = [];
+        const errors: string[] = [];
+
         if (hasApache && hasMysql) {
           const rep = await startStackAll();
           setLastStackReport(rep);
-          if (rep.succeeded) setNotice(rep.message);
-          else setError(rep.message);
-          return;
-        }
-        const started: string[] = [];
-        const errors: string[] = [];
-        if (mysqlInst && !mysqlUp) {
-          try {
-            await startMysql(mysqlInst.id);
-            started.push(`MySQL (${mysqlInst.id})`);
-          } catch (e) {
-            errors.push(`MySQL: ${formatError(e)}`);
-          }
-        }
-        if (hasApache && !apacheUp) {
-          try {
-            await startApache();
-            started.push("Apache");
-          } catch (e) {
-            errors.push(`Apache: ${formatError(e)}`);
-          }
-        }
-        if (!hasApache && homeProjects.length > 0) {
-          const targetProj =
-            homeProjects.find((p) => !homeProjectServers[p.id]?.running && p.php_runtime_id) ??
-            null;
-          if (targetProj) {
+          if (rep.succeeded) started.push("MySQL & Apache");
+          else errors.push(rep.message);
+        } else {
+          if (mysqlInst && !mysqlUp) {
             try {
-              const srv = await startProjectServer(targetProj.id);
-              started.push(
-                srv.url ? `${targetProj.name} (${srv.url})` : targetProj.name,
-              );
+              await startMysql(mysqlInst.id);
+              started.push(`MySQL (${mysqlInst.id})`);
             } catch (e) {
-              errors.push(`${targetProj.name}: ${formatError(e)}`);
+              errors.push(`MySQL: ${formatError(e)}`);
+            }
+          }
+          if (hasApache && !apacheUp) {
+            try {
+              await startApache();
+              started.push("Apache");
+            } catch (e) {
+              errors.push(`Apache: ${formatError(e)}`);
             }
           }
         }
+
+        if (!mailCatcherStatus?.running) {
+          try {
+            const mc = await startMailCatcher(1025);
+            setMailCatcherStatus(mc);
+            started.push(
+              mc.auto_shifted_from && mc.auto_shifted_from !== mc.port
+                ? `Mail Catcher (:${mc.port} auto)`
+                : `Mail Catcher (:${mc.port})`,
+            );
+          } catch (e) {
+            errors.push(`Mail Catcher: ${formatError(e)}`);
+          }
+        }
+
+        if (targetProj) {
+          try {
+            const srv = await startProjectServer(targetProj.id);
+            started.push(
+              srv.url ? `${targetProj.name} (${srv.url})` : targetProj.name,
+            );
+          } catch (e) {
+            errors.push(`${targetProj.name}: ${formatError(e)}`);
+          }
+        }
+
         if (started.length > 0) {
           setNotice(`Started ${started.join(", ")}.`);
         } else if (errors.length === 0) {
-          if (hasApache || hasMysql || Object.values(homeProjectServers).some((s) => s.running)) {
+          if (
+            hasApache ||
+            hasMysql ||
+            mailCatcherStatus?.running ||
+            Object.values(homeProjectServers).some((s) => s.running)
+          ) {
             setNotice("All configured services are already running.");
           } else {
             setNotice(
@@ -807,18 +868,41 @@ export default function App() {
   }
 
   function handleOpenWeb() {
+    if (activeOverviewProject) {
+      const activeSrv = homeProjectServers[activeOverviewProject.id];
+      if (activeSrv?.running && activeSrv.url) {
+        void openProjectInBrowser(activeSrv.url).catch((e) => setError(formatError(e)));
+        return;
+      }
+      if (
+        activeOverviewProject.vhost_enabled &&
+        activeOverviewProject.effective_url &&
+        apacheUp
+      ) {
+        void openProjectInBrowser(activeOverviewProject.effective_url).catch((e) =>
+          setError(formatError(e)),
+        );
+        return;
+      }
+      if (bridgeAvailable && activeOverviewProject.php_runtime_id) {
+        setLoading(true);
+        setError(null);
+        void startProjectServer(activeOverviewProject.id)
+          .then(async (srv) => {
+            if (srv.url) {
+              await openProjectInBrowser(srv.url);
+              setNotice(`Opened ${activeOverviewProject.name} (${srv.url}).`);
+            }
+            await refreshAll();
+          })
+          .catch((e) => setError(formatError(e)))
+          .finally(() => setLoading(false));
+        return;
+      }
+    }
     const runningServer = Object.values(homeProjectServers).find((s) => s.running && s.url);
     if (runningServer?.url) {
       void openProjectInBrowser(runningServer.url).catch((e) => setError(formatError(e)));
-      return;
-    }
-    const activeVhost = homeProjects.find(
-      (p) => p.vhost_enabled && p.effective_url && apacheUp,
-    );
-    if (activeVhost?.effective_url) {
-      void openProjectInBrowser(activeVhost.effective_url).catch((e) =>
-        setError(formatError(e)),
-      );
       return;
     }
     if (apacheUp && bridgeAvailable) {
@@ -828,6 +912,49 @@ export default function App() {
       return;
     }
     setSection("projects");
+  }
+
+  function handleOneClickPhpMyAdmin() {
+    if (!bridgeAvailable) {
+      setRuntimeTab("mysql");
+      setSection("databases");
+      return;
+    }
+    const inst = mysqlOverview?.instances.find((i) => i.initialized);
+    if (!inst || !phpMyAdminStatus?.installed) {
+      setRuntimeTab("mysql");
+      setSection("databases");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    void (async () => {
+      try {
+        if (!mysqlUp) {
+          await startMysql(inst.id);
+        }
+        const st = await openPhpMyAdminInChrome();
+        setPhpMyAdminStatus(st);
+        const targetInstanceId = inst.id;
+        setNotice("Opened phpMyAdmin (user: root)", {
+          label: "Copy root password",
+          onClick: async () => {
+            try {
+              const secret = await getMysqlRootPassword(targetInstanceId);
+              await navigator.clipboard?.writeText(secret);
+              setNotice("Root password copied to clipboard (never logged or shown).");
+            } catch (copyErr) {
+              setError(formatError(copyErr));
+            }
+          },
+        });
+      } catch (err) {
+        setError(formatError(err));
+      } finally {
+        await refreshAll();
+        setLoading(false);
+      }
+    })();
   }
 
   interface NavItemDef {
@@ -1017,13 +1144,22 @@ export default function App() {
           </div>
         </nav>
 
-        {/* Ultra-compact Bottom Status */}
+        {/* Ultra-compact Bottom Status (+ optional NIYD attribution badge if asset exists) */}
         {!sidebarCollapsed && (
-          <div
-            className="mt-3 truncate border-t border-[var(--ld-border)] px-2 pt-2.5 text-[11px] text-[var(--ld-text-secondary)]"
-            title={`PHP ${phpShortVersion} • ${cleanRoot}`}
-          >
-            PHP {phpShortVersion} • {cleanRoot}
+          <div className="mt-3 space-y-1.5 border-t border-[var(--ld-border)] px-2 pt-2.5 text-[11px] text-[var(--ld-text-secondary)]">
+            <div className="truncate" title={`PHP ${phpShortVersion} • ${cleanRoot}`}>
+              PHP {phpShortVersion} • {cleanRoot}
+            </div>
+            {OPTIONAL_NIYD_SIDEBAR_LOGO && (
+              <div className="flex items-center gap-1.5 opacity-80">
+                <img
+                  src={OPTIONAL_NIYD_SIDEBAR_LOGO}
+                  alt="NIYD"
+                  className="h-3.5 w-auto object-contain"
+                />
+                <span className="truncate text-[10px]">NIYD</span>
+              </div>
+            )}
           </div>
         )}
       </aside>
@@ -1232,15 +1368,29 @@ export default function App() {
           )}
 
           {notice && (
-            <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 backdrop-blur-sm dark:border-emerald-400/30 dark:text-emerald-200">
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-800 backdrop-blur-sm dark:border-emerald-400/30 dark:text-emerald-200"
+            >
               <span>{notice}</span>
-              <button
-                type="button"
-                onClick={() => setNotice(null)}
-                className="text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300 cursor-pointer"
-              >
-                Dismiss
-              </button>
+              <div className="flex shrink-0 items-center gap-2.5">
+                {noticeAction && (
+                  <button
+                    type="button"
+                    onClick={() => void noticeAction.onClick()}
+                    className="rounded-md border border-emerald-600/40 bg-white/85 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 hover:bg-white dark:border-emerald-400/40 dark:bg-emerald-900/50 dark:text-emerald-100 cursor-pointer"
+                  >
+                    {noticeAction.label}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setNotice(null)}
+                  className="text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           )}
 
@@ -1352,6 +1502,9 @@ export default function App() {
               logs={logs}
               projects={homeProjects}
               projectServers={homeProjectServers}
+              selectedProjectId={activeOverviewProject?.id ?? null}
+              onSelectProject={selectOverviewProject}
+              onViewAllProjects={() => setSection("projects")}
               dataRoot={stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev")}
               showTechnicalDetails={showTechnicalDetails}
               onToggleTechnicalDetails={toggleTechnicalDetails}
@@ -1405,45 +1558,18 @@ export default function App() {
               onStartAll={handleSmartStartAll}
               onStopAll={handleSmartStopAll}
               onOpenWeb={handleOpenWeb}
-              onOpenPhpMyAdmin={() => {
-                if (!bridgeAvailable) {
-                  setRuntimeTab("mysql");
-                  setSection("databases");
-                  return;
-                }
-                const mysqlReady = Boolean(mysqlOverview?.instances.some((i) => i.initialized));
-                if (!mysqlReady || !phpMyAdminStatus?.installed) {
-                  setRuntimeTab("mysql");
-                  setSection("databases");
-                  return;
-                }
-                setLoading(true);
-                setError(null);
-                void (async () => {
-                  try {
-                    const inst = mysqlOverview?.instances.find((i) => i.initialized);
-                    if (inst && !mysqlUp) {
-                      await startMysql(inst.id);
-                    }
-                    const st = await openPhpMyAdminInChrome();
-                    setPhpMyAdminStatus(st);
-                    setNotice(st.url ? `phpMyAdmin opened at ${st.url}.` : "phpMyAdmin launched.");
-                  } catch {
-                    setRuntimeTab("mysql");
-                    setSection("databases");
-                  } finally {
-                    await refreshAll();
-                    setLoading(false);
-                  }
-                })();
-              }}
+              onOpenPhpMyAdmin={handleOneClickPhpMyAdmin}
               onOpenSystemTerminal={() => {
                 if (!ensureBridge()) return;
-                void openSystemTerminal(null).catch((e) => setError(formatError(e)));
+                void openSystemTerminal(activeOverviewProject?.id ?? null).catch((e) =>
+                  setError(formatError(e)),
+                );
               }}
               onOpenDataRoot={() => {
                 if (!ensureBridge()) return;
-                void openProjectsRootFolder().catch((e) => setError(formatError(e)));
+                void openProjectsRootFolder(activeOverviewProject?.id ?? null).catch((e) =>
+                  setError(formatError(e)),
+                );
               }}
               onRequestPortChange={requestPortChange}
               onToggleApache={(start) => {

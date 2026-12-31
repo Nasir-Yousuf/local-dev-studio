@@ -1,10 +1,28 @@
 export function LocalDevLogoMark({ className = "h-7 w-7" }: { className?: string }) {
   return (
     <svg viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true">
-      <rect width="32" height="32" rx="7" fill="#2563eb" />
-      <rect x="6" y="7" width="20" height="18" rx="3" fill="#3b82f6" />
-      <path d="M9.5 13L13 16L9.5 19" stroke="#ffffff" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
-      <path d="M15.5 19H21.5" stroke="#bfdbfe" strokeWidth="2.1" strokeLinecap="round" />
+      {/* Crisp minimal geometric emblem: layered stack cube + emerald pulse spark */}
+      <rect width="32" height="32" rx="7.5" className="fill-[#0f172a] dark:fill-[#1e293b]" />
+      {/* Bottom stack layer */}
+      <path
+        d="M6.5 19.6L16 25L25.5 19.6L22.5 17.9L16 21.6L9.5 17.9L6.5 19.6Z"
+        fill="#10b981"
+      />
+      {/* Middle stack layer */}
+      <path
+        d="M6.5 15.1L16 20.5L25.5 15.1L22.5 13.4L16 17.1L9.5 13.4L6.5 15.1Z"
+        fill="#2563eb"
+      />
+      {/* Top isometric diamond face */}
+      <path
+        d="M16 5.5L25.5 10.9L16 16.3L6.5 10.9L16 5.5Z"
+        fill="#3b82f6"
+      />
+      {/* Precision inner highlight lightning facet */}
+      <path
+        d="M16.9 7.8L12.7 11.4H15.8L15.1 14L19.3 10.4H16.2L16.9 7.8Z"
+        fill="#ffffff"
+      />
     </svg>
   );
 }

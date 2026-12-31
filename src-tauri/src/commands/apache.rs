@@ -391,6 +391,7 @@ pub async fn apache_update_config(
 
         settings.bind_address = config.bind_address;
         settings.apache_port = config.port;
+        settings.apache_auto_port_from = None;
         settings.apache_fastcgi_enabled = config.fastcgi_enabled;
         settings.apache_php_runtime_id = config.php_runtime_id;
         settings.apache_document_root = Some(config.document_root);
@@ -452,6 +453,61 @@ pub async fn apache_validate_fastcgi(
     })?
 }
 
+/// If Apache's configured port is occupied by an external process (e.g., Laragon or XAMPP Apache),
+/// automatically shifts managed Apache to `8080` (or next free loopback port), regenerates and
+/// validates `httpd.conf`, and persists `apache_auto_port_from`.
+pub(crate) fn ensure_apache_port_conflict_free(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    info: &ApacheBuildInfo,
+) -> Result<(AppSettings, Option<u16>), ApiError> {
+    let mut settings = db.get_settings().map_err(ApiError::from)?;
+    let conf_path = managed_httpd_conf_path(paths);
+    if !conf_path.is_file() || localdev_win::is_loopback_port_available(settings.apache_port) {
+        return Ok((settings, None));
+    }
+
+    let old_port = settings.apache_port;
+    let fallback_start = if old_port == 80 {
+        localdev_core::config::SUGGESTED_ALT_APACHE_PORT
+    } else {
+        old_port.saturating_add(1)
+    };
+    let Some((new_port, _)) = localdev_win::allocate_loopback_port(old_port, fallback_start, 50)
+    else {
+        return Ok((settings, None));
+    };
+    if new_port == old_port {
+        return Ok((settings, None));
+    }
+
+    let mut cfg = default_apache_settings(&settings, paths);
+    cfg.port = new_port;
+    let php_info = if cfg.fastcgi_enabled
+        && let Some(ref php_id) = cfg.php_runtime_id
+    {
+        discover_managed_php_installations(paths, db)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|p| p.runtime_id.as_deref() == Some(php_id))
+            })
+    } else {
+        None
+    };
+    apply_managed_apache_config(paths, info, &cfg, php_info.as_ref()).map_err(ApiError::from)?;
+
+    settings.apache_port = new_port;
+    settings.apache_auto_port_from = Some(old_port);
+    db.save_settings(&settings).map_err(ApiError::from)?;
+    tracing::info!(
+        old_port,
+        new_port,
+        "Auto-shifted managed Apache port to avoid external conflict"
+    );
+    Ok((settings, Some(old_port)))
+}
+
 pub(crate) async fn apache_start_inner(state: &AppState) -> Result<ProcessSummary, ApiError> {
     let (paths, db_path) = {
         let db = state
@@ -462,10 +518,21 @@ pub(crate) async fn apache_start_inner(state: &AppState) -> Result<ProcessSummar
         let db_path = paths.metadata_db_path();
         (paths, db_path)
     };
+    let already_active = state
+        .process_manager
+        .diagnostics(APACHE_PROCESS_ID)
+        .await
+        .is_ok_and(|d| d.summary.state.is_active());
     let db_path_persist = db_path.clone();
     let (settings, info) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
-        resolve_active_apache_info(&paths, &db)
+        let (s, info) = resolve_active_apache_info(&paths, &db)?;
+        if already_active {
+            Ok::<_, ApiError>((s, info))
+        } else {
+            let (updated_settings, _) = ensure_apache_port_conflict_free(&paths, &db, &info)?;
+            Ok::<_, ApiError>((updated_settings, info))
+        }
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;

@@ -12,13 +12,14 @@
 
 ## Overview
 
-**LocalDev Studio** is a Windows local development stack manager built with **Rust (Edition 2024)**, **Tauri 2.13**, **React 19**, **TypeScript**, **Vite 6**, and **Tailwind CSS 4**. It prioritizes data preservation, unelevated operation, honest readiness checks, and strict runtime isolation — without modifying your system `PATH`. It uses a **hybrid runtime model**: permissive core tools (PHP NTS x64, Composer, and Mozilla `cacert.pem`) are staged and bundled, while GPLv2 MySQL 8.4 LTS and Apache Lounge stay unbundled via guided official import.
+**LocalDev Studio** is a Windows local development stack manager built with **Rust (Edition 2024)**, **Tauri 2.13**, **React 19**, **TypeScript**, **Vite 6**, and **Tailwind CSS 4**. It prioritizes data preservation, unelevated operation, honest readiness checks, peaceful auto-port coexistence alongside Laragon/XAMPP, and strict runtime isolation — without modifying your system `PATH`. It ships a **zero-setup standalone bundle** (mere aggregation): PHP NTS x64, Composer, Mozilla `cacert.pem`, MySQL 8.4 LTS (GPLv2), and phpMyAdmin (GPLv2) are staged as separate unmodified archives, while Apache Lounge remains unbundled via guided official import.
 
 ### Implemented Features
 - **First-Launch Onboarding & Data Root Discovery:** Guided 4-step setup wizard with native folder browsing, `.localdev-root.json` ownership/discovery marker, *Use existing Data Root & rescan*, and a blocking recovery banner when a configured Data Root is missing or unplugged (never silently recreates an empty folder).
 - **System Doctor & Diagnostics:** Checks WebView2, Visual C++ Redistributable (`x64`), disk space, Data Root writability, path pitfalls, and non-destructive port conflicts (`80`/`3306`) with external process identification.
-- **Pre-Bundled Core Runtimes (Zero First-Launch Downloads):** NSIS installer stages SHA-256-verified **PHP 8.4.29 (NTS x64)**, **Composer 2.11.4**, and Mozilla **`cacert.pem`** via `scripts/prepare-runtimes.ps1` and auto-provisions them into `<DataRoot>` on first launch (never overwriting existing runtimes). New Laravel projects default to **SQLite** and work immediately offline.
-- **Guided Optional Runtime Import (MySQL & Apache):** **MySQL 8.4 LTS (GPLv2)** and **Apache 2.4 + `mod_fcgid`** stay unbundled; users click *Download Official* → *1-Click Import* from `Downloads` (plus *1-Click Initialize MySQL*). Existing Laragon/XAMPP/system installs are detected strictly read-only.
+- **Pre-Bundled Zero-Setup Stack (Zero First-Launch Downloads):** NSIS installer stages SHA-256-verified **PHP 8.4.29 (NTS x64)**, **Composer 2.11.4**, Mozilla **`cacert.pem`**, **MySQL 8.4 LTS** (GPLv2 standalone archive — mere aggregation), and **phpMyAdmin 5.2.3** (GPLv2 standalone archive — mere aggregation) via `scripts/prepare-runtimes.ps1`. First launch auto-provisions them into `<DataRoot>` and initializes `<DataRoot>\data\mysql\default` with a CSPRNG root password in Windows Credential Manager (never overwriting existing runtimes or databases). **Apache 2.4 + `mod_fcgid` (Apache Lounge)** stays unbundled via guided official download & import.
+- **Automatic Conflict-Free Port Coexistence:** Probes `127.0.0.1` ports before initializing or starting MySQL (`3306` → `3307` → …), Apache (`80` → `8080` → …), and Mail Catcher (`1025` → `1026` → …) so existing Laragon/XAMPP/Mailpit setups keep working uninterrupted, showing subtle `(auto)` hints with tooltips.
+- **Guided Optional Runtime Import (Apache Lounge):** Apache 2.4 + `mod_fcgid` stays unbundled; users import an official Apache Lounge ZIP. Existing Laragon/XAMPP/system installs are detected strictly read-only.
 - **Multi-PHP Apache Stack:** Apache 2.4 + `mod_fcgid` + NTS PHP (`php-cgi.exe`) with isolated per-project PHP selection, managed `php.ini` / `httpd.conf` / `my.ini` editing, backups, and config validation before apply.
 - **Laravel Project Manager:** Create/import Laravel projects inside safe directory boundaries, inspect health, edit `.env` with preview/backup, run Artisan commands, browse logs, and provision local MySQL databases/users with Windows Credential Manager secret storage.
 - **Local `.test` Domains & Isolated UAC Helper:** Manages Apache VirtualHosts and previews exact `hosts` diffs before launching a tiny, single-purpose, static-CRT helper (`localdev-helper.exe`) over authenticated Named Pipe IPC. Helper binary integrity and matching version are verified before elevation.
@@ -26,7 +27,7 @@
 
 ### Out of Scope (v1.x)
 - Python, Node.js, MongoDB, PostgreSQL, Redis, Nginx/Caddy, Docker/WSL2
-- Bundling GPLv2 MySQL 8.4 LTS or third-party Apache Lounge binaries (only permissive PHP NTS x64, Composer, and `cacert.pem` are pre-bundled)
+- Bundling or re-hosting third-party Apache Lounge binaries (respects upstream policy)
 - Silent automatic runtime downloads or an in-app auto-updater
 
 ---

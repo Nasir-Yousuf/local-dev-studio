@@ -31,6 +31,8 @@ pub struct MailCatcherStatus {
     pub running: bool,
     pub bind_address: String,
     pub port: u16,
+    #[serde(default)]
+    pub auto_shifted_from: Option<u16>,
     pub message_count: usize,
     pub max_messages: usize,
     pub env_snippet: String,
@@ -39,11 +41,13 @@ pub struct MailCatcherStatus {
 struct MailCatcherInner {
     running: bool,
     port: u16,
+    auto_shifted_from: Option<u16>,
     cancel: Option<CancellationToken>,
     messages: VecDeque<CapturedEmail>,
 }
 
-/// Lightweight loopback-only (`127.0.0.1:1025`) SMTP capture inbox for local Laravel testing.
+/// Lightweight loopback-only (`127.0.0.1:1025` with automatic conflict-free fallback) SMTP
+/// capture inbox for local Laravel testing.
 #[derive(Clone)]
 pub struct MailCatcherState {
     inner: Arc<Mutex<MailCatcherInner>>,
@@ -56,6 +60,7 @@ impl MailCatcherState {
             inner: Arc::new(Mutex::new(MailCatcherInner {
                 running: false,
                 port: MAIL_CATCHER_DEFAULT_PORT,
+                auto_shifted_from: None,
                 cancel: None,
                 messages: VecDeque::new(),
             })),
@@ -71,14 +76,7 @@ impl MailCatcherState {
 
     pub fn status(&self) -> MailCatcherStatus {
         let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        MailCatcherStatus {
-            running: g.running,
-            bind_address: MAIL_CATCHER_BIND_HOST.into(),
-            port: g.port,
-            message_count: g.messages.len(),
-            max_messages: MAIL_CATCHER_MAX_MESSAGES,
-            env_snippet: Self::env_snippet(g.port),
-        }
+        self.status_from_guard(&g)
     }
 
     pub fn list_messages(&self) -> Vec<CapturedEmail> {
@@ -114,44 +112,78 @@ impl MailCatcherState {
     }
 
     pub async fn start(&self, requested_port: Option<u16>) -> Result<MailCatcherStatus, ApiError> {
-        let port = requested_port.unwrap_or(MAIL_CATCHER_DEFAULT_PORT);
+        let preferred = requested_port.unwrap_or(MAIL_CATCHER_DEFAULT_PORT);
         {
             let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if g.running {
                 return Ok(self.status_from_guard(&g));
             }
         }
-        let listener = TcpListener::bind((MAIL_CATCHER_BIND_HOST, port))
-            .await
-            .map_err(|e| {
-                let mut err = ApiError::new(
-                    ErrorCode::PortConflict,
-                    if e.kind() == std::io::ErrorKind::AddrInUse {
-                        format!(
-                            "Port {port} is already in use by another app (for example, Mailpit)."
-                        )
-                    } else {
-                        format!(
-                            "Could not bind local mail catcher to {MAIL_CATCHER_BIND_HOST}:{port}: {e}"
-                        )
-                    },
-                );
-                if e.kind() == std::io::ErrorKind::AddrInUse {
-                    err = err.with_remediation(
-                        "Stop the other mail server on port 1025 or configure your project to use its existing SMTP port.",
-                    );
+        let listener = if preferred == 0 {
+            TcpListener::bind((MAIL_CATCHER_BIND_HOST, 0))
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::PortConflict,
+                        format!("Could not bind local mail catcher to ephemeral port: {e}"),
+                    )
+                })?
+        } else {
+            let mut bound = None;
+            let mut last_err = None;
+            let max_port = preferred.saturating_add(50);
+            for candidate in preferred..=max_port {
+                if candidate == 0 {
+                    continue;
                 }
-                err
-            })?;
+                if !localdev_win::is_loopback_port_available(candidate) {
+                    continue;
+                }
+                match TcpListener::bind((MAIL_CATCHER_BIND_HOST, candidate)).await {
+                    Ok(l) => {
+                        bound = Some(l);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(ApiError::new(
+                            ErrorCode::PortConflict,
+                            format!(
+                                "Could not bind local mail catcher to {MAIL_CATCHER_BIND_HOST}:{candidate}: {e}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            bound.ok_or_else(|| {
+                let detail = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| format!("ports {preferred}–{max_port} are all occupied"));
+                ApiError::new(
+                    ErrorCode::PortConflict,
+                    format!(
+                        "Could not find a free loopback port for Mail Catcher starting at {preferred} ({detail})."
+                    ),
+                )
+                .with_remediation(
+                    "Stop one of the processes holding ports near 1025 and retry starting Mail Catcher.",
+                )
+            })?
+        };
         let bound_port = listener
             .local_addr()
             .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
             .port();
+        let auto_shifted_from = (preferred != 0 && bound_port != preferred).then_some(preferred);
         let cancel = CancellationToken::new();
         {
             let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.running = true;
             g.port = bound_port;
+            g.auto_shifted_from = auto_shifted_from;
             g.cancel = Some(cancel.clone());
         }
         let state_c = self.clone();
@@ -193,6 +225,7 @@ impl MailCatcherState {
             running: g.running,
             bind_address: MAIL_CATCHER_BIND_HOST.into(),
             port: g.port,
+            auto_shifted_from: g.auto_shifted_from,
             message_count: g.messages.len(),
             max_messages: MAIL_CATCHER_MAX_MESSAGES,
             env_snippet: Self::env_snippet(g.port),
@@ -403,5 +436,21 @@ mod tests {
         assert_eq!(msgs[0].subject, "Msg 104");
         assert!(!msgs[0].raw_redacted.contains("super-secret-token"));
         assert!(msgs[0].raw_redacted.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn auto_shifts_to_next_free_loopback_port_when_requested_port_is_busy() {
+        let blocker = TcpListener::bind((MAIL_CATCHER_BIND_HOST, 0))
+            .await
+            .unwrap();
+        let occupied = blocker.local_addr().unwrap().port();
+        let mc = MailCatcherState::new(SecretRedactor::new());
+        let st = mc.start(Some(occupied)).await.unwrap();
+        assert!(st.running);
+        assert_ne!(st.port, occupied);
+        assert_eq!(st.auto_shifted_from, Some(occupied));
+        assert!(st.env_snippet.contains(&format!("MAIL_PORT={}", st.port)));
+        mc.stop();
+        drop(blocker);
     }
 }

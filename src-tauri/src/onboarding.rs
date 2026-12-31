@@ -336,7 +336,7 @@ pub fn build_runtime_readiness(
         build_item(
             RuntimeKind::Mysql,
             "MySQL 8.4 LTS",
-            "Local database server (GPLv2, never bundled)",
+            "Local database server (GPLv2, bundled standalone)",
             true,
             RuntimeCounts {
                 managed: mysql_managed.len(),
@@ -344,7 +344,7 @@ pub fn build_runtime_readiness(
                 external: mysql_external.len(),
                 active_label: mysql_active,
             },
-            "Open Runtimes to import an official MySQL 8.4 LTS Win64 ZIP.",
+            "Bundled MySQL 8.4 LTS auto-provisions on launch, or import a verified official Win64 ZIP under Runtimes.",
         ),
     ]
 }

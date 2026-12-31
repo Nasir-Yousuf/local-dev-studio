@@ -71,20 +71,22 @@ pub async fn onboarding_complete(
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
 
-    // Auto-provision bundled PHP + Composer + CA bundle into the newly connected Data Root.
+    // Auto-provision bundled PHP + Composer + CA bundle + MySQL 8.4 LTS + phpMyAdmin.
     let res_dir = app.path().resource_dir().ok();
     if let Some(bundle_dir) = crate::bundled::resolve_bundled_runtimes_dir(res_dir.as_deref())
         && let Ok(paths) =
             StoragePaths::from_env_with_data_root(PathBuf::from(&result.settings.data_root))
     {
         let app_handle = app.clone();
+        let redactor = state.redactor.clone();
         tauri::async_runtime::spawn_blocking(move || {
             if let Ok(db) = MetadataDb::open(&paths.metadata_db_path()) {
                 let progress_handle = app_handle.clone();
-                let rep = crate::bundled::provision_bundled_runtimes_with_progress(
+                let rep = crate::bundled::provision_bundled_runtimes_with_redactor(
                     &bundle_dir,
                     &paths,
                     &db,
+                    &redactor,
                     try_wire_ca_into_php,
                     |ev| {
                         let _ = progress_handle.emit("localdev://bundled-progress", ev);
@@ -100,7 +102,7 @@ pub async fn onboarding_complete(
                         "localdev://bundled-error",
                         crate::bundled::BundledErrorEvent {
                             errors: rep.errors,
-                            remediation: "Click Retry Setup to re-run bundled PHP, Composer, and CA certificate provisioning, or verify disk space and antivirus exclusions for your Data Root."
+                            remediation: "Click Retry Setup to re-run bundled PHP, Composer, CA certificate, MySQL 8.4 LTS, and phpMyAdmin provisioning, or verify disk space and antivirus exclusions for your Data Root."
                                 .into(),
                         },
                     );
@@ -135,13 +137,15 @@ pub async fn bundled_retry_provision(
         ));
     };
     let app_handle = app.clone();
+    let redactor = state.redactor.clone();
     tokio::task::spawn_blocking(move || -> Result<crate::bundled::BundledProvisionReport, ApiError> {
         let db = MetadataDb::open(&paths.metadata_db_path()).map_err(ApiError::from)?;
         let progress_handle = app_handle.clone();
-        let rep = crate::bundled::provision_bundled_runtimes_with_progress(
+        let rep = crate::bundled::provision_bundled_runtimes_with_redactor(
             &bundle_dir,
             &paths,
             &db,
+            &redactor,
             try_wire_ca_into_php,
             |ev| {
                 let _ = progress_handle.emit("localdev://bundled-progress", ev);

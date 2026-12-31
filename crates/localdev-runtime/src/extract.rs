@@ -37,6 +37,17 @@ impl Default for ExtractionLimits {
     }
 }
 
+impl ExtractionLimits {
+    /// Extraction limits tailored for official Oracle MySQL 8.4 LTS Win64 ZIPs, whose
+    /// `bin/mysqld.pdb` symbol file exceeds 512 MiB (~576 MiB; total archive ~1.2 GiB).
+    pub fn for_mysql() -> Self {
+        Self {
+            max_single_file_bytes: 768 * 1024 * 1024, // 768 MiB
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionReport {
     pub files_extracted: usize,

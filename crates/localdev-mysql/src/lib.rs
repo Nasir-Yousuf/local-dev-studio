@@ -23,7 +23,8 @@ pub use config::{
     MysqlConfigUpdateResult, apply_managed_my_ini, format_mysql_path, managed_error_log_path,
     managed_instance_cache_dir, managed_instance_logs_dir, managed_my_ini_path,
     managed_pid_file_path, managed_tmp_dir, render_minimal_init_ini, render_my_ini,
-    update_my_ini_key_preserving, validate_config_with_mysqld, validate_mysql_config,
+    sync_managed_my_ini_port, update_my_ini_key_preserving, validate_config_with_mysqld,
+    validate_mysql_config,
 };
 pub use connection::{
     MysqlIdentityProbe, build_opts, connect_instance, generate_strong_password,
@@ -38,8 +39,8 @@ pub use error::MysqlError;
 pub use instance::{
     INIT_MARKER_FILENAME, INSTANCE_MARKER_FILENAME, InstanceMarker, MysqlInitResult,
     create_mysql_instance, initialize_mysql_instance, is_init_interrupted, is_instance_initialized,
-    parse_temporary_root_password, read_instance_marker, root_credential_target,
-    validate_instance_id, validate_new_datadir_empty,
+    mark_instance_password_rotated, parse_temporary_root_password, read_instance_marker,
+    root_credential_target, validate_instance_id, validate_new_datadir_empty,
 };
 pub use logs::read_mysql_error_log_tail;
 pub use model::{

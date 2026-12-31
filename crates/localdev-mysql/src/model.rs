@@ -8,8 +8,7 @@ pub const OFFICIAL_MYSQL_DOCS_URL: &str = "https://dev.mysql.com/doc/refman/8.4/
 pub const OFFICIAL_MYSQL_WINDOWS_DOCS_URL: &str =
     "https://dev.mysql.com/doc/refman/8.4/en/windows-installation.html";
 pub const OFFICIAL_MYSQL_LICENSE_URL: &str = "https://www.mysql.com/about/legal/licensing/";
-pub const MYSQL_COMMUNITY_LICENSE: &str =
-    "GPLv2 (Oracle dual-licensed; never bundled into non-GPL installers)";
+pub const MYSQL_COMMUNITY_LICENSE: &str = "GPLv2 (bundled as standalone executable archive — mere aggregation, not linked into LocalDev Studio)";
 
 pub const DEFAULT_MYSQL_PORT: u16 = 3306;
 pub const DEFAULT_MYSQL_BIND_ADDRESS: &str = "127.0.0.1";

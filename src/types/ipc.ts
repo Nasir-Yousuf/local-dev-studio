@@ -72,6 +72,8 @@ export interface AppSettings {
   default_mysql_runtime_id?: string | null;
   active_mysql_instance_id?: string | null;
   onboarding_completed?: boolean;
+  apache_auto_port_from?: number | null;
+  mysql_auto_port_from?: number | null;
 }
 
 export interface PathWarnings {
@@ -558,9 +560,11 @@ export interface StackOperationReport {
 export interface StackStatus {
   mysql_instance_id: string | null;
   mysql_port: number | null;
+  mysql_auto_port_from?: number | null;
   mysql_state: string;
   mysql_pid: number | null;
   apache_port: number | null;
+  apache_auto_port_from?: number | null;
   apache_state: string;
   apache_pid: number | null;
   any_running: boolean;

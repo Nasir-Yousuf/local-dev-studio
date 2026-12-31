@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   AlertTriangle,
+  Check,
   ChevronDown,
   ChevronUp,
   Database,
@@ -9,7 +10,6 @@ import {
   Globe,
   Mail,
   Play,
-  Plus,
   Server,
   Square,
   Terminal,
@@ -46,6 +46,9 @@ interface HomeDashboardProps {
   logs: LogTailResult | null;
   projects: ProjectSummaryView[];
   projectServers: Record<string, ProjectServerStatus>;
+  selectedProjectId?: string | null;
+  onSelectProject?: (projectId: string) => void;
+  onViewAllProjects?: () => void;
   dataRoot?: string;
   showTechnicalDetails?: boolean;
   onToggleTechnicalDetails?: () => void;
@@ -164,6 +167,7 @@ function ToggleSwitch({
 
 export function HomeDashboard(props: HomeDashboardProps) {
   const [activityExpanded, setActivityExpanded] = useState(false);
+  const [showAllProjects, setShowAllProjects] = useState(false);
 
   const phpManaged = props.phpOverview?.managed[0];
   const phpExternal = props.phpOverview?.external[0];
@@ -188,6 +192,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
     : "Apache 2.4";
   const apachePort =
     props.stackStatus?.apache_port ?? props.apacheOverview?.config_settings.port ?? 80;
+  const apacheAutoFrom = props.stackStatus?.apache_auto_port_from ?? null;
   const apacheRunning = props.bridgeAvailable
     ? isRunningState(props.stackStatus?.apache_state)
     : false;
@@ -207,12 +212,14 @@ export function HomeDashboard(props: HomeDashboardProps) {
     props.stackStatus?.mysql_port ??
     props.mysqlOverview?.instances.find((i) => i.initialized)?.port ??
     3306;
+  const mysqlAutoFrom = props.stackStatus?.mysql_auto_port_from ?? null;
   const mysqlRunning = props.bridgeAvailable
     ? isRunningState(props.stackStatus?.mysql_state)
     : false;
   const mysqlReady = props.bridgeAvailable && mysqlInitialized;
 
   const mailPort = props.mailCatcherStatus?.port ?? 1025;
+  const mailAutoFrom = props.mailCatcherStatus?.auto_shifted_from ?? null;
   const mailRunning = props.mailCatcherStatus?.running ?? false;
   const mailCount = props.mailCatcherStatus?.message_count ?? 0;
 
@@ -295,6 +302,33 @@ export function HomeDashboard(props: HomeDashboardProps) {
       })
     : previewRows;
 
+  // Determine active project (defaults to first/most recent project) and keep it visible in top 3.
+  const activeProjectId =
+    props.selectedProjectId && projectRows.some((r) => r.id === props.selectedProjectId)
+      ? props.selectedProjectId
+      : projectRows[0]?.id ?? null;
+  const activeProject = projectRows.find((r) => r.id === activeProjectId) ?? null;
+
+  const COLLAPSED_PROJECT_LIMIT = 3;
+  const orderedProjectRows =
+    !showAllProjects && activeProjectId && projectRows.length > COLLAPSED_PROJECT_LIMIT
+      ? (() => {
+          const activeIdx = projectRows.findIndex((r) => r.id === activeProjectId);
+          if (activeIdx >= COLLAPSED_PROJECT_LIMIT) {
+            return [
+              projectRows[activeIdx],
+              ...projectRows.slice(0, activeIdx),
+              ...projectRows.slice(activeIdx + 1),
+            ];
+          }
+          return projectRows;
+        })()
+      : projectRows;
+  const visibleProjectRows = showAllProjects
+    ? orderedProjectRows
+    : orderedProjectRows.slice(0, COLLAPSED_PROJECT_LIMIT);
+  const hiddenProjectCount = Math.max(0, projectRows.length - COLLAPSED_PROJECT_LIMIT);
+
   // Port conflicts (only displayed when an external app already owns a configured port)
   const portConflicts = (props.doctor?.port_conflicts ?? []).filter((c) => c.in_use);
 
@@ -348,14 +382,6 @@ export function HomeDashboard(props: HomeDashboardProps) {
                 {props.showTechnicalDetails ? "Hide Details" : "Show Details"}
               </button>
             )}
-            <button
-              type="button"
-              onClick={props.onCreateProject}
-              className="inline-flex items-center gap-1 text-[12.5px] font-medium text-[var(--ld-accent)] hover:underline cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              New Laravel Project
-            </button>
           </div>
         </div>
 
@@ -418,8 +444,16 @@ export function HomeDashboard(props: HomeDashboardProps) {
               )}
             </div>
 
-            <div className="font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
-              {apachePort}
+            <div className="flex items-center gap-1.5 font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
+              <span>{apachePort}</span>
+              {apacheAutoFrom && apacheAutoFrom !== apachePort && (
+                <span
+                  className="font-sans text-[11px] font-normal text-[var(--ld-text-secondary)]"
+                  title={`Port ${apacheAutoFrom} is used by another app, so LocalDev Studio chose ${apachePort} automatically.`}
+                >
+                  (auto)
+                </span>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-3 text-[12.5px]">
@@ -433,7 +467,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
                     onClick={() => props.onOpenRuntimesTab("apache")}
                     className="whitespace-nowrap font-medium text-[var(--ld-accent)] hover:underline cursor-pointer"
                   >
-                    Setup →
+                    Install Apache →
                   </button>
                 </>
               ) : apacheRunning && props.onReloadApache ? (
@@ -490,8 +524,16 @@ export function HomeDashboard(props: HomeDashboardProps) {
               )}
             </div>
 
-            <div className="font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
-              {mysqlPort}
+            <div className="flex items-center gap-1.5 font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
+              <span>{mysqlPort}</span>
+              {mysqlAutoFrom && mysqlAutoFrom !== mysqlPort && (
+                <span
+                  className="font-sans text-[11px] font-normal text-[var(--ld-text-secondary)]"
+                  title={`Port ${mysqlAutoFrom} is used by another app, so LocalDev Studio chose ${mysqlPort} automatically.`}
+                >
+                  (auto)
+                </span>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-3 text-[12.5px]">
@@ -562,8 +604,16 @@ export function HomeDashboard(props: HomeDashboardProps) {
                 </button>
               </div>
 
-              <div className="font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
-                {mailPort}
+              <div className="flex items-center gap-1.5 font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
+                <span>{mailPort}</span>
+                {mailAutoFrom && mailAutoFrom !== mailPort && (
+                  <span
+                    className="font-sans text-[11px] font-normal text-[var(--ld-text-secondary)]"
+                    title={`Port ${mailAutoFrom} is used by another app, so LocalDev Studio chose ${mailPort} automatically.`}
+                  >
+                    (auto)
+                  </span>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-3 text-[12.5px]">
@@ -591,6 +641,11 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <h2 className="text-[12px] font-semibold uppercase tracking-wider text-[var(--ld-text-secondary)]">
               Projects ({projectRows.length})
             </h2>
+            {activeProject && (
+              <span className="text-[11.5px] text-[var(--ld-text-secondary)]">
+                Active: <strong className="font-medium text-[var(--ld-text)]">{activeProject.name}</strong>
+              </span>
+            )}
           </div>
 
           {projectRows.length === 0 ? (
@@ -607,116 +662,179 @@ export function HomeDashboard(props: HomeDashboardProps) {
               </button>
             </div>
           ) : (
-            <div className="divide-y divide-[var(--ld-border)] border-t border-[var(--ld-border)]">
-              {projectRows.map((row) => (
-                <div
-                  key={row.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 transition-colors hover:bg-[var(--ld-bg-hover)]/60"
-                >
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 pl-1">
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        row.status === "Running"
-                          ? "bg-emerald-500"
-                          : row.status === "Pending hosts"
-                            ? "bg-amber-500"
-                            : row.status === "Configured"
-                              ? "bg-blue-500"
-                              : "bg-slate-300 dark:bg-zinc-600"
+            <>
+              <div
+                role="radiogroup"
+                aria-label="Active project selector"
+                className="divide-y divide-[var(--ld-border)] border-t border-[var(--ld-border)]"
+              >
+                {visibleProjectRows.map((row) => {
+                  const isActive = row.id === activeProjectId;
+                  return (
+                    <div
+                      key={row.id}
+                      className={`flex flex-wrap items-center justify-between gap-3 py-3 transition-colors ${
+                        isActive
+                          ? "bg-[var(--ld-bg-selected-row)]/55"
+                          : "hover:bg-[var(--ld-bg-hover)]/60"
                       }`}
-                      aria-hidden="true"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => props.onOpenProjectDetail(row.id)}
-                      className="truncate text-[13.5px] font-medium text-[var(--ld-text)] hover:text-[var(--ld-accent)] cursor-pointer"
                     >
-                      {row.name}
-                    </button>
-                    {row.url !== "—" && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          row.isPreview
-                            ? props.onOpenProjectDetail(row.id)
-                            : props.onOpenProjectUrl(row.url)
-                        }
-                        className="truncate font-mono text-[12px] text-[var(--ld-text-secondary)] hover:text-[var(--ld-accent)] hover:underline cursor-pointer"
-                      >
-                        {row.url}
-                      </button>
-                    )}
-                    {row.status !== "Stopped" && (
-                      <span className="text-[11px] text-[var(--ld-text-secondary)]">
-                        {row.status}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex shrink-0 items-center gap-1.5 pr-1">
-                    {row.canOpen ? (
-                      <>
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5 pl-1.5">
                         <button
                           type="button"
-                          onClick={() =>
-                            row.isPreview
-                              ? props.onOpenProjectDetail(row.id)
-                              : props.onOpenProjectUrl(row.url)
-                          }
-                          className="ld-btn px-2.5 py-1 text-[12px]"
+                          role="radio"
+                          aria-checked={isActive}
+                          aria-label={`Select ${row.name} as active project`}
+                          title={isActive ? `${row.name} is the active project for the bottom toolbar` : `Set ${row.name} as active project`}
+                          onClick={() => props.onSelectProject?.(row.id)}
+                          className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border transition cursor-pointer ${
+                            isActive
+                              ? "border-[var(--ld-accent)] bg-[var(--ld-accent)] text-white"
+                              : "border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] text-transparent hover:border-[var(--ld-accent)]"
+                          }`}
                         >
-                          <ExternalLink className="h-3 w-3" />
-                          Open
+                          <Check className="h-3 w-3 stroke-[2.5]" />
                         </button>
-                        {row.serverRunning && props.onStopProjectServer && (
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            row.status === "Running"
+                              ? "bg-emerald-500"
+                              : row.status === "Pending hosts"
+                                ? "bg-amber-500"
+                                : row.status === "Configured"
+                                  ? "bg-blue-500"
+                                  : "bg-slate-300 dark:bg-zinc-600"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => props.onOpenProjectDetail(row.id)}
+                          className="truncate text-[13.5px] font-medium text-[var(--ld-text)] hover:text-[var(--ld-accent)] cursor-pointer"
+                        >
+                          {row.name}
+                        </button>
+                        {row.url !== "—" && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              row.isPreview
+                                ? props.onOpenProjectDetail(row.id)
+                                : props.onOpenProjectUrl(row.url)
+                            }
+                            className="truncate font-mono text-[12px] text-[var(--ld-text-secondary)] hover:text-[var(--ld-accent)] hover:underline cursor-pointer"
+                          >
+                            {row.url}
+                          </button>
+                        )}
+                        {row.status !== "Stopped" && (
+                          <span className="text-[11px] text-[var(--ld-text-secondary)]">
+                            {row.status}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5 pr-1">
+                        {row.canOpen ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                row.isPreview
+                                  ? props.onOpenProjectDetail(row.id)
+                                  : props.onOpenProjectUrl(row.url)
+                              }
+                              className="ld-btn px-2.5 py-1 text-[12px]"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                              Open
+                            </button>
+                            {row.serverRunning && props.onStopProjectServer && (
+                              <button
+                                type="button"
+                                disabled={props.busy}
+                                onClick={() => props.onStopProjectServer!(row.id)}
+                                className="ld-btn px-2.5 py-1 text-[12px]"
+                              >
+                                <Square className="h-3 w-3" />
+                                Stop
+                              </button>
+                            )}
+                          </>
+                        ) : (
                           <button
                             type="button"
                             disabled={props.busy}
-                            onClick={() => props.onStopProjectServer!(row.id)}
+                            onClick={() =>
+                              row.isPreview
+                                ? props.onOpenProjectDetail(row.id)
+                                : props.onStartProjectServer(row.id)
+                            }
                             className="ld-btn px-2.5 py-1 text-[12px]"
                           >
-                            <Square className="h-3 w-3" />
-                            Stop
+                            <Play className="h-3 w-3" />
+                            Start
                           </button>
                         )}
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={props.busy}
-                        onClick={() =>
-                          row.isPreview
-                            ? props.onOpenProjectDetail(row.id)
-                            : props.onStartProjectServer(row.id)
-                        }
-                        className="ld-btn px-2.5 py-1 text-[12px]"
-                      >
-                        <Play className="h-3 w-3" />
-                        Start
-                      </button>
-                    )}
 
-                    {!row.isPreview && (
-                      <EditorPickerButton
-                        projectId={row.id}
-                        compact
-                        onError={props.onEditorError}
-                        onOpened={props.onEditorOpened}
-                      />
-                    )}
+                        {!row.isPreview && (
+                          <EditorPickerButton
+                            projectId={row.id}
+                            compact
+                            onError={props.onEditorError}
+                            onOpened={props.onEditorOpened}
+                          />
+                        )}
 
+                        <button
+                          type="button"
+                          onClick={() => props.onOpenProjectTerminal(row.id, row.name)}
+                          className="ld-btn px-2.5 py-1 text-[12px]"
+                        >
+                          <Terminal className="h-3 w-3" />
+                          Terminal
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {(hiddenProjectCount > 0 || props.onViewAllProjects) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5">
+                  {hiddenProjectCount > 0 ? (
                     <button
                       type="button"
-                      onClick={() => props.onOpenProjectTerminal(row.id, row.name)}
-                      className="ld-btn px-2.5 py-1 text-[12px]"
+                      onClick={() => setShowAllProjects((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-full border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3 py-1 text-[12px] font-medium text-[var(--ld-text)] transition hover:bg-[var(--ld-bg-hover)] cursor-pointer"
                     >
-                      <Terminal className="h-3 w-3" />
-                      Terminal
+                      {showAllProjects ? (
+                        <>
+                          Show fewer <ChevronUp className="h-3.5 w-3.5 text-[var(--ld-text-secondary)]" />
+                        </>
+                      ) : (
+                        <>
+                          Show {hiddenProjectCount} more{" "}
+                          {hiddenProjectCount === 1 ? "project" : "projects"}{" "}
+                          <ChevronDown className="h-3.5 w-3.5 text-[var(--ld-text-secondary)]" />
+                        </>
+                      )}
                     </button>
-                  </div>
+                  ) : (
+                    <span />
+                  )}
+                  {props.onViewAllProjects && (
+                    <button
+                      type="button"
+                      onClick={props.onViewAllProjects}
+                      className="text-[12px] font-medium text-[var(--ld-accent)] hover:underline cursor-pointer"
+                    >
+                      All Projects →
+                    </button>
+                  )}
                 </div>
-              ))}
-            </div>
+              )}
+            </>
           )}
         </section>
 
@@ -786,12 +904,17 @@ export function HomeDashboard(props: HomeDashboardProps) {
 
         <button
           type="button"
+          title={activeProject ? `Open ${activeProject.name} in browser` : "Open web app"}
           onClick={
             props.onOpenWeb ??
             (() => {
-              const firstOpen = projectRows.find((r) => r.canOpen && r.url !== "—");
-              if (firstOpen) props.onOpenProjectUrl(firstOpen.url);
-              else props.onCreateProject();
+              if (activeProject && activeProject.canOpen && activeProject.url !== "—") {
+                props.onOpenProjectUrl(activeProject.url);
+              } else {
+                const firstOpen = projectRows.find((r) => r.canOpen && r.url !== "—");
+                if (firstOpen) props.onOpenProjectUrl(firstOpen.url);
+                else props.onCreateProject();
+              }
             })
           }
           className="ld-action-btn"
@@ -802,6 +925,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
 
         <button
           type="button"
+          title="Auto-start MySQL & phpMyAdmin and open in browser"
           onClick={props.onOpenPhpMyAdmin ?? props.onOpenDatabases}
           className="ld-action-btn"
         >
@@ -811,11 +935,16 @@ export function HomeDashboard(props: HomeDashboardProps) {
 
         <button
           type="button"
+          title={
+            activeProject
+              ? `Open PowerShell in ${activeProject.name} with isolated PHP + Composer`
+              : "Open PowerShell in projects root"
+          }
           onClick={
             props.onOpenSystemTerminal ??
             (() => {
-              const first = projectRows[0];
-              if (first) props.onOpenProjectTerminal(first.id, first.name);
+              const target = activeProject ?? projectRows[0];
+              if (target) props.onOpenProjectTerminal(target.id, target.name);
               else props.onCreateProject();
             })
           }
@@ -827,6 +956,11 @@ export function HomeDashboard(props: HomeDashboardProps) {
 
         <button
           type="button"
+          title={
+            activeProject
+              ? `Open ${activeProject.name} folder in File Explorer`
+              : "Open projects root folder in File Explorer"
+          }
           disabled={!props.bridgeAvailable || !props.onOpenDataRoot}
           onClick={props.onOpenDataRoot}
           className="ld-action-btn"

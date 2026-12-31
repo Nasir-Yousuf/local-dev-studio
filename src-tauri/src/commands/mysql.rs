@@ -177,12 +177,14 @@ pub async fn mysql_quick_setup(
     let chosen_port = match port {
         Some(p) => p,
         None => {
-            let conflicts = inspect_service_ports(settings.apache_port, settings.mysql_port);
-            if conflicts.iter().any(|c| c.service == "mysql" && c.in_use) {
-                localdev_core::config::SUGGESTED_ALT_MYSQL_PORT
+            let fallback_start = if settings.mysql_port == 3306 {
+                3307
             } else {
-                settings.mysql_port
-            }
+                settings.mysql_port.saturating_add(1)
+            };
+            allocate_loopback_port(settings.mysql_port, fallback_start, 50)
+                .map(|(p, _)| p)
+                .unwrap_or(localdev_core::config::SUGGESTED_ALT_MYSQL_PORT)
         }
     };
     let paths_clone = paths.clone();
@@ -317,10 +319,191 @@ pub async fn mysql_update_config(
         row.bind_address = config.bind_address;
         row.port = config.port;
         db.upsert_mysql_instance(&row).map_err(ApiError::from)?;
+        if let Ok(mut s) = db.get_settings()
+            && (s.active_mysql_instance_id.as_deref() == Some(instance_id.as_str())
+                || s.active_mysql_instance_id.is_none())
+        {
+            s.mysql_port = config.port;
+            s.mysql_auto_port_from = None;
+            let _ = db.save_settings(&s);
+        }
+        if let Some(pma_dir) = crate::phpmyadmin::find_phpmyadmin_web_dir(&paths) {
+            let _ = crate::phpmyadmin::ensure_phpmyadmin_config(&pma_dir, config.port);
+        }
         Ok(res)
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}
+
+/// If a stopped managed MySQL instance's configured port is occupied by an external process
+/// (e.g., Laragon or XAMPP MySQL), automatically shifts it to the next free loopback port,
+/// updates `my.ini` (`[mysqld]` + `[client]`), persists metadata, and syncs phpMyAdmin config.
+pub(crate) fn ensure_mysql_port_conflict_free(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    instance_id: &str,
+) -> Result<(MysqlInstanceDbRow, MysqlBuildInfo, Option<u16>), ApiError> {
+    let (mut row, info) = resolve_mysql_instance_and_info(paths, db, instance_id)?;
+    let data_dir = PathBuf::from(&row.data_dir);
+    if !is_instance_initialized(&data_dir) {
+        return Ok((row, info, None));
+    }
+
+    let mut shifted_from = None;
+    if !is_loopback_port_available(row.port) {
+        let old_port = row.port;
+        let fallback_start = if old_port == 3306 {
+            3307
+        } else {
+            old_port.saturating_add(1)
+        };
+        if let Some((new_port, _)) = allocate_loopback_port(old_port, fallback_start, 50)
+            && new_port != old_port
+        {
+            sync_managed_my_ini_port(
+                paths,
+                &row.id,
+                &info,
+                &data_dir,
+                &row.bind_address,
+                new_port,
+            )
+            .map_err(ApiError::from)?;
+            row.port = new_port;
+            db.upsert_mysql_instance(&row).map_err(ApiError::from)?;
+            if let Ok(mut settings) = db.get_settings()
+                && (settings.active_mysql_instance_id.as_deref() == Some(row.id.as_str())
+                    || settings.active_mysql_instance_id.is_none())
+            {
+                settings.mysql_port = new_port;
+                settings.mysql_auto_port_from = Some(old_port);
+                let _ = db.save_settings(&settings);
+            }
+            if let Some(pma_dir) = crate::phpmyadmin::find_phpmyadmin_web_dir(paths) {
+                let _ = crate::phpmyadmin::ensure_phpmyadmin_config(&pma_dir, new_port);
+            }
+            shifted_from = Some(old_port);
+            tracing::info!(
+                instance_id = %row.id,
+                old_port,
+                new_port,
+                "Auto-shifted managed MySQL port to avoid external conflict"
+            );
+        }
+    }
+    Ok((row, info, shifted_from))
+}
+
+/// Rotates a newly initialized instance's expired temporary root password to a non-expired
+/// CSPRNG password (and creates `'root'@'127.0.0.1'`) on first startup. No-op for legacy
+/// instances whose `password_rotation_pending` flag is false.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn ensure_mysql_root_password_rotated_if_needed(
+    manager: &localdev_process::ProcessManager,
+    paths: &StoragePaths,
+    info: &MysqlBuildInfo,
+    instance_id: &str,
+    bind_address: &str,
+    port: u16,
+    data_dir: &std::path::Path,
+    redactor: &SecretRedactor,
+) -> Result<(), ApiError> {
+    let Some(marker) = read_instance_marker(data_dir) else {
+        return Ok(());
+    };
+    if !marker.password_rotation_pending {
+        return Ok(());
+    }
+
+    let proc_id = mysql_process_id(instance_id);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    loop {
+        if let Ok(d) = manager.diagnostics(&proc_id).await
+            && d.summary.state == localdev_process::ProcessState::Healthy
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ApiError::new(
+                ErrorCode::DatabaseError,
+                "Timed out waiting for MySQL to accept connections before finalizing root account.",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    let mut new_pw = generate_strong_password();
+    let res = rotate_expired_root_password(
+        &paths.cache_ipc_dir(),
+        info,
+        instance_id,
+        bind_address,
+        port,
+        &new_pw,
+        redactor,
+    )
+    .await;
+    unsafe {
+        new_pw.as_bytes_mut().fill(0);
+    }
+    res.map_err(ApiError::from)?;
+    mark_instance_password_rotated(data_dir).map_err(ApiError::from)?;
+    tracing::info!(
+        instance_id = %instance_id,
+        "Rotated initial expired MySQL root password to CSPRNG credential in Windows Credential Manager"
+    );
+    Ok(())
+}
+
+/// Reads the managed MySQL root password strictly from Windows Credential Manager on explicit
+/// user request (e.g. clicking "Copy root password" in the phpMyAdmin toast). Never logs it.
+#[tauri::command]
+pub fn mysql_get_root_password(
+    state: State<'_, AppState>,
+    instance_id: Option<String>,
+) -> Result<String, ApiError> {
+    let (resolved_id, cred_ref) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let settings = db.get_settings().map_err(ApiError::from)?;
+        let target_id = instance_id
+            .filter(|s| !s.trim().is_empty())
+            .or(settings.active_mysql_instance_id);
+        let row = match target_id {
+            Some(id) => db.get_mysql_instance(&id).map_err(ApiError::from)?,
+            None => crate::commands::settings::select_active_mysql_row(
+                db.list_mysql_instances().map_err(ApiError::from)?,
+                None,
+            ),
+        }
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "No managed MySQL instance found."))?;
+        let cred_ref = row
+            .credential_ref
+            .unwrap_or_else(|| root_credential_target(&row.id));
+        (row.id, cred_ref)
+    };
+    let expected_ref = root_credential_target(&resolved_id);
+    if cred_ref != expected_ref {
+        return Err(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Refused unexpected credential target.",
+        ));
+    }
+    let pw = localdev_win::read_secret(&expected_ref)
+        .map_err(ApiError::from)?
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "No root password stored in Windows Credential Manager for '{resolved_id}'."
+                ),
+            )
+        })?;
+    state.redactor.register_secret(&pw);
+    Ok(pw)
 }
 
 #[tauri::command]
@@ -331,20 +514,31 @@ pub async fn mysql_start(
 ) -> Result<ProcessSummary, ApiError> {
     let _op_guard = state.stack_op_lock.lock().await;
     ensure_not_shutting_down(&state.allow_exit, "start MySQL")?;
-    let (settings, paths, db_path) = {
+    let (settings, paths, db_path, redactor) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (settings, paths) = current_paths(&db)?;
         let db_path = paths.metadata_db_path();
-        (settings, paths, db_path)
+        (settings, paths, db_path, state.redactor.clone())
     };
+    let proc_id_check = mysql_process_id(&instance_id);
+    let already_active = state
+        .process_manager
+        .diagnostics(&proc_id_check)
+        .await
+        .is_ok_and(|d| d.summary.state.is_active());
     let db_path_persist = db_path.clone();
     let paths_clone = paths.clone();
     let (row, info) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
-        resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+        if already_active {
+            resolve_mysql_instance_and_info(&paths_clone, &db, &instance_id)
+        } else {
+            let (r, i, _) = ensure_mysql_port_conflict_free(&paths_clone, &db, &instance_id)?;
+            Ok((r, i))
+        }
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
@@ -366,6 +560,23 @@ pub async fn mysql_start(
     )
     .await
     .map_err(ApiError::from)?;
+
+    // Finalize initial expired temporary root password rotation transparently on first boot.
+    if let Err(err) = ensure_mysql_root_password_rotated_if_needed(
+        &state.process_manager,
+        &paths,
+        &info,
+        &row.id,
+        &row.bind_address,
+        row.port,
+        &data_dir,
+        &redactor,
+    )
+    .await
+    {
+        tracing::warn!(instance_id = %row.id, error = %err.message, "Initial MySQL root password rotation failed");
+        return Err(err);
+    }
 
     // Persist PID/creation-time/exe/config/datadir identity for crash recovery (HIGH-22).
     if let Some(ref ident) = summary.identity {

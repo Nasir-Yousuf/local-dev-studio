@@ -5,11 +5,22 @@ export interface BundledErrorState {
   remediation: string;
 }
 
+export interface NoticeAction {
+  label: string;
+  onClick: () => void | Promise<void>;
+}
+
 export function useNotifications(dataRootMissing: boolean) {
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNoticeRaw] = useState<string | null>(null);
+  const [noticeAction, setNoticeAction] = useState<NoticeAction | null>(null);
   const [bundledError, setBundledError] = useState<BundledErrorState | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
+
+  function setNotice(next: string | null, action: NoticeAction | null = null) {
+    setNoticeRaw(next);
+    setNoticeAction(next ? action : null);
+  }
 
   const notifCount =
     (error ? 1 : 0) +
@@ -22,6 +33,8 @@ export function useNotifications(dataRootMissing: boolean) {
     setError,
     notice,
     setNotice,
+    noticeAction,
+    setNoticeAction,
     bundledError,
     setBundledError,
     notifOpen,

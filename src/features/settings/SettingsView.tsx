@@ -1,7 +1,15 @@
 import { Moon, Settings as SettingsIcon, Sun } from "lucide-react";
+import { LocalDevLogoMark } from "../../components/BrandIcons";
 import type { ThemeMode } from "../../hooks/useTheme";
 import type { AppSettings } from "../../types/ipc";
 import { stripVerbatimPath } from "../../utils/format";
+
+// Gracefully loads optional institutional attribution logo if placed at src/assets/niyd-logo.png.
+const niydLogoModules = import.meta.glob<string>("../../assets/niyd-logo.png", {
+  eager: true,
+  import: "default",
+});
+const OPTIONAL_NIYD_LOGO_URL = Object.values(niydLogoModules)[0] ?? null;
 
 interface SettingsViewProps {
   themeMode: ThemeMode;
@@ -272,6 +280,39 @@ export function SettingsView({
           </div>
         </div>
       )}
+
+      {/* About & Optional Institutional Attribution */}
+      <section aria-label="About LocalDev Studio" className="glass-card max-w-xl rounded-2xl p-5 text-xs">
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <LocalDevLogoMark className="h-9 w-9 shrink-0" />
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                LocalDev Studio
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Version 0.1.0 · MIT License (core desktop app)
+              </p>
+            </div>
+          </div>
+          {OPTIONAL_NIYD_LOGO_URL && (
+            <img
+              src={OPTIONAL_NIYD_LOGO_URL}
+              alt="NIYD — National Institute of Youth Development"
+              className="h-9 w-auto object-contain opacity-90"
+            />
+          )}
+        </div>
+        <p className="mt-3 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+          Bundled standalone archives (mere aggregation, not linked into the MIT Rust binary): PHP
+          8.4 NTS (PHP License v3.01), Composer (MIT), Mozilla CA Bundle (MPL-2.0), MySQL 8.4 LTS
+          (GPLv2), and phpMyAdmin (GPLv2). Apache HTTP Server (Apache Lounge) remains unbundled via
+          guided official import.
+        </p>
+        <div className="mt-2.5 border-t border-[var(--ld-border)] pt-2.5 text-[11px] text-slate-500 dark:text-slate-400">
+          Institutional attribution: National Institute of Youth Development (NIYD)
+        </div>
+      </section>
     </div>
   );
 }

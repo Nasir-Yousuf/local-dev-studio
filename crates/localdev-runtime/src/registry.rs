@@ -243,6 +243,18 @@ pub fn import_runtime_archive(
         return Err(err);
     }
 
+    // Official Oracle MySQL Win64 ZIPs wrap contents in a single top-level directory
+    // (`mysql-8.4.x-winx64/bin/mysqld.exe`). Unwrap safely inside staging so callers always
+    // find `<install_dir>\bin\mysqld.exe` directly.
+    if format == ArchiveFormat::Zip
+        && req.kind == RuntimeKind::Mysql
+        && let Err(err) = unwrap_single_mysql_wrapper_dir(&staging_dir)
+    {
+        cleanup_staging_dir(&staging_dir);
+        let _ = db.delete_runtime(&req.id);
+        return Err(err);
+    }
+
     // Validate required relative marker files inside staging (without executing anything!).
     for rel in &req.required_relative_files {
         let checked = StoragePaths::ensure_within(&staging_dir, Path::new(rel));
@@ -294,6 +306,73 @@ pub fn import_runtime_archive(
         "Imported managed runtime archive"
     );
     Ok(meta)
+}
+
+/// If `staging_dir` does not directly contain `bin\mysqld.exe`, and holds exactly one child
+/// directory that does (standard Oracle `mysql-8.4.x-winx64.zip` layout), safely moves that
+/// directory's entries up into `staging_dir` without escaping or overwriting anything.
+pub fn unwrap_single_mysql_wrapper_dir(staging_dir: &Path) -> Result<(), RuntimeError> {
+    if staging_dir.join("bin").join("mysqld.exe").is_file() {
+        return Ok(());
+    }
+    let entries: Vec<PathBuf> = fs::read_dir(staging_dir)
+        .map_err(|source| RuntimeError::Io {
+            path: staging_dir.display().to_string(),
+            source,
+        })?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+    if entries.len() != 1 || !entries[0].is_dir() {
+        return Ok(());
+    }
+    let wrapper = &entries[0];
+    if localdev_core::paths::is_reparse_point(wrapper).unwrap_or(true) {
+        return Err(RuntimeError::SecurityViolation(
+            "Refused symlink or reparse-point wrapper directory inside MySQL archive.".into(),
+        ));
+    }
+    if !wrapper.join("bin").join("mysqld.exe").is_file() {
+        return Ok(());
+    }
+
+    let inner_entries: Vec<PathBuf> = fs::read_dir(wrapper)
+        .map_err(|source| RuntimeError::Io {
+            path: wrapper.display().to_string(),
+            source,
+        })?
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+
+    for src in inner_entries {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dest = StoragePaths::ensure_within(staging_dir, Path::new(name))?;
+        if dest == *wrapper {
+            // Rare collision if nested folder has same name as wrapper — rename wrapper aside first.
+            let tmp_wrap = staging_dir.join(format!(".wrap-{}", Uuid::new_v4().simple()));
+            fs::rename(wrapper, &tmp_wrap).map_err(|source| RuntimeError::Io {
+                path: wrapper.display().to_string(),
+                source,
+            })?;
+            return unwrap_single_mysql_wrapper_dir(staging_dir);
+        }
+        if dest.exists() {
+            return Err(RuntimeError::InvalidArchive(format!(
+                "Collision while flattening MySQL archive entry '{}'.",
+                dest.display()
+            )));
+        }
+        fs::rename(&src, &dest).map_err(|source| RuntimeError::Io {
+            path: dest.display().to_string(),
+            source,
+        })?;
+    }
+    fs::remove_dir(wrapper).map_err(|source| RuntimeError::Io {
+        path: wrapper.display().to_string(),
+        source,
+    })?;
+    Ok(())
 }
 
 /// Cleans orphaned staging directories and marks incomplete SQLite rows as `Interrupted`.
@@ -535,4 +614,52 @@ pub fn detect_downloaded_archives_in_dirs(dirs: &[(&Path, &str)]) -> Vec<Detecte
 
     found.sort_by(|a, b| a.filename.cmp(&b.filename));
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwraps_single_mysql_wrapper_directory_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let wrapper = staging.join("mysql-8.4.13.1-winx64");
+        fs::create_dir_all(wrapper.join("bin")).unwrap();
+        fs::create_dir_all(wrapper.join("share").join("english")).unwrap();
+        fs::write(wrapper.join("bin").join("mysqld.exe"), b"MZ").unwrap();
+        fs::write(
+            wrapper.join("share").join("english").join("errmsg.sys"),
+            b"err",
+        )
+        .unwrap();
+        fs::write(wrapper.join("LICENSE"), b"GPLv2").unwrap();
+
+        unwrap_single_mysql_wrapper_dir(&staging).unwrap();
+        assert!(staging.join("bin").join("mysqld.exe").is_file());
+        assert!(
+            staging
+                .join("share")
+                .join("english")
+                .join("errmsg.sys")
+                .is_file()
+        );
+        assert!(staging.join("LICENSE").is_file());
+        assert!(!wrapper.exists());
+
+        // Calling again on an already-flat staging directory is a safe no-op.
+        unwrap_single_mysql_wrapper_dir(&staging).unwrap();
+        assert!(staging.join("bin").join("mysqld.exe").is_file());
+    }
+
+    #[test]
+    fn leaves_non_mysql_wrapper_directory_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tmp.path().join("staging");
+        let wrapper = staging.join("other-pkg");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::write(wrapper.join("readme.txt"), b"hi").unwrap();
+        unwrap_single_mysql_wrapper_dir(&staging).unwrap();
+        assert!(wrapper.join("readme.txt").is_file());
+    }
 }

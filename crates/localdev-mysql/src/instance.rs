@@ -24,6 +24,8 @@ pub struct InstanceMarker {
     pub mysql_version: String,
     pub created_at: String,
     pub initialized_by: String,
+    #[serde(default)]
+    pub password_rotation_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +288,7 @@ pub fn initialize_mysql_instance(
         mysql_version: info.version.raw.clone(),
         created_at: now.clone(),
         initialized_by: "LocalDev Studio".into(),
+        password_rotation_pending: true,
     };
     let marker_path = data_dir.join(INSTANCE_MARKER_FILENAME);
     let marker_json = serde_json::to_string_pretty(&marker)
@@ -322,4 +325,32 @@ pub fn read_instance_marker(data_dir: &Path) -> Option<InstanceMarker> {
     let p = data_dir.join(INSTANCE_MARKER_FILENAME);
     let raw = fs::read_to_string(p).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Updates `password_rotation_pending = false` inside `.localdev-instance.json` atomically after
+/// the initial expired temporary root password has been replaced with a CSPRNG password.
+pub fn mark_instance_password_rotated(data_dir: &Path) -> Result<(), MysqlError> {
+    let marker_path = data_dir.join(INSTANCE_MARKER_FILENAME);
+    let Some(mut marker) = read_instance_marker(data_dir) else {
+        return Ok(());
+    };
+    marker.password_rotation_pending = false;
+    let json = serde_json::to_string_pretty(&marker)
+        .map_err(|e| MysqlError::Validation(format!("Failed to serialize marker: {e}")))?;
+    let tmp = data_dir.join(format!(
+        ".localdev-instance.tmp-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&tmp, json).map_err(|source| MysqlError::Io {
+        path: tmp.display().to_string(),
+        source,
+    })?;
+    if let Err(source) = fs::rename(&tmp, &marker_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(MysqlError::Io {
+            path: marker_path.display().to_string(),
+            source,
+        });
+    }
+    Ok(())
 }

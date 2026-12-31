@@ -108,7 +108,7 @@ if ($NsisText -notmatch '"/oname=localdev-helper\.exe"') {
 if ($NsisText -notmatch 'INSTALLWEBVIEW2MODE\s+"downloadBootstrapper"') {
     throw "Generated installer.nsi missing downloadBootstrapper WebView2 configuration"
 }
-$ForbiddenPatterns = @('php\.exe', 'httpd\.exe', 'mysqld\.exe', '\.pdb"')
+$ForbiddenPatterns = @('httpd\.exe', '\.pdb"')
 foreach ($pat in $ForbiddenPatterns) {
     if ($NsisText -match "(?i)$pat") {
         throw "Forbidden runtime or debug artifact pattern '$pat' matched inside installer.nsi"
@@ -130,13 +130,13 @@ foreach ($entry in $ManifestJson.items) {
         throw "Bundled runtime SHA-256 mismatch for $($entry.filename): expected $($entry.sha256), got $actual"
     }
 }
-Write-Host "[verify-release] Bundled core runtimes verified (PHP + Composer + CA bundle SHA-256 OK)."
+Write-Host "[verify-release] Bundled runtimes verified (PHP + Composer + CA bundle + MySQL 8.4 LTS + phpMyAdmin SHA-256 OK)."
 $UnexpectedSidecars = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "src-tauri\binaries") -File |
     Where-Object { $_.Name -ne "localdev-helper-x86_64-pc-windows-msvc.exe" })
 if ($UnexpectedSidecars.Count -gt 0) {
     throw "Unexpected file(s) in src-tauri/binaries/: $($UnexpectedSidecars.Name -join ', ')"
 }
-Write-Host "[verify-release] NSIS bundle boundary check OK (no MySQL/Apache/PDBs)."
+Write-Host "[verify-release] NSIS bundle boundary check OK (no Apache Lounge/PDBs)."
 
 # 8. Collect checksums, Authenticode status, and emit SHA256SUMS.txt + release-metadata.json
 $GitSha = (& git -C $RepoRoot rev-parse HEAD).Trim()

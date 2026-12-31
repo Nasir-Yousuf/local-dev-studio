@@ -49,6 +49,15 @@ pub fn settings_update(
     let root_id = uuid::Uuid::new_v4().to_string();
     write_data_root_marker(paths.data_root(), env!("CARGO_PKG_VERSION"), &root_id)
         .map_err(ApiError::from)?;
+    let mut settings = settings;
+    if let Ok(prev) = db.get_settings() {
+        if settings.apache_port != prev.apache_port {
+            settings.apache_auto_port_from = None;
+        }
+        if settings.mysql_port != prev.mysql_port {
+            settings.mysql_auto_port_from = None;
+        }
+    }
     db.save_settings(&settings).map_err(ApiError::from)?;
     tracing::info!(
         apache_port = settings.apache_port,
@@ -100,38 +109,52 @@ pub fn system_open_data_root(
         })
 }
 
-/// Opens `<DataRoot>\projects` directly in Windows File Explorer (Laragon "Root" button).
+/// Opens the selected active project folder (when `project_id` is supplied and valid) or
+/// `<DataRoot>\projects` directly in Windows File Explorer (Laragon "Root" button).
 #[tauri::command]
 pub fn system_open_projects_root(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    project_id: Option<String>,
 ) -> Result<(), ApiError> {
-    let paths = {
+    let (paths, db_path) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (_, paths) = current_paths(&db)?;
-        paths
+        (paths.clone(), paths.metadata_db_path())
     };
-    let projects_dir = paths.default_projects_dir();
-    let target = if projects_dir.is_dir() {
-        projects_dir
-    } else if paths.data_root().is_dir() {
-        let _ = std::fs::create_dir_all(&projects_dir);
+    let selected_dir = project_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|pid| {
+            let db = MetadataDb::open(&db_path).ok()?;
+            crate::projects_ipc::resolve_validated_project_folder(&db, pid).ok()
+        })
+        .filter(|p| p.is_dir());
+    let target = if let Some(proj_dir) = selected_dir {
+        proj_dir
+    } else {
+        let projects_dir = paths.default_projects_dir();
         if projects_dir.is_dir() {
             projects_dir
+        } else if paths.data_root().is_dir() {
+            let _ = std::fs::create_dir_all(&projects_dir);
+            if projects_dir.is_dir() {
+                projects_dir
+            } else {
+                paths.data_root().to_path_buf()
+            }
         } else {
-            paths.data_root().to_path_buf()
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                format!(
+                    "Projects folder does not exist: {}",
+                    clean_display_path(projects_dir.display().to_string())
+                ),
+            ));
         }
-    } else {
-        return Err(ApiError::new(
-            ErrorCode::NotFound,
-            format!(
-                "Projects folder does not exist: {}",
-                clean_display_path(projects_dir.display().to_string())
-            ),
-        ));
     };
     app.opener()
         .open_path(
@@ -451,13 +474,16 @@ pub async fn stack_get_status(state: State<'_, AppState>) -> Result<StackStatus,
     .await
     .unwrap_or(None);
 
-    Ok(build_stack_status(
+    let mut status = build_stack_status(
         &state.process_manager,
         mysql_pair,
         Some(settings.apache_port),
         Vec::new(),
     )
-    .await)
+    .await;
+    status.mysql_auto_port_from = settings.mysql_auto_port_from;
+    status.apache_auto_port_from = settings.apache_auto_port_from;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -499,7 +525,33 @@ pub async fn stack_start_all(
     let db_p = db_path.clone();
     let (mysql_target, apache_target) = tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_p).map_err(ApiError::from)?;
-        Ok::<_, ApiError>(resolve_stack_targets(&paths_c, &db))
+        let (mut mysql_t, mut apache_t) = resolve_stack_targets(&paths_c, &db);
+        if let Some((ref id, _, _, _, _, _)) = mysql_t
+            && let Ok((row, info, _)) =
+                crate::commands::mysql::ensure_mysql_port_conflict_free(&paths_c, &db, id)
+        {
+            mysql_t = Some((
+                row.id,
+                info,
+                PathBuf::from(row.data_dir),
+                row.bind_address,
+                row.port,
+                db.get_settings()
+                    .map(|s| s.graceful_mysql_timeout_secs)
+                    .unwrap_or(60),
+            ));
+        }
+        if let Some((ref info, _, _)) = apache_t
+            && let Ok((updated_settings, _)) =
+                crate::commands::apache::ensure_apache_port_conflict_free(&paths_c, &db, info)
+        {
+            apache_t = Some((
+                info.clone(),
+                updated_settings.bind_address,
+                updated_settings.apache_port,
+            ));
+        }
+        Ok::<_, ApiError>((mysql_t, apache_t))
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;

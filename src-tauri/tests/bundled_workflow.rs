@@ -67,26 +67,127 @@ async fn real_bundled_php_composer_ca_sqlite_and_loopback_http_workflow() {
     paths.ensure_layout().unwrap();
     let db = MetadataDb::open(&paths.metadata_db_path()).unwrap();
 
-    // 1. Auto-provision real bundled CA bundle, PHP 8.4.29 NTS x64, and Composer 2.11.4.
-    let rep1 = provision_bundled_runtimes_from_dir(&bundle, &paths, &db, wire_ca_cb);
+    // 1. Auto-provision real bundled CA bundle, PHP 8.4.29 NTS x64, Composer 2.11.4, and
+    //    phpMyAdmin 5.2.3 (when staged). We build a filtered temp bundle excluding `mysql` for the
+    //    auto-init call so tests never overwrite a developer's real Windows Credential Manager entry
+    //    (`LocalDevStudio/mysql/default/root`), then verify the staged MySQL archive separately below.
+    let raw_manifest = std::fs::read_to_string(bundle.join("bundle-manifest.json")).unwrap();
+    let parsed_manifest: serde_json::Value =
+        serde_json::from_str(raw_manifest.trim_start_matches('\u{feff}')).unwrap();
+    let all_items = parsed_manifest["items"].as_array().unwrap();
+    let non_mysql_items: Vec<serde_json::Value> = all_items
+        .iter()
+        .filter(|it| it["kind"].as_str() != Some("mysql"))
+        .cloned()
+        .collect();
+    let expected_non_mysql = non_mysql_items.len();
+    let mysql_item = all_items
+        .iter()
+        .find(|it| it["kind"].as_str() == Some("mysql"))
+        .cloned();
+
+    let safe_bundle = tmp.path().join("safe-bundle");
+    std::fs::create_dir_all(&safe_bundle).unwrap();
+    for it in &non_mysql_items {
+        let fname = it["filename"].as_str().unwrap();
+        let src = bundle.join(fname);
+        if src.is_file() {
+            std::fs::hard_link(&src, safe_bundle.join(fname))
+                .or_else(|_| std::fs::copy(&src, safe_bundle.join(fname)).map(|_| ()))
+                .unwrap();
+        }
+    }
+    std::fs::write(
+        safe_bundle.join("bundle-manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": 1,
+            "items": non_mysql_items,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let rep1 = provision_bundled_runtimes_from_dir(&safe_bundle, &paths, &db, wire_ca_cb);
     assert!(rep1.manifest_found, "manifest must be found");
     assert!(rep1.errors.is_empty(), "errors={:?}", rep1.errors);
     assert_eq!(
         rep1.provisioned.len(),
-        3,
+        expected_non_mysql,
         "provisioned={:?}",
         rep1.provisioned
     );
 
-    // 2. Second run must be strictly idempotent (skip all 3, zero errors, never overwrite).
-    let rep2 = provision_bundled_runtimes_from_dir(&bundle, &paths, &db, wire_ca_cb);
+    // 2. Second run must be strictly idempotent (skip all items, zero errors, never overwrite).
+    let rep2 = provision_bundled_runtimes_from_dir(&safe_bundle, &paths, &db, wire_ca_cb);
     assert!(rep2.errors.is_empty(), "errors={:?}", rep2.errors);
     assert!(
         rep2.provisioned.is_empty(),
         "provisioned={:?}",
         rep2.provisioned
     );
-    assert_eq!(rep2.skipped.len(), 3, "skipped={:?}", rep2.skipped);
+    assert_eq!(
+        rep2.skipped.len(),
+        expected_non_mysql,
+        "skipped={:?}",
+        rep2.skipped
+    );
+
+    // 2b. Verify phpMyAdmin (if staged) unpacked cleanly with loopback-only cookie-auth config.
+    if non_mysql_items
+        .iter()
+        .any(|it| it["kind"].as_str() == Some("phpmyadmin"))
+    {
+        let pma_dir = localdev_studio_lib::phpmyadmin::find_phpmyadmin_web_dir(&paths)
+            .expect("phpMyAdmin web dir must exist");
+        let cfg = std::fs::read_to_string(pma_dir.join("config.inc.php"))
+            .expect("phpMyAdmin config.inc.php must exist");
+        assert!(cfg.contains("'cookie'"));
+        assert!(cfg.contains("'127.0.0.1'"));
+    }
+
+    // 2c. Verify staged MySQL 8.4 LTS ZIP (if present) extracts cleanly through
+    //     ExtractionLimits::for_mysql() + single-wrapper unwrapping and probes as real MySQL LTS.
+    if let Some(m) = mysql_item {
+        let fname = m["filename"].as_str().unwrap();
+        let archive = bundle.join(fname);
+        if archive.is_file() {
+            let req = localdev_runtime::ImportRuntimeRequest {
+                id: m["id"].as_str().unwrap().to_string(),
+                kind: localdev_runtime::RuntimeKind::Mysql,
+                version: m["version"].as_str().unwrap().to_string(),
+                arch: localdev_runtime::RuntimeArch::X64,
+                archive_path: archive.display().to_string(),
+                signature_path: None,
+                checksum_algorithm: localdev_runtime::ChecksumAlgorithm::Sha256,
+                expected_checksum: Some(m["sha256"].as_str().unwrap().to_string()),
+                allow_unverified: false,
+                required_relative_files: vec![],
+                notes: None,
+                source: localdev_runtime::DistributionSource::OfficialGuide,
+            };
+            let meta = localdev_runtime::import_runtime_archive(
+                &paths,
+                &db,
+                &req,
+                &localdev_runtime::ExtractionLimits::for_mysql(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .expect("real MySQL 8.4 LTS archive must extract and verify cleanly");
+            assert!(
+                Path::new(&meta.install_dir)
+                    .join("bin")
+                    .join("mysqld.exe")
+                    .is_file(),
+                "unwrapped bin/mysqld.exe must exist under {}",
+                meta.install_dir
+            );
+            let probed = localdev_mysql::discover_managed_mysql_installations(&paths, &db)
+                .expect("discover managed MySQL");
+            assert_eq!(probed.len(), 1);
+            assert!(probed[0].info.version.is_lts);
+            assert!(probed[0].validation.is_valid, "{:?}", probed[0].validation);
+        }
+    }
 
     let settings = db.get_settings().unwrap();
     let php_id = settings

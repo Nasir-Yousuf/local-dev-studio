@@ -59,9 +59,19 @@ export function MailCatcherPanel() {
   return (
     <section className="ld-card space-y-3 p-4 text-xs">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ld-border)] pb-2.5">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Mail className="h-4 w-4 text-sky-500" />
-          <span className="font-semibold text-[13px]">Local Mail Catcher (SMTP 127.0.0.1:{status?.port ?? 1025})</span>
+          <span className="font-semibold text-[13px]">
+            Local Mail Catcher (SMTP 127.0.0.1:{status?.port ?? 1025})
+          </span>
+          {status?.auto_shifted_from && status.auto_shifted_from !== status.port && (
+            <span
+              className="text-[11px] font-normal text-[var(--ld-text-secondary)]"
+              title={`Port ${status.auto_shifted_from} is used by another app, so LocalDev Studio chose ${status.port} automatically.`}
+            >
+              (auto)
+            </span>
+          )}
           <span className={running ? "ld-pill-ready" : "ld-pill-muted"}>
             {running ? "Listening" : "Stopped"}
           </span>
@@ -102,7 +112,7 @@ export function MailCatcherPanel() {
               }}
               className="ld-btn-primary"
             >
-              <Play className="h-3 w-3" /> Start (:1025)
+              <Play className="h-3 w-3" /> Start
             </button>
           )}
           <button

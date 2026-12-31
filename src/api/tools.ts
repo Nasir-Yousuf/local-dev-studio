@@ -15,6 +15,7 @@ export interface MailCatcherStatus {
   running: boolean;
   bind_address: string;
   port: number;
+  auto_shifted_from?: number | null;
   message_count: number;
   max_messages: number;
   env_snippet: string;

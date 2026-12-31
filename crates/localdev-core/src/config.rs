@@ -51,6 +51,10 @@ pub struct AppSettings {
     pub active_mysql_instance_id: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub apache_auto_port_from: Option<u16>,
+    #[serde(default)]
+    pub mysql_auto_port_from: Option<u16>,
 }
 
 impl Default for AppSettings {
@@ -73,6 +77,8 @@ impl Default for AppSettings {
             default_mysql_runtime_id: None,
             active_mysql_instance_id: None,
             onboarding_completed: false,
+            apache_auto_port_from: None,
+            mysql_auto_port_from: None,
         }
     }
 }
