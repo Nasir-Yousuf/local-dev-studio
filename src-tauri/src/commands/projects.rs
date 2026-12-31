@@ -1108,6 +1108,109 @@ pub async fn project_run_php_info(
 }
 
 #[tauri::command]
+pub async fn project_terminal_artisan(
+    state: State<'_, AppState>,
+    project_id: String,
+    args: Vec<String>,
+) -> Result<ArtisanExecutionResult, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            state.redactor.clone(),
+        )
+    };
+    let (php_exe, php_ini, project_root) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let row = db
+            .get_project(&project_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{project_id}' not found."),
+                )
+            })?;
+        let php_id = row.php_runtime_id.as_deref().ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::PrerequisiteMissing,
+                "Assign a managed PHP runtime to this project first.",
+            )
+        })?;
+        let php = localdev_php::resolve_and_verify_cli_php(&paths, &db, php_id)
+            .map_err(ApiError::from)?;
+        Ok::<_, ApiError>((
+            PathBuf::from(php.php_exe),
+            php.php_ini.map(PathBuf::from),
+            PathBuf::from(row.root_path),
+        ))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    crate::terminal_ipc::run_project_terminal_artisan(
+        &php_exe,
+        php_ini.as_deref(),
+        &project_root,
+        &args,
+        &redactor,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn project_terminal_composer(
+    state: State<'_, AppState>,
+    project_id: String,
+    args: Vec<String>,
+) -> Result<ArtisanExecutionResult, ApiError> {
+    let (paths, db_path, redactor) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        (
+            paths.clone(),
+            paths.metadata_db_path(),
+            state.redactor.clone(),
+        )
+    };
+    let (ctx, cfg, project_root) = tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let row = db
+            .get_project(&project_id)
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Project '{project_id}' not found."),
+                )
+            })?;
+        let ctx = localdev_composer::build_execution_context(
+            &paths,
+            &db,
+            row.php_runtime_id.as_deref(),
+            row.composer_runtime_id.as_deref(),
+        )
+        .map_err(ApiError::from)?;
+        let cfg =
+            localdev_composer::read_managed_composer_config(&paths).map_err(ApiError::from)?;
+        Ok::<_, ApiError>((ctx, cfg, PathBuf::from(row.root_path)))
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+
+    crate::terminal_ipc::run_project_terminal_composer(&ctx, &cfg, &project_root, &args, &redactor)
+        .await
+}
+
+#[tauri::command]
 pub async fn project_get_server_logs(
     state: State<'_, AppState>,
     project_id: String,

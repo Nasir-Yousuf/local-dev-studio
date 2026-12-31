@@ -10,6 +10,11 @@ interface SettingsViewProps {
   draftSettings: AppSettings | null;
   onChangeDraft: (next: AppSettings) => void;
   onSaveSettings: (e: React.FormEvent) => void;
+  bridgeAvailable?: boolean;
+  checkingUpdates?: boolean;
+  onCheckUpdates?: () => void;
+  showTechnicalDetails?: boolean;
+  onChangeShowTechnicalDetails?: (next: boolean) => void;
 }
 
 export function SettingsView({
@@ -20,6 +25,11 @@ export function SettingsView({
   draftSettings,
   onChangeDraft,
   onSaveSettings,
+  bridgeAvailable = false,
+  checkingUpdates = false,
+  onCheckUpdates,
+  showTechnicalDetails = false,
+  onChangeShowTechnicalDetails,
 }: SettingsViewProps) {
   return (
     <div className="space-y-4">
@@ -209,6 +219,57 @@ export function SettingsView({
             </button>
           </div>
         </form>
+      )}
+
+      {onChangeShowTechnicalDetails && (
+        <div className="glass-card max-w-xl rounded-2xl p-5 text-xs">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                Show Technical Details
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Off by default (Simple Mode). Enable to reveal binary paths, PIDs, SHA-256 digests,
+                and developer source-build checks.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={showTechnicalDetails}
+              aria-label="Show Technical Details"
+              onClick={() => onChangeShowTechnicalDetails(!showTechnicalDetails)}
+              className={`ld-switch ${showTechnicalDetails ? "ld-switch-on" : "ld-switch-off"}`}
+            >
+              <span
+                className={`ld-switch-thumb ${showTechnicalDetails ? "translate-x-[18px]" : "translate-x-0"}`}
+              />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {onCheckUpdates && (
+        <div className="glass-card max-w-xl rounded-2xl p-5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                Runtime Updates
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Check official vendor feeds for newer patch releases (read-only; never auto-installs).
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={!bridgeAvailable || checkingUpdates}
+              onClick={onCheckUpdates}
+              className="ld-btn"
+            >
+              {checkingUpdates ? "Checking…" : "Check Updates"}
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

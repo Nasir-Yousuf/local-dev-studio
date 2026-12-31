@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { CornerDownLeft, ExternalLink, Terminal, Trash2 } from "lucide-react";
-import { getProjectServerLogs, runProjectPhpInfo } from "../../api/projects";
+import {
+  getProjectServerLogs,
+  runProjectPhpInfo,
+  runProjectTerminalArtisan,
+  runProjectTerminalComposer,
+} from "../../api/projects";
 import { hasTauriBridge } from "../../api/client";
 import type { ArtisanAction } from "../../types/projects";
 
@@ -94,7 +99,9 @@ export function ProjectTerminalPanel({
           { id: "p-9", text: "No scheduled commands are ready to run.", tone: "muted" },
         ],
   );
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const lastSeqRef = useRef<number>(0);
 
   function append(lines: TerminalEntry[]) {
@@ -103,6 +110,7 @@ export function ProjectTerminalPanel({
 
   useEffect(() => {
     lastSeqRef.current = 0;
+    stickToBottomRef.current = true;
   }, [projectId]);
 
   // Poll live redacted `artisan serve` stdout/stderr using monotonic sequence cursors so
@@ -144,12 +152,16 @@ export function ProjectTerminalPanel({
   }, [bridgeAvailable, projectId, serverRunning]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView?.({ behavior: "smooth" });
+    if (!stickToBottomRef.current) return;
+    const box = scrollBoxRef.current;
+    if (!box) return;
+    box.scrollTop = box.scrollHeight;
   }, [entries.length]);
 
   async function executeCommand(rawCmd: string) {
     const cmd = rawCmd.trim();
     if (!cmd) return;
+    stickToBottomRef.current = true;
     setHistory((prev) => [cmd, ...prev.filter((h) => h !== cmd)].slice(0, 30));
     setHistIdx(null);
     setInput("");
@@ -171,7 +183,7 @@ export function ProjectTerminalPanel({
         },
         {
           id: `h-${Date.now()}-2`,
-          text: "  php artisan <about|route:list|migrate:status|migrate|config:clear|cache:clear|route:clear|view:clear|optimize:clear|schedule:run|key:generate|db:seed>",
+          text: "  php artisan <subcommand> [args] | composer <subcommand> [args]",
           tone: "info",
         },
         {
@@ -181,7 +193,7 @@ export function ProjectTerminalPanel({
         },
         {
           id: `h-${Date.now()}-4`,
-          text: "Need arbitrary shell commands? Click 'External PowerShell' on the right.",
+          text: "Need git, npm, or interactive prompts? Click 'External PowerShell' on the right.",
           tone: "muted",
         },
       ]);
@@ -231,7 +243,8 @@ export function ProjectTerminalPanel({
     }
 
     if (lower.startsWith("php artisan ")) {
-      const sub = lower.replace("php artisan ", "").trim();
+      const restArgs = cmd.slice("php artisan ".length).trim().split(/\s+/).filter(Boolean);
+      const sub = restArgs.join(" ").toLowerCase();
       const safe = SAFE_ARTISAN_MAP[sub];
       if (safe) {
         if (!bridgeAvailable) {
@@ -250,7 +263,7 @@ export function ProjectTerminalPanel({
           append([
             {
               id: `pa-ok-${Date.now()}`,
-              text: `Completed php artisan ${sub}. View full output above or in the Artisan tab.`,
+              text: `Completed php artisan ${sub}. View full output above or in Logs & Runtime.`,
               tone: "ok",
             },
           ]);
@@ -272,6 +285,103 @@ export function ProjectTerminalPanel({
             tone: "warn",
           },
         ]);
+        return;
+      }
+
+      if (restArgs.length > 0) {
+        if (!bridgeAvailable) {
+          append([
+            {
+              id: `pa-prev-${Date.now()}`,
+              text: `[preview] Dispatched php artisan ${restArgs.join(" ")} (desktop app required for live execution).`,
+              tone: "ok",
+            },
+          ]);
+          return;
+        }
+        setBusy(true);
+        try {
+          const res = await runProjectTerminalArtisan(projectId, restArgs);
+          append([
+            ...res.stdout_lines.map((l, i) => ({
+              id: `tao-${Date.now()}-${i}`,
+              text: l,
+              tone: "info" as const,
+            })),
+            ...res.stderr_lines.map((l, i) => ({
+              id: `tae-${Date.now()}-${i}`,
+              text: l,
+              tone: "error" as const,
+            })),
+          ]);
+          if (res.stdout_lines.length === 0 && res.stderr_lines.length === 0) {
+            append([
+              {
+                id: `ta-done-${Date.now()}`,
+                text: `Exited with code ${res.exit_code ?? "?"} (${res.duration_ms}ms).`,
+                tone: res.succeeded ? "ok" : "error",
+              },
+            ]);
+          }
+        } catch (e) {
+          const msg =
+            typeof e === "object" && e !== null && "message" in e
+              ? String((e as { message: unknown }).message)
+              : String(e);
+          append([{ id: `ta-err-${Date.now()}`, text: msg, tone: "error" }]);
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
+    }
+
+    if (lower.startsWith("composer ")) {
+      const restArgs = cmd.slice("composer ".length).trim().split(/\s+/).filter(Boolean);
+      if (restArgs.length > 0) {
+        if (!bridgeAvailable) {
+          append([
+            {
+              id: `cmp-prev-${Date.now()}`,
+              text: `[preview] Dispatched composer ${restArgs.join(" ")} (desktop app required for live execution).`,
+              tone: "ok",
+            },
+          ]);
+          return;
+        }
+        setBusy(true);
+        try {
+          const res = await runProjectTerminalComposer(projectId, restArgs);
+          append([
+            ...res.stdout_lines.map((l, i) => ({
+              id: `tco-${Date.now()}-${i}`,
+              text: l,
+              tone: "info" as const,
+            })),
+            ...res.stderr_lines.map((l, i) => ({
+              id: `tce-${Date.now()}-${i}`,
+              text: l,
+              tone: "error" as const,
+            })),
+          ]);
+          if (res.stdout_lines.length === 0 && res.stderr_lines.length === 0) {
+            append([
+              {
+                id: `tc-done-${Date.now()}`,
+                text: `Exited with code ${res.exit_code ?? "?"} (${res.duration_ms}ms).`,
+                tone: res.succeeded ? "ok" : "error",
+              },
+            ]);
+          }
+        } catch (e) {
+          const msg =
+            typeof e === "object" && e !== null && "message" in e
+              ? String((e as { message: unknown }).message)
+              : String(e);
+          append([{ id: `tc-err-${Date.now()}`, text: msg, tone: "error" }]);
+        } finally {
+          setBusy(false);
+        }
         return;
       }
     }
@@ -310,9 +420,22 @@ export function ProjectTerminalPanel({
         </div>
       </div>
 
-      {/* Dark Console Surface */}
-      <div className="ld-terminal overflow-hidden">
+      {/* Dark Console Surface — clicking anywhere inside focuses the command input */}
+      <div
+        className="ld-terminal cursor-text overflow-hidden"
+        onClick={(e) => {
+          const target = e.target as HTMLElement;
+          if (target.closest("button, a, input, label, select, textarea")) return;
+          if (window.getSelection()?.toString()) return;
+          inputRef.current?.focus();
+        }}
+      >
         <div
+          ref={scrollBoxRef}
+          onScroll={(e) => {
+            const box = e.currentTarget;
+            stickToBottomRef.current = box.scrollHeight - box.scrollTop - box.clientHeight <= 40;
+          }}
           className={`${compact ? "max-h-44 min-h-[140px]" : "max-h-60 min-h-[180px]"} overflow-y-auto p-3 text-[11.5px] leading-[1.6]`}
         >
           {entries.length === 0 ? (
@@ -339,7 +462,6 @@ export function ProjectTerminalPanel({
               </div>
             ))
           )}
-          <div ref={endRef} />
         </div>
 
         {/* Inline confirmation banner for mutating commands */}
@@ -396,6 +518,7 @@ export function ProjectTerminalPanel({
         >
           <span className="select-none text-zinc-500">$</span>
           <input
+            ref={inputRef}
             type="text"
             aria-label="Terminal command input"
             disabled={busy}
@@ -419,8 +542,8 @@ export function ProjectTerminalPanel({
                 }
               }
             }}
-            placeholder="php artisan about  (or type help)"
-            className="min-w-0 flex-1 border-none bg-transparent font-mono text-[11.5px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:ring-0"
+            placeholder="php artisan about  |  composer show  (or help)"
+            className="min-w-0 flex-1 border-0 bg-transparent font-mono text-[11.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:ring-0"
           />
           <button
             type="submit"

@@ -85,9 +85,16 @@ pub fn resolve_and_verify_cli_php(
         managed_ini_str.clone(),
     )?;
 
-    // Explicit `--version` execution verification as required.
-    let output = Command::new(&php_exe)
+    // Explicit `--version` execution verification with isolated ini loading.
+    let mut ver_cmd = Command::new(&php_exe);
+    ver_cmd.arg("-n");
+    if let Some(ref ini) = managed_ini_str {
+        ver_cmd.arg("-c").arg(ini);
+    }
+    let output = ver_cmd
         .arg("--version")
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

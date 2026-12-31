@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub const DEV_SERVER_PORT_START: u16 = 8000;
 pub const DEV_SERVER_PORT_END: u16 = 8099;
 pub const DEV_SERVER_BIND_HOST: &str = "127.0.0.1";
+pub const DEV_SERVER_ID_PREFIX: &str = "laravel-serve-";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectServerStatus {
@@ -60,7 +61,21 @@ impl DevServerRegistry {
 }
 
 pub fn dev_server_process_id(project_id: &str) -> String {
-    format!("laravel-serve:{project_id}")
+    let sanitized: String = project_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        format!("{DEV_SERVER_ID_PREFIX}project")
+    } else {
+        format!("{DEV_SERVER_ID_PREFIX}{sanitized}")
+    }
 }
 
 /// Finds a free loopback TCP port strictly on `127.0.0.1` in `8000..=8099` (falling back to OS
@@ -193,6 +208,7 @@ pub async fn start_project_dev_server(
             )
         })?;
         let _ = crate::bundled::ensure_default_laravel_extensions(&paths_c, &db, php_id);
+        let _ = crate::commands::runtime::try_wire_ca_into_php(&paths_c, &db, php_id);
         let php = resolve_and_verify_cli_php(&paths_c, &db, php_id).map_err(ApiError::from)?;
         Ok::<_, ApiError>((row, php))
     })
@@ -222,8 +238,12 @@ pub async fn start_project_dev_server(
         ));
     }
 
-    let port = find_free_loopback_port(&[])?;
+    let avoid: Vec<u16> = registry.snapshot_ports().into_values().collect();
+    let port = find_free_loopback_port(&avoid)?;
     let mut args = Vec::new();
+    // Always pass `-n` before `-c <ini>` so Windows registry, C:\Windows\php.ini,
+    // and PHP_INI_SCAN_DIR are never loaded.
+    args.push("-n".into());
     if let Some(ref ini) = php_ini
         && ini.is_file()
     {
@@ -317,7 +337,7 @@ pub async fn list_all_project_dev_servers(
     let summaries = manager.list_summaries().await;
     let mut out = Vec::new();
     for s in summaries {
-        if let Some(pid_key) = s.id.strip_prefix("laravel-serve:") {
+        if let Some(pid_key) = s.id.strip_prefix(DEV_SERVER_ID_PREFIX) {
             out.push(summary_to_status(
                 pid_key,
                 &s,
@@ -401,5 +421,62 @@ mod tests {
         let p1 = find_free_loopback_port(&[]).unwrap();
         let p2 = find_free_loopback_port(&[p1]).unwrap();
         assert_ne!(p1, p2);
+
+        let registry = DevServerRegistry::default();
+        registry.set_port("proj-a", p1);
+        let avoid: Vec<u16> = registry.snapshot_ports().into_values().collect();
+        let p3 = find_free_loopback_port(&avoid).unwrap();
+        assert_ne!(p3, p1);
+        registry.set_port("proj-b", p3);
+        assert_ne!(registry.get_port("proj-a"), registry.get_port("proj-b"));
+    }
+
+    #[test]
+    fn dev_server_process_id_is_valid_and_sanitizes_disallowed_chars() {
+        let exe = std::env::current_exe().unwrap();
+        for raw_id in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "starter_blog",
+            "proj:1/foo bar",
+            "café@2026",
+            "",
+        ] {
+            let proc_id = dev_server_process_id(raw_id);
+            assert!(proc_id.starts_with(DEV_SERVER_ID_PREFIX));
+            assert!(!proc_id.contains(':'));
+            assert!(
+                proc_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "invalid chars in {proc_id}"
+            );
+            let spec = ProcessSpec::new(proc_id, "Laravel Dev Server (Test)", exe.clone());
+            assert!(spec.validate().is_ok(), "failed validate for raw={raw_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dev_server_process_id_registers_in_process_manager() {
+        let exe = std::env::current_exe().unwrap();
+        let project_id = "demo-proj-123";
+        let proc_id = dev_server_process_id(project_id);
+        let spec = ProcessSpec::new(proc_id, "Laravel Dev Server (Demo)", exe);
+        spec.validate().unwrap();
+
+        let manager = ProcessManager::new(localdev_core::SecretRedactor::new());
+        let registry = DevServerRegistry::default();
+        registry.set_port(project_id, 8012);
+        manager
+            .register(
+                spec,
+                Some(HealthCheckConfig::tcp_port(DEV_SERVER_BIND_HOST, 8012)),
+            )
+            .await
+            .unwrap();
+
+        let listed = list_all_project_dev_servers(&manager, &registry).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].project_id, project_id);
+        assert_eq!(listed[0].port, Some(8012));
     }
 }

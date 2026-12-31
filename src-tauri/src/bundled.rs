@@ -99,11 +99,18 @@ pub fn ensure_default_laravel_extensions(
         .map(str::to_string)
         .unwrap_or_else(|| ext_dir.display().to_string());
     let mut directives = std::collections::BTreeMap::new();
+    // Inspect the actual active `extension_dir` directive inside `php.ini` — never rely on
+    // `php.extension_dir` alone because `probe_php_binary` falls back to `install_dir\ext`.
+    let active_ini_directives = localdev_php::parse_ini_directives(&ini_raw, &["extension_dir"]);
     let needs_ext_dir = ext_dir.is_dir()
-        && php
-            .extension_dir
-            .as_deref()
-            .map(|cur| !cur.trim_matches('"').eq_ignore_ascii_case(&ext_dir_str))
+        && active_ini_directives
+            .get("extension_dir")
+            .map(|cur| {
+                !cur.trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .eq_ignore_ascii_case(&ext_dir_str)
+            })
             .unwrap_or(true);
     if needs_ext_dir {
         directives.insert("extension_dir".into(), format!("\"{ext_dir_str}\""));

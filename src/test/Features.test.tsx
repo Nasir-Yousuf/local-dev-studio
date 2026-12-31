@@ -1,15 +1,196 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import { CommandPalette } from "../components/CommandPalette";
+import { EditorPickerButton } from "../components/EditorPickerButton";
 import { ErrorExplainerButton } from "../components/ErrorExplainerButton";
-import { HomeDashboard } from "../features/home/HomeDashboard";
+import { DoctorView } from "../features/doctor/DoctorView";
+import { HomeDashboard, formatActivityLine } from "../features/home/HomeDashboard";
+import { formatError, stripVerbatimPath } from "../utils/format";
 import { LogsView } from "../features/logs/LogsView";
 import { OnboardingWizard } from "../features/onboarding/OnboardingWizard";
 import { ProjectHealthStrip } from "../features/projects/ProjectHealthStrip";
 import { ProjectTerminalPanel } from "../features/projects/ProjectTerminalPanel";
 import { PhpManagerSection } from "../features/runtimes/PhpManagerSection";
-import type { OnboardingStatus, PhpOverview } from "../types/ipc";
+import type {
+  ApacheInstallation,
+  ApacheOverview,
+  MysqlInstallation,
+  MysqlInstanceSummary,
+  MysqlOverview,
+  OnboardingStatus,
+  PhpOverview,
+} from "../types/ipc";
 import type { ProjectSummaryView } from "../types/projects";
+
+function makeApacheInstall(isManaged: boolean): ApacheInstallation {
+  return {
+    id: isManaged ? "apache-2.4.62" : "external-xampp-apache",
+    state: isManaged ? "Running" : "DetectedExternal",
+    info: {
+      server_root: isManaged ? "C:\\LocalDev\\runtimes\\apache" : "C:\\xampp\\apache",
+      httpd_exe: isManaged ? "C:\\LocalDev\\runtimes\\apache\\bin\\httpd.exe" : "C:\\xampp\\apache\\bin\\httpd.exe",
+      version: "2.4.62",
+      major: 2,
+      minor: 4,
+      patch: 62,
+      arch: "x64",
+      distribution_label: "Apache Lounge",
+      vc_tag: "vs17",
+      mpm: "winnt",
+      module_magic_number: null,
+      apr_info: null,
+      banner: "Apache/2.4.62",
+      conf_dir_exists: true,
+      mime_types_exists: true,
+      missing_core_dlls: [],
+      modules_count: 10,
+      fcgid_module_path: null,
+      is_managed: isManaged,
+      runtime_id: isManaged ? "apache-2.4.62" : null,
+      source_label: isManaged ? "managed" : "xampp",
+    },
+    validation: {
+      is_valid: true,
+      is_x64: true,
+      is_2_4: true,
+      vc_runtime_ok: true,
+      core_dlls_ok: true,
+      mime_types_ok: true,
+      has_mod_fcgid: true,
+      warnings: [],
+      errors: [],
+    },
+    verification_status: "verified",
+  };
+}
+
+function makeApacheOverview(managed: ApacheInstallation[], external: ApacheInstallation[]): ApacheOverview {
+  return {
+    managed,
+    external,
+    status: {
+      state: managed.length > 0 ? "Running" : "NotInstalled",
+      active_runtime_id: managed[0]?.id ?? null,
+      version: managed[0]?.info.version ?? null,
+      httpd_exe: managed[0]?.info.httpd_exe ?? null,
+      server_root: managed[0]?.info.server_root ?? null,
+      config_path: "C:\\LocalDev\\config\\apache\\httpd.conf",
+      bind_address: "127.0.0.1",
+      port: 80,
+      document_root: "C:\\LocalDev\\www",
+      fastcgi_enabled: true,
+      selected_php_runtime_id: null,
+      selected_php_cgi: null,
+      pid: managed.length > 0 ? 1234 : null,
+      http_healthy: managed.length > 0,
+      last_health_message: null,
+      process: null,
+    },
+    config_settings: {
+      bind_address: "127.0.0.1",
+      port: 80,
+      server_name: "localhost",
+      document_root: "C:\\LocalDev\\www",
+      directory_index: "index.php index.html",
+      allow_override: "All",
+      enable_directory_listing: false,
+      fastcgi_enabled: true,
+      fcgid_module_path: null,
+      php_runtime_id: null,
+      fcgid_max_processes: 8,
+      fcgid_max_processes_per_class: 4,
+      fcgid_max_request_len: 134217728,
+      fcgid_io_timeout_secs: 60,
+      fcgid_connect_timeout_secs: 15,
+      fcgid_max_requests_per_process: 500,
+    },
+    fastcgi_report: null,
+  };
+}
+
+function makeMysqlInstall(isManaged: boolean): MysqlInstallation {
+  return {
+    id: isManaged ? "mysql-8.4.3" : "external-xampp-mariadb",
+    state: isManaged ? "Configured" : "DetectedExternal",
+    info: {
+      engine: isManaged ? "my_sql" : "maria_db_unsupported",
+      base_dir: isManaged ? "C:\\LocalDev\\runtimes\\mysql" : "C:\\xampp\\mysql",
+      mysqld_exe: isManaged ? "C:\\LocalDev\\runtimes\\mysql\\bin\\mysqld.exe" : "C:\\xampp\\mysql\\bin\\mysqld.exe",
+      mysql_exe: null,
+      mysqladmin_exe: null,
+      mysqldump_exe: null,
+      version: {
+        raw: isManaged ? "8.4.3" : "10.4.32",
+        major: isManaged ? 8 : 10,
+        minor: 4,
+        patch: isManaged ? 3 : 32,
+        series: isManaged ? "8.4" : "10.4",
+        is_lts: isManaged,
+      },
+      arch: "x64",
+      banner: isManaged ? "mysql 8.4.3" : "mariadb 10.4.32",
+      has_errmsg_sys: true,
+      is_managed: isManaged,
+      runtime_id: isManaged ? "mysql-8.4.3" : null,
+      source_label: isManaged ? "managed" : "xampp",
+      capabilities: {
+        engine: isManaged ? "my_sql" : "maria_db_unsupported",
+        supports_validate_config: isManaged,
+        uses_redo_log_capacity: isManaged,
+        has_mysqldump: true,
+        has_mysqladmin: true,
+        default_auth_plugin: "caching_sha2_password",
+      },
+    },
+    validation: {
+      is_valid: true,
+      is_supported_engine: isManaged,
+      is_x64: true,
+      is_supported_series: isManaged,
+      vc_runtime_ok: true,
+      has_required_tools: true,
+      has_errmsg_sys: true,
+      warnings: [],
+      errors: [],
+    },
+    verification_status: "verified",
+  };
+}
+
+function makeMysqlInstance(initialized: boolean): MysqlInstanceSummary {
+  return {
+    id: "mysql-1",
+    runtime_id: "mysql-8.4.3",
+    version: "8.4.3",
+    data_dir: "C:\\LocalDev\\data\\mysql\\mysql-1",
+    config_path: "C:\\LocalDev\\config\\mysql\\mysql-1.ini",
+    error_log_path: "C:\\LocalDev\\logs\\mysql-1.err",
+    bind_address: "127.0.0.1",
+    port: 3306,
+    initialized,
+    initialization_interrupted: false,
+    has_root_credential: true,
+    state: initialized ? "Stopped" : "Uninitialized",
+    pid: null,
+    db_healthy: false,
+    last_health_message: null,
+    process: null,
+  };
+}
+
+function makeMysqlOverview(
+  managed: MysqlInstallation[],
+  external: MysqlInstallation[],
+  instances: MysqlInstanceSummary[],
+): MysqlOverview {
+  return {
+    managed,
+    external,
+    instances,
+    active_runtime_id: managed[0]?.id ?? null,
+    active_instance_id: instances[0]?.id ?? null,
+  };
+}
 
 function makeProject(overrides: Partial<ProjectSummaryView> = {}): ProjectSummaryView {
   return {
@@ -49,8 +230,8 @@ describe("Batch 2–6 New Features & Regressions", () => {
         onboardingStatus={null}
         phpOverview={null}
         composerOverview={null}
-        mysqlOverview={null}
-        apacheOverview={null}
+        mysqlOverview={makeMysqlOverview([makeMysqlInstall(true)], [], [makeMysqlInstance(true)])}
+        apacheOverview={makeApacheOverview([makeApacheInstall(true)], [])}
         stackStatus={{
           mysql_instance_id: "mysql-1",
           mysql_port: 3306,
@@ -105,6 +286,179 @@ describe("Batch 2–6 New Features & Regressions", () => {
     for (const sw of switches) {
       expect(sw.parentElement?.closest('[role="button"]')).toBeNull();
       expect(sw.parentElement?.closest("button")).toBeNull();
+    }
+  });
+
+  it("HomeDashboard shows External (Read-only) and Setup Managed CTA when only external runtimes exist", () => {
+    const onOpenRuntimesTab = vi.fn();
+    const { container } = render(
+      <HomeDashboard
+        bridgeAvailable
+        doctor={null}
+        onboardingStatus={null}
+        phpOverview={null}
+        composerOverview={null}
+        mysqlOverview={makeMysqlOverview([], [makeMysqlInstall(false)], [])}
+        apacheOverview={makeApacheOverview([], [makeApacheInstall(false)])}
+        stackStatus={null}
+        logs={null}
+        projects={[]}
+        projectServers={{}}
+        busy={false}
+        onCreateProject={vi.fn()}
+        onOpenProjectDetail={vi.fn()}
+        onOpenProjectUrl={vi.fn()}
+        onOpenProjectTerminal={vi.fn()}
+        onStartProjectServer={vi.fn()}
+        onOpenRuntimesTab={onOpenRuntimesTab}
+        onOpenDatabases={vi.fn()}
+        onToggleApache={vi.fn()}
+        onToggleMysql={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelectorAll('button[role="switch"]').length).toBe(0);
+    expect(screen.getAllByText("External (Read-only)")).toHaveLength(2);
+    const setupButtons = screen.getAllByRole("button", { name: "Setup Managed →" });
+    expect(setupButtons).toHaveLength(2);
+    fireEvent.click(setupButtons[0]);
+    fireEvent.click(setupButtons[1]);
+    expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(1, "apache");
+    expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(2, "mysql");
+  });
+
+  it("HomeDashboard shows Not Installed / Not Initialized without disabled switches when unmanaged", () => {
+    const { container } = render(
+      <HomeDashboard
+        bridgeAvailable
+        doctor={null}
+        onboardingStatus={null}
+        phpOverview={null}
+        composerOverview={null}
+        mysqlOverview={makeMysqlOverview([makeMysqlInstall(true)], [], [makeMysqlInstance(false)])}
+        apacheOverview={makeApacheOverview([], [])}
+        stackStatus={null}
+        showTechnicalDetails
+        logs={{
+          file_path: "C:\\LocalDev\\logs\\localdev.jsonl",
+          lines: [
+            "",
+            '{"timestamp":"2026-12-31T04:41:47.123Z","level":"info","fields":{"message":"LocalDev Studio started"}}',
+            "Plain fallback activity line",
+          ],
+          truncated: false,
+        }}
+        projects={[]}
+        projectServers={{}}
+        busy={false}
+        onCreateProject={vi.fn()}
+        onOpenProjectDetail={vi.fn()}
+        onOpenProjectUrl={vi.fn()}
+        onOpenProjectTerminal={vi.fn()}
+        onStartProjectServer={vi.fn()}
+        onOpenRuntimesTab={vi.fn()}
+        onOpenDatabases={vi.fn()}
+        onToggleApache={vi.fn()}
+        onToggleMysql={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelectorAll('button[role="switch"]').length).toBe(0);
+    expect(screen.getByText("Not Initialized")).toBeInTheDocument();
+    expect(screen.getAllByText("Not Installed").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/^\[\d{2}:\d{2}:\d{2}\] INFO  LocalDev Studio started$/, { normalizer: (s) => s })).toBeInTheDocument();
+    expect(screen.getByText("Plain fallback activity line")).toBeInTheDocument();
+    expect(formatActivityLine("not json")).toBe("not json");
+    expect(
+      formatActivityLine(
+        '{"timestamp":"2026-12-31T10:15:09Z","level":"warn","fields":{"message":"Port busy"}}',
+      ),
+    ).toMatch(/^\[\d{2}:\d{2}:\d{2}\] WARN  Port busy$/);
+  });
+
+  it("EditorPickerButton supports 0-editor toast error, 1-click launch, and multi-editor dropdown", async () => {
+    const win = window as Window & {
+      __TAURI_INTERNALS__?: {
+        invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+      };
+    };
+    const orig = win.__TAURI_INTERNALS__;
+    try {
+      // Case 1: 0 editors detected -> clickable, shows clear error message
+      const invokeNone = vi.fn().mockImplementation(async (cmd: string) => {
+        if (cmd === "editor_list_installed") return [];
+        return undefined;
+      });
+      win.__TAURI_INTERNALS__ = { invoke: invokeNone };
+      const onError = vi.fn();
+      const { unmount } = render(<EditorPickerButton projectId="p1" compact onError={onError} />);
+      const btn = screen.getByRole("button", { name: "IDE" });
+      expect(btn).not.toBeDisabled();
+      fireEvent.click(btn);
+      await waitFor(() => {
+        expect(onError).toHaveBeenCalledWith(expect.stringMatching(/No supported code editor detected/i));
+      });
+      unmount();
+
+      // Case 2: 1 editor detected -> 1-click direct launch
+      const invokeOne = vi.fn().mockImplementation(async (cmd: string) => {
+        if (cmd === "editor_list_installed") {
+          return [{ id: "vscode", name: "Visual Studio Code", executable_path: "C:\\Code.exe" }];
+        }
+        if (cmd === "project_open_in_editor") return undefined;
+        return undefined;
+      });
+      win.__TAURI_INTERNALS__ = { invoke: invokeOne };
+      const onOpened = vi.fn();
+      const r2 = render(<EditorPickerButton projectId="p2" compact onOpened={onOpened} />);
+      await waitFor(() => {
+        expect(screen.getByTitle("Open in Visual Studio Code")).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByTitle("Open in Visual Studio Code"));
+      await waitFor(() => {
+        expect(invokeOne).toHaveBeenCalledWith(
+          "project_open_in_editor",
+          {
+            projectId: "p2",
+            editorId: "vscode",
+          },
+          undefined,
+        );
+        expect(onOpened).toHaveBeenCalledWith("Visual Studio Code");
+      });
+      r2.unmount();
+
+      // Case 3: multiple editors -> dropdown + Escape closes + structured ApiError formatted cleanly
+      const invokeMany = vi.fn().mockImplementation(async (cmd: string) => {
+        if (cmd === "editor_list_installed") {
+          return [
+            { id: "vscode", name: "Visual Studio Code", executable_path: "C:\\Code.exe" },
+            { id: "cursor", name: "Cursor", executable_path: "C:\\Cursor.exe" },
+          ];
+        }
+        if (cmd === "project_open_in_editor") {
+          throw { code: "IO_ERROR", message: "Editor failed to start.", remediation: "Reinstall VS Code." };
+        }
+        return undefined;
+      });
+      win.__TAURI_INTERNALS__ = { invoke: invokeMany };
+      const onMultiError = vi.fn();
+      render(<EditorPickerButton projectId="p3" compact onError={onMultiError} />);
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: "IDE" })).toHaveAttribute("aria-haspopup", "menu");
+      });
+      fireEvent.click(screen.getByRole("button", { name: "IDE" }));
+      expect(screen.getByRole("menuitem", { name: "Cursor" })).toBeInTheDocument();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("menuitem", { name: "Cursor" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "IDE" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Visual Studio Code" }));
+      await waitFor(() => {
+        expect(onMultiError).toHaveBeenCalledWith("Editor failed to start. Reinstall VS Code.");
+      });
+    } finally {
+      if (orig === undefined) delete win.__TAURI_INTERNALS__;
+      else win.__TAURI_INTERNALS__ = orig;
     }
   });
 
@@ -244,6 +598,158 @@ describe("Batch 2–6 New Features & Regressions", () => {
     });
   });
 
+  it("LogsView and ProjectTerminalPanel scroll only their inner container and never call scrollIntoView", () => {
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+    try {
+      const { rerender, container } = render(
+        <LogsView
+          logs={{
+            file_path: "C:\\LocalDev\\logs\\localdev.jsonl",
+            lines: ["INFO Line 1"],
+            truncated: false,
+          }}
+        />,
+      );
+      const logBox = container.querySelector('div[class*="max-h-[65vh]"]') as HTMLDivElement;
+      expect(logBox).not.toBeNull();
+      Object.defineProperty(logBox, "scrollHeight", { value: 500, configurable: true });
+      Object.defineProperty(logBox, "clientHeight", { value: 200, configurable: true });
+      logBox.scrollTop = 280; // near bottom (500 - 280 - 200 = 20 <= 40)
+      fireEvent.scroll(logBox);
+      rerender(
+        <LogsView
+          logs={{
+            file_path: "C:\\LocalDev\\logs\\localdev.jsonl",
+            lines: ["INFO Line 1", "INFO Line 2"],
+            truncated: false,
+          }}
+        />,
+      );
+      expect(logBox.scrollTop).toBe(500);
+
+      // Scrolling up manually stops auto-jumping until back near bottom or re-enabled.
+      logBox.scrollTop = 50;
+      fireEvent.scroll(logBox);
+      rerender(
+        <LogsView
+          logs={{
+            file_path: "C:\\LocalDev\\logs\\localdev.jsonl",
+            lines: ["INFO Line 1", "INFO Line 2", "INFO Line 3"],
+            truncated: false,
+          }}
+        />,
+      );
+      expect(logBox.scrollTop).toBe(50);
+
+      const term = render(
+        <ProjectTerminalPanel
+          projectId="proj-scroll"
+          projectName="starter-blog"
+          onRunArtisan={vi.fn()}
+          onOpenExternalPowerShell={vi.fn()}
+        />,
+      );
+      const termBox = term.container.querySelector(".ld-terminal .overflow-y-auto") as HTMLDivElement;
+      expect(termBox).not.toBeNull();
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+    }
+  });
+
+  it("DoctorView hides msvc_build_tools in Simple Mode, strips verbatim paths, and formatError handles ApiError", () => {
+    expect(stripVerbatimPath("\\\\?\\C:\\LocalDev\\runtimes\\php.exe")).toBe(
+      "C:\\LocalDev\\runtimes\\php.exe",
+    );
+    expect(
+      formatError({
+        code: "PORT_CONFLICT",
+        message: "Port 1025 is already in use.",
+        remediation: "Stop Mailpit.",
+      }),
+    ).toBe("Port 1025 is already in use. Stop Mailpit.");
+
+    const { rerender } = render(
+      <DoctorView
+        bridgeAvailable
+        loading={false}
+        doctor={{
+          data_root: "\\\\?\\C:\\LocalDev",
+          metadata_dir: "\\\\?\\C:\\Meta",
+          app_logs_dir: "\\\\?\\C:\\LocalDev\\logs",
+          path_warnings: { has_spaces: false, exceeds_recommended_length: false, in_program_files: false },
+          prerequisites: [
+            {
+              id: "webview2",
+              label: "WebView2 Runtime",
+              state: "ready",
+              detected_version: "130",
+              detail: "Ready",
+            },
+            {
+              id: "msvc_build_tools",
+              label: "Rust MSVC & VS C++ Build Tools (source builds)",
+              state: "warning",
+              detected_version: null,
+              detail: "Incomplete",
+            },
+          ],
+          port_conflicts: [],
+          is_loopback_bind: true,
+        }}
+        onboardingStatus={null}
+        stackStatus={null}
+        lastStackReport={null}
+        onManageRuntimes={vi.fn()}
+        onOpenWizard={vi.fn()}
+        onStartAll={vi.fn()}
+        onStopAll={vi.fn()}
+        onRequestPortChange={vi.fn()}
+        onOpenOfficialUrl={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("C:\\LocalDev")).toBeInTheDocument();
+    expect(screen.queryByText(/Rust MSVC & VS C\+\+ Build Tools/)).not.toBeInTheDocument();
+
+    rerender(
+      <DoctorView
+        bridgeAvailable
+        loading={false}
+        showTechnicalDetails
+        doctor={{
+          data_root: "\\\\?\\C:\\LocalDev",
+          metadata_dir: "\\\\?\\C:\\Meta",
+          app_logs_dir: "\\\\?\\C:\\LocalDev\\logs",
+          path_warnings: { has_spaces: false, exceeds_recommended_length: false, in_program_files: false },
+          prerequisites: [
+            {
+              id: "msvc_build_tools",
+              label: "Rust MSVC & VS C++ Build Tools (source builds)",
+              state: "warning",
+              detected_version: null,
+              detail: "Incomplete",
+            },
+          ],
+          port_conflicts: [],
+          is_loopback_bind: true,
+        }}
+        onboardingStatus={null}
+        stackStatus={null}
+        lastStackReport={null}
+        onManageRuntimes={vi.fn()}
+        onOpenWizard={vi.fn()}
+        onStartAll={vi.fn()}
+        onStopAll={vi.fn()}
+        onRequestPortChange={vi.fn()}
+        onOpenOfficialUrl={vi.fn()}
+      />,
+    );
+    expect(screen.getByText(/Rust MSVC & VS C\+\+ Build Tools/)).toBeInTheDocument();
+  });
+
   it("ProjectHealthStrip and ErrorExplainerButton render accessible status info", async () => {
     render(
       <div>
@@ -318,12 +824,25 @@ describe("Batch 2–6 New Features & Regressions", () => {
     render(
       <PhpManagerSection
         overview={overview}
+        caBundle={{
+          path: "C:\\LocalDev\\runtimes\\ca\\cacert.pem",
+          exists: true,
+          size_bytes: 200000,
+          certificate_count: 113,
+          sha256: "abcdef1234567890",
+        }}
         busy={false}
         onSetActive={vi.fn()}
         onToggleExtension={vi.fn()}
         onApplyPreset={onApplyPreset}
+        onImportCaBundle={vi.fn()}
       />,
     );
+
+    expect(screen.getByText("CA Bundle Ready · 113 certs")).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("C:\\path\\to\\cacert.pem")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Replace / Advanced" }));
+    expect(screen.getByPlaceholderText("C:\\path\\to\\cacert.pem")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "High Upload (64M/128M)" }));
     expect(onApplyPreset).toHaveBeenCalledWith(

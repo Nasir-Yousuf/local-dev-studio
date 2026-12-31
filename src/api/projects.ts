@@ -248,6 +248,24 @@ export async function runProjectPhpInfo(
   return tauriInvoke<ArtisanExecutionResult>("project_run_php_info", { projectId, flag });
 }
 
+export async function runProjectTerminalArtisan(
+  projectId: string,
+  args: string[],
+): Promise<ArtisanExecutionResult> {
+  return tauriInvoke<ArtisanExecutionResult>("project_terminal_artisan", { projectId, args });
+}
+
+export async function runProjectTerminalComposer(
+  projectId: string,
+  args: string[],
+): Promise<ArtisanExecutionResult> {
+  return tauriInvoke<ArtisanExecutionResult>("project_terminal_composer", { projectId, args });
+}
+
+export async function fixPhpLaravelExtensions(runtimeId: string): Promise<void> {
+  await tauriInvoke<unknown>("php_fix_laravel_extensions", { runtimeId });
+}
+
 export async function getProjectServerLogs(
   projectId: string,
 ): Promise<ProjectServerLogsResult> {

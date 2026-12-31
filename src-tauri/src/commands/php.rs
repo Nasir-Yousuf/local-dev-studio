@@ -248,3 +248,39 @@ pub fn php_wire_ca_bundle(
     )
     .map_err(ApiError::from)
 }
+
+#[tauri::command]
+pub async fn php_fix_laravel_extensions(
+    state: State<'_, AppState>,
+    runtime_id: String,
+) -> Result<PhpInspection, ApiError> {
+    let (paths, db_path) = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        let db_path = paths.metadata_db_path();
+        (paths, db_path)
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
+        let _ = crate::bundled::ensure_default_laravel_extensions(&paths, &db, &runtime_id);
+        let _ = crate::commands::runtime::try_wire_ca_into_php(&paths, &db, &runtime_id);
+        let info = discover_managed_php_installations(&paths, &db)
+            .map_err(ApiError::from)?
+            .into_iter()
+            .find(|p| p.runtime_id.as_deref() == Some(runtime_id.as_str()))
+            .ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::NotFound,
+                    format!("Managed PHP runtime '{runtime_id}' not found."),
+                )
+            })?;
+        let validation = validate_php_installation(&info);
+        Ok(PhpInspection { info, validation })
+    })
+    .await
+    .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
+}

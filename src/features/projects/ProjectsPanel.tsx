@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ExternalLink,
   FolderGit2,
@@ -29,9 +29,9 @@ import type {
 } from "../../types/projects";
 import { ProjectCreateWizard, type WizardSubmitPayload } from "./ProjectCreateWizard";
 import { ProjectDetailView } from "./ProjectDetailView";
-import { ProjectHealthStrip } from "./ProjectHealthStrip";
 import { ProjectImportModal } from "./ProjectImportModal";
 import { TaskDrawer } from "./TaskDrawer";
+import { stripVerbatimPath } from "../../utils/format";
 
 interface ProjectsPanelProps {
   projects: ProjectSummaryView[];
@@ -51,6 +51,7 @@ interface ProjectsPanelProps {
   logTail: LaravelLogTailResult | null;
   servers?: Record<string, ProjectServerStatus>;
   autoOpenCreateKey?: number;
+  onAutoOpenHandled?: () => void;
   busy: boolean;
   onSelectProject: (projectId: string) => void;
   onClearSelection: () => void;
@@ -74,6 +75,8 @@ interface ProjectsPanelProps {
   onRunArtisan: (id: string, action: ArtisanAction, snapshotBeforeRun?: boolean) => void;
   onGoToRuntimes?: () => void;
   onInstallCoreBundle?: () => Promise<void>;
+  onNotify?: (msg: string) => void;
+  onError?: (msg: string) => void;
   onPreviewKeyGenerate: (id: string) => void;
   onLoadEnv: (id: string, revealKeys: string[]) => void;
   onPreviewEnv: (id: string, edits: EnvEdit[]) => void;
@@ -95,9 +98,13 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
   const [removeVhost, setRemoveVhost] = useState(true);
   const [removeCred, setRemoveCred] = useState(false);
 
+  const onAutoOpenHandledRef = useRef(props.onAutoOpenHandled);
+  onAutoOpenHandledRef.current = props.onAutoOpenHandled;
+
   useEffect(() => {
     if (props.autoOpenCreateKey && props.autoOpenCreateKey > 0) {
       setShowCreate(true);
+      onAutoOpenHandledRef.current?.();
     }
   }, [props.autoOpenCreateKey]);
 
@@ -161,16 +168,13 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
-                aria-label="Search projects"
+                aria-label="Filter projects"
                 type="text"
-                placeholder="Search projects..."
+                placeholder="Filter projects..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                className="w-full rounded-md border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] py-1.5 pl-8 pr-10 text-[12px]"
+                className="w-full rounded-md border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] py-1.5 pl-8 pr-3 text-[12px]"
               />
-              <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
-                Ctrl+K
-              </span>
             </div>
             <div className="flex items-center justify-between gap-2">
               <select
@@ -204,9 +208,15 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
             ) : (
               filtered.map((p) => {
                 const srv = props.servers?.[p.id];
-                const running = Boolean(srv?.running || p.vhost_enabled);
+                const running = Boolean(
+                  srv?.running || (p.vhost_enabled && p.domain_state === "Active"),
+                );
                 const isSelected = selectedId === p.id;
-                const urlText = srv?.url ?? p.effective_url ?? (p.domain ? `http://${p.domain}` : p.root_path);
+                const urlText =
+                  srv?.running && srv.url
+                    ? srv.url
+                    : p.effective_url ??
+                      (p.domain ? `http://${p.domain}` : stripVerbatimPath(p.root_path));
                 const phpTag = p.php_runtime_id
                   ? p.php_runtime_id.replace(/^php-/, "PHP ").replace(/-nts$/i, "")
                   : "PHP";
@@ -215,37 +225,26 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
                     key={p.id}
                     type="button"
                     onClick={() => props.onSelectProject(p.id)}
-                    className={`flex w-full items-start justify-between gap-2 px-3.5 py-2.5 text-left transition cursor-pointer ${
+                    className={`flex w-full flex-col gap-0.5 px-3.5 py-2.5 text-left transition cursor-pointer ${
                       isSelected
                         ? "ld-project-row-active"
                         : "hover:bg-[var(--ld-bg-hover)]"
                     }`}
                   >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="truncate text-[13px] font-semibold text-slate-900 dark:text-zinc-100">
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="truncate text-[13px] font-semibold text-slate-900 dark:text-zinc-100">
                         {p.name}
-                      </div>
-                      <div className="truncate text-[11px] text-slate-500 dark:text-zinc-400">
-                        {urlText}
-                      </div>
-                      <div className="pt-0.5">
-                        <ProjectHealthStrip project={p} compact />
-                      </div>
+                      </span>
+                      <span
+                        title={running ? "Running" : "Stopped"}
+                        aria-label={running ? "Running" : "Stopped"}
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          running ? "bg-emerald-500" : "bg-slate-300 dark:bg-zinc-600"
+                        }`}
+                      />
                     </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1 pt-0.5">
-                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                        {phpTag}
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-[10.5px] font-medium">
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full ${
-                            running ? "bg-emerald-500" : "bg-slate-400 dark:bg-zinc-600"
-                          }`}
-                        />
-                        <span className={running ? "text-emerald-600 dark:text-emerald-400" : "text-slate-400 dark:text-zinc-500"}>
-                          {running ? "Running" : "Stopped"}
-                        </span>
-                      </span>
+                    <div className="truncate text-[11px] text-slate-500 dark:text-zinc-400">
+                      {phpTag} • {urlText}
                     </div>
                   </button>
                 );
@@ -292,6 +291,8 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
               onClearEnvPreview={props.onClearEnvPreview}
               onReadLog={props.onReadLog}
               onRequestUnregister={(id, name) => setUnregTarget({ id, name })}
+              onNotify={props.onNotify}
+              onError={props.onError}
             />
           ) : (
             <div className="flex h-full min-h-[420px] flex-col items-center justify-center text-center">

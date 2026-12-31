@@ -274,9 +274,11 @@ pub fn ensure_managed_ini_from_template(
 }
 
 /// Validates a candidate `php.ini` file using the real `php.exe` binary.
+/// Uses `-n -c <ini_path>` (and strips `PHPRC` / `PHP_INI_SCAN_DIR`) so PHP loads ONLY the
+/// candidate ini file and ignores Windows registry, `C:\Windows\php.ini`, or XAMPP scan dirs.
 pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, PhpError> {
-    // Do NOT pass `-n`: `-n` tells PHP CLI to ignore `-c <ini_path>` completely!
     let output = Command::new(php_exe)
+        .arg("-n")
         .arg("-c")
         .arg(ini_path)
         .args([
@@ -285,6 +287,8 @@ pub fn validate_ini_with_php(php_exe: &Path, ini_path: &Path) -> Result<String, 
             "-r",
             "echo 'LOCALDEV_INI_OK';",
         ])
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

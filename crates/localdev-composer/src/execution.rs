@@ -230,6 +230,9 @@ pub fn build_composer_args_with_root(
     if let Some(ref ini) = ctx.php_ini
         && Path::new(ini).is_file()
     {
+        // Always pass `-n` before `-c <ini>` so Windows registry, C:\Windows\php.ini,
+        // and PHP_INI_SCAN_DIR (e.g. from XAMPP/Laragon/Herd) are never loaded.
+        args.push("-n".into());
         args.push("-c".into());
         args.push(strip_verbatim_path(Path::new(ini)).display().to_string());
     }
@@ -412,14 +415,11 @@ pub fn build_composer_env_with_ambient(
     path_parts.push(format!(r"{sys_root}\System32\Wbem"));
     env.insert("PATH".into(), path_parts.join(";"));
 
-    if let Some(ref ini) = ctx.php_ini
-        && let Some(ini_dir) = strip_verbatim_path(Path::new(ini)).parent()
-    {
-        env.insert("PHPRC".into(), ini_dir.display().to_string());
-    }
-
+    // Explicitly omit PHPRC, PHP_INI_SCAN_DIR, and COMPOSER so ambient system configs
+    // can never override `-n -c <managed_php_ini>`.
     env.insert("COMPOSER_HOME".into(), ctx.composer_home.clone());
     env.insert("COMPOSER_CACHE_DIR".into(), ctx.composer_cache_dir.clone());
+    env.insert("COMPOSER_DISABLE_XDEBUG_WARN".into(), "1".into());
     env.insert("COMPOSER_NO_INTERACTION".into(), "1".into());
     env.insert("COMPOSER_ALLOW_SUPERUSER".into(), "0".into());
     env.insert(

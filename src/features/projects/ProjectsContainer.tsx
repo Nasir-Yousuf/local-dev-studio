@@ -54,6 +54,11 @@ interface ProjectsContainerProps {
   mysqlOverview: MysqlOverview | null;
   apacheInstalled?: boolean;
   autoOpenCreateKey?: number;
+  onAutoOpenHandled?: () => void;
+  onProjectsChanged?: (
+    projects: ProjectSummaryView[],
+    servers: Record<string, ProjectServerStatus>,
+  ) => void;
   initialProjectId?: string | null;
   onInitialProjectHandled?: () => void;
   onNotify: (msg: string) => void;
@@ -79,6 +84,8 @@ export function ProjectsContainer({
   mysqlOverview,
   apacheInstalled = false,
   autoOpenCreateKey = 0,
+  onAutoOpenHandled,
+  onProjectsChanged,
   initialProjectId = null,
   onInitialProjectHandled,
   onNotify,
@@ -112,6 +119,7 @@ export function ProjectsContainer({
       const map: Record<string, ProjectServerStatus> = {};
       for (const s of srvList) map[s.project_id] = s;
       setServers(map);
+      onProjectsChanged?.(list, map);
     } catch (e) {
       onError(fmtErr(e));
     }
@@ -223,6 +231,7 @@ export function ProjectsContainer({
       logTail={logTail}
       servers={servers}
       autoOpenCreateKey={autoOpenCreateKey}
+      onAutoOpenHandled={onAutoOpenHandled}
       busy={busy}
       onSelectProject={(id) =>
         void runBusy(async () => {
@@ -409,6 +418,8 @@ export function ProjectsContainer({
       }
       onGoToRuntimes={onGoToRuntimes}
       onInstallCoreBundle={onInstallCoreBundle}
+      onNotify={onNotify}
+      onError={onError}
     />
   );
 }

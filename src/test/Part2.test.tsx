@@ -279,7 +279,7 @@ describe("Part 2 Feature Flows (F-09, F-18, F-20)", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Runtime" }));
+    fireEvent.click(screen.getByRole("button", { name: "Logs & Runtime" }));
     fireEvent.click(screen.getByRole("button", { name: /Import \/ Apply localdev\.yml/i }));
 
     await waitFor(() => {

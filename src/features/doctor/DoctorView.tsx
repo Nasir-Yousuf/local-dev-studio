@@ -16,6 +16,7 @@ import {
   type SupportBundlePreview,
   type SupportBundleResult,
 } from "../../api/tools";
+import { formatError, stripVerbatimPath } from "../../utils/format";
 import {
   HelperStatusBadge,
   RuntimeReadinessBadge,
@@ -64,6 +65,7 @@ interface DoctorViewProps {
   onStopAll: () => void;
   onRequestPortChange: (conflict: PortConflictReport) => void;
   onOpenOfficialUrl: (label: string, url: string) => void;
+  showTechnicalDetails?: boolean;
 }
 
 export function DoctorView({
@@ -79,10 +81,21 @@ export function DoctorView({
   onStopAll,
   onRequestPortChange,
   onOpenOfficialUrl,
+  showTechnicalDetails = false,
 }: DoctorViewProps) {
   const [bundlePreview, setBundlePreview] = useState<SupportBundlePreview | null>(null);
   const [bundleResult, setBundleResult] = useState<SupportBundleResult | null>(null);
   const [bundleErr, setBundleErr] = useState<string | null>(null);
+  const [showDevChecks, setShowDevChecks] = useState(false);
+
+  const visiblePrereqs =
+    showTechnicalDetails || showDevChecks
+      ? doctor?.prerequisites ?? []
+      : (doctor?.prerequisites ?? []).filter((c) => c.id !== "msvc_build_tools");
+  const hasHiddenDevCheck =
+    !showTechnicalDetails &&
+    !showDevChecks &&
+    (doctor?.prerequisites ?? []).some((c) => c.id === "msvc_build_tools");
 
   if (!doctor) {
     return (
@@ -155,20 +168,22 @@ export function DoctorView({
                 </div>
               ))}
             </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Data Root marker (<code>.localdev-root.json</code>):{" "}
-              {onboardingStatus.data_root_inspection.marker_error ? (
-                <span className="text-red-700 dark:text-red-300">
-                  {onboardingStatus.data_root_inspection.marker_error}
-                </span>
-              ) : onboardingStatus.data_root_inspection.marker ? (
-                <span className="font-mono">
-                  present ({onboardingStatus.data_root_inspection.marker.root_id.slice(0, 8)}…)
-                </span>
-              ) : (
-                <span>not created yet</span>
-              )}
-            </div>
+            {showTechnicalDetails && (
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Data Root marker (<code>.localdev-root.json</code>):{" "}
+                {onboardingStatus.data_root_inspection.marker_error ? (
+                  <span className="text-red-700 dark:text-red-300">
+                    {onboardingStatus.data_root_inspection.marker_error}
+                  </span>
+                ) : onboardingStatus.data_root_inspection.marker ? (
+                  <span className="font-mono">
+                    present ({onboardingStatus.data_root_inspection.marker.root_id.slice(0, 8)}…)
+                  </span>
+                ) : (
+                  <span>not created yet</span>
+                )}
+              </div>
+            )}
           </div>
         </section>
       )}
@@ -202,7 +217,9 @@ export function DoctorView({
               <div className="text-[10px] text-slate-500">
                 {stackStatus?.mysql_instance_id ?? "No initialized instance"}
                 {stackStatus?.mysql_port ? ` · :${stackStatus.mysql_port}` : ""}
-                {stackStatus?.mysql_pid ? ` · PID ${stackStatus.mysql_pid}` : ""}
+                {showTechnicalDetails && stackStatus?.mysql_pid
+                  ? ` · PID ${stackStatus.mysql_pid}`
+                  : ""}
               </div>
             </div>
             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
@@ -214,7 +231,9 @@ export function DoctorView({
               <div className="font-medium">Apache HTTP Server</div>
               <div className="text-[10px] text-slate-500">
                 {stackStatus?.apache_port ? `:${stackStatus.apache_port}` : "Unconfigured"}
-                {stackStatus?.apache_pid ? ` · PID ${stackStatus.apache_pid}` : ""}
+                {showTechnicalDetails && stackStatus?.apache_pid
+                  ? ` · PID ${stackStatus.apache_pid}`
+                  : ""}
               </div>
             </div>
             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium dark:bg-slate-800">
@@ -225,13 +244,15 @@ export function DoctorView({
         {lastStackReport && (
           <div className="border-t border-slate-200 bg-slate-50 px-3 py-2 text-[10px] dark:border-slate-800 dark:bg-slate-950">
             <div className="font-semibold">{lastStackReport.message}</div>
-            <div className="mt-1 space-y-0.5 font-mono">
-              {lastStackReport.steps.map((s) => (
-                <div key={s.step}>
-                  [{s.succeeded ? "OK" : "FAIL"}] {s.step}: {s.detail}
-                </div>
-              ))}
-            </div>
+            {showTechnicalDetails && (
+              <div className="mt-1 space-y-0.5 font-mono">
+                {lastStackReport.steps.map((s) => (
+                  <div key={s.step}>
+                    [{s.succeeded ? "OK" : "FAIL"}] {s.step}: {stripVerbatimPath(s.detail)}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -283,9 +304,11 @@ export function DoctorView({
                   <p>{conflict.explanation}</p>
                   {conflict.owners.map((owner) => (
                     <div key={owner.pid} className="font-mono text-[10px] text-slate-500">
-                      PID {owner.pid}
-                      {owner.process_name ? ` · ${owner.process_name}` : ""}
-                      {owner.executable_path ? ` · ${owner.executable_path}` : ""}
+                      {owner.process_name ? owner.process_name : "External process"}
+                      {showTechnicalDetails ? ` · PID ${owner.pid}` : ""}
+                      {showTechnicalDetails && owner.executable_path
+                        ? ` · ${stripVerbatimPath(owner.executable_path)}`
+                        : ""}
                     </div>
                   ))}
                 </div>
@@ -300,12 +323,12 @@ export function DoctorView({
           Windows &amp; Toolchain Prerequisites
         </div>
         <div className="divide-y divide-slate-200 dark:divide-slate-800">
-          {doctor.prerequisites.map((check) => (
+          {visiblePrereqs.map((check) => (
             <div key={check.id} className="px-3 py-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <span className="font-medium">{check.label}</span>
-                  {check.detected_version && (
+                  {check.detected_version && showTechnicalDetails && (
                     <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                       {check.detected_version}
                     </code>
@@ -314,7 +337,7 @@ export function DoctorView({
                 <StatusBadge state={check.state} />
               </div>
               <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-                {check.detail}
+                {stripVerbatimPath(check.detail)}
               </p>
               {check.instructions && (
                 <p className="mt-1 text-[11px] text-slate-700 dark:text-slate-300">
@@ -333,6 +356,19 @@ export function DoctorView({
             </div>
           ))}
         </div>
+        {(hasHiddenDevCheck || (!showTechnicalDetails && showDevChecks)) && (
+          <div className="border-t border-slate-200 px-3 py-2 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setShowDevChecks((v) => !v)}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+            >
+              {showDevChecks
+                ? "Hide developer / source-build checks ▴"
+                : "Show Details (developer / source-build checks) ▾"}
+            </button>
+          </div>
+        )}
       </section>
 
       <section className="rounded border border-slate-200 bg-white px-3 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-900">
@@ -345,7 +381,7 @@ export function DoctorView({
               setBundleErr(null);
               void previewSupportBundle()
                 .then(setBundlePreview)
-                .catch((e) => setBundleErr(String(e)));
+                .catch((e) => setBundleErr(formatError(e)));
             }}
             className="ld-btn px-2.5 py-1 text-[11px]"
           >
@@ -377,7 +413,7 @@ export function DoctorView({
                       setBundleResult(res);
                       setBundlePreview(null);
                     })
-                    .catch((e) => setBundleErr(String(e)));
+                    .catch((e) => setBundleErr(formatError(e)));
                 }}
                 className="ld-btn-primary px-2.5 py-1 text-[11px]"
               >
@@ -396,16 +432,20 @@ export function DoctorView({
         {bundleResult && (
           <div className="mb-2 rounded border border-emerald-400/30 bg-emerald-500/10 p-2 text-[11px] text-emerald-800 dark:text-emerald-200">
             Saved support bundle ({bundleResult.size_bytes} bytes):{" "}
-            <code className="font-mono">{bundleResult.zip_path}</code>
+            <code className="font-mono">{stripVerbatimPath(bundleResult.zip_path)}</code>
           </div>
         )}
         <dl className="grid grid-cols-[120px_1fr] gap-y-1 text-[11px]">
           <dt className="text-slate-500">Data Root</dt>
-          <dd className="font-mono">{doctor.data_root}</dd>
-          <dt className="text-slate-500">App Metadata</dt>
-          <dd className="font-mono">{doctor.metadata_dir}</dd>
-          <dt className="text-slate-500">App Logs</dt>
-          <dd className="font-mono">{doctor.app_logs_dir}</dd>
+          <dd className="font-mono">{stripVerbatimPath(doctor.data_root)}</dd>
+          {showTechnicalDetails && (
+            <>
+              <dt className="text-slate-500">App Metadata</dt>
+              <dd className="font-mono">{stripVerbatimPath(doctor.metadata_dir)}</dd>
+              <dt className="text-slate-500">App Logs</dt>
+              <dd className="font-mono">{stripVerbatimPath(doctor.app_logs_dir)}</dd>
+            </>
+          )}
         </dl>
         {(doctor.path_warnings.has_spaces ||
           doctor.path_warnings.in_program_files ||

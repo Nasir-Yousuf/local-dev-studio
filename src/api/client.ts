@@ -98,6 +98,10 @@ export async function tauriInvoke<T>(
   return invoke<T>(cmd, args);
 }
 
+export async function openDataRootFolder(): Promise<void> {
+  return tauriInvoke<void>("system_open_data_root");
+}
+
 export async function getSettings(): Promise<AppSettings> {
   return tauriInvoke<AppSettings>("settings_get");
 }

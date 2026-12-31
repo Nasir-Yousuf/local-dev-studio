@@ -40,7 +40,8 @@ export function LogsView({
   const [search, setSearch] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [copied, setCopied] = useState(false);
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const scrollBoxRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
 
   const entries = useMemo<UnifiedEntry[]>(() => {
     const out: UnifiedEntry[] = [];
@@ -70,7 +71,10 @@ export function LogsView({
   }, [entries, source, severity, search]);
 
   useEffect(() => {
-    if (autoScroll) endRef.current?.scrollIntoView?.({ behavior: "smooth" });
+    if (!autoScroll || !stickToBottomRef.current) return;
+    const box = scrollBoxRef.current;
+    if (!box) return;
+    box.scrollTop = box.scrollHeight;
   }, [filtered.length, autoScroll]);
 
   const firstError = filtered.find((f) => f.severity === "error");
@@ -132,7 +136,10 @@ export function LogsView({
             <input
               type="checkbox"
               checked={autoScroll}
-              onChange={(e) => setAutoScroll(e.target.checked)}
+              onChange={(e) => {
+                if (e.target.checked) stickToBottomRef.current = true;
+                setAutoScroll(e.target.checked);
+              }}
             />
             Auto-scroll
           </label>
@@ -164,7 +171,14 @@ export function LogsView({
         </div>
       )}
 
-      <div className="max-h-[65vh] overflow-auto bg-[#111113] p-3 font-mono text-[11px] leading-relaxed text-zinc-200">
+      <div
+        ref={scrollBoxRef}
+        onScroll={(e) => {
+          const box = e.currentTarget;
+          stickToBottomRef.current = box.scrollHeight - box.scrollTop - box.clientHeight <= 40;
+        }}
+        className="max-h-[65vh] overflow-auto bg-[#111113] p-3 font-mono text-[11px] leading-relaxed text-zinc-200"
+      >
         {filtered.length === 0 ? (
           <div className="text-zinc-500">No log lines match the active filters.</div>
         ) : (
@@ -184,7 +198,6 @@ export function LogsView({
             </div>
           ))
         )}
-        <div ref={endRef} />
       </div>
     </section>
     <AiTroubleshooterCard sampleLog={firstError?.text ?? ""} />

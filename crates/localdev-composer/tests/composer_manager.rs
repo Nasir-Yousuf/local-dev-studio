@@ -328,19 +328,32 @@ fn build_composer_args_and_env_are_isolated_and_shell_free() {
         r"C:\xampp\php;C:\laragon\bin\php;C:\Windows\System32".into(),
     );
     ambient.insert("PHPRC".into(), r"C:\evil\php".into());
+    ambient.insert("PHP_INI_SCAN_DIR".into(), r"C:\evil\scan".into());
+    ambient.insert("COMPOSER".into(), r"C:\evil\composer.json".into());
     ambient.insert("COMPOSER_HOME".into(), r"C:\evil\composer".into());
     ambient.insert("AWS_SECRET_ACCESS_KEY".into(), "CANARY_AWS_SECRET".into());
     ambient.insert("DB_PASSWORD".into(), "CANARY_DB_PW".into());
     ambient.insert("UNRELATED_TOKEN".into(), "CANARY_TOKEN".into());
     let mut ctx_with_ini = ctx;
-    ctx_with_ini.php_ini = Some(r"C:\LocalDev\config\php\php-8.4\php.ini".into());
+    let tmp_ini_dir = tempfile::tempdir().unwrap();
+    let tmp_ini = tmp_ini_dir.path().join("php.ini");
+    fs::write(&tmp_ini, "; managed test ini\n").unwrap();
+    ctx_with_ini.php_ini = Some(tmp_ini.display().to_string());
+    let (_, ini_args) = build_composer_args(&ctx_with_ini, &ComposerAction::Version).unwrap();
+    assert_eq!(ini_args[0], "-n");
+    assert_eq!(ini_args[1], "-c");
     let isolated = build_composer_env_with_ambient(&ctx_with_ini, &cfg, &ambient);
     assert!(!isolated.contains_key("AWS_SECRET_ACCESS_KEY"));
     assert!(!isolated.contains_key("DB_PASSWORD"));
     assert!(!isolated.contains_key("UNRELATED_TOKEN"));
+    assert!(!isolated.contains_key("PHPRC"));
+    assert!(!isolated.contains_key("PHP_INI_SCAN_DIR"));
+    assert!(!isolated.contains_key("COMPOSER"));
     assert_eq!(
-        isolated.get("PHPRC").map(String::as_str),
-        Some(r"C:\LocalDev\config\php\php-8.4")
+        isolated
+            .get("COMPOSER_DISABLE_XDEBUG_WARN")
+            .map(String::as_str),
+        Some("1")
     );
     assert_eq!(
         isolated.get("COMPOSER_HOME").map(String::as_str),

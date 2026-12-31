@@ -326,6 +326,24 @@ html.dark .ld-switch-off {
   box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16);
 }
 
+/* Keep embedded terminal command input seamless dark with zero border or white box */
+.studio-content .ld-terminal input[type="text"],
+.ld-terminal input[type="text"] {
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: #f4f4f5;
+  box-shadow: none;
+}
+
+.studio-content .ld-terminal input[type="text"]:focus,
+.ld-terminal input[type="text"]:focus {
+  outline: none;
+  border: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+
 /* Smoothly align legacy secondary panels with flat native cards */
 .studio-content section.rounded,
 .studio-content form.rounded {

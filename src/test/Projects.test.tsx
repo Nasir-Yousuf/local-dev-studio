@@ -260,13 +260,66 @@ describe("Laravel Project Manager UI (Phase 5 M5)", () => {
         onRequestUnregister={noop}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Artisan" }));
+    fireEvent.click(screen.getByRole("button", { name: "Logs & Runtime" }));
     const seedBtn = screen.getByRole("button", { name: "db:seed" });
     expect(seedBtn).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: /Confirm db:seed/i }));
     expect(seedBtn).toBeEnabled();
     fireEvent.click(seedBtn);
     expect(onRunArtisan).toHaveBeenCalledWith("proj-shop", { action: "db_seed", confirmed: true });
+  });
+
+  it("consumes autoOpenCreateKey via onAutoOpenHandled so reopening Projects does not re-open wizard", () => {
+    const noop = vi.fn();
+    const onAutoOpenHandled = vi.fn();
+    render(
+      <ProjectsPanel
+        projects={[SAMPLE_PROJECT]}
+        tasks={[]}
+        dataRoot="C:\\LocalDev"
+        apachePort={8080}
+        phpRuntimes={[{ id: "php-8.4-nts", version: "8.4.29", isNts: true }]}
+        composerRuntimeIds={["composer-2.10"]}
+        mysqlInstanceIds={["mysql-8.4"]}
+        selectedDetail={null}
+        importDiscovery={null}
+        envView={null}
+        envPreview={null}
+        envLastApply={null}
+        dbPreview={null}
+        artisanResult={null}
+        logTail={null}
+        autoOpenCreateKey={1}
+        onAutoOpenHandled={onAutoOpenHandled}
+        busy={false}
+        onSelectProject={noop}
+        onClearSelection={noop}
+        onPickFolder={async () => null}
+        onInspectImport={noop}
+        onRegisterImport={noop}
+        onCreateWizardSubmit={noop}
+        onCheckHealth={noop}
+        onOpenFolder={noop}
+        onOpenTerminal={noop}
+        onUpdateRuntimes={noop}
+        onSyncVhost={noop}
+        onToggleEnabled={noop}
+        onPreviewDb={noop}
+        onApplyDb={noop}
+        onRunArtisan={noop}
+        onPreviewKeyGenerate={noop}
+        onLoadEnv={noop}
+        onPreviewEnv={noop}
+        onApplyEnv={noop}
+        onClearEnvPreview={noop}
+        onReadLog={noop}
+        onUnregister={noop}
+        onRefreshTasks={noop}
+        onCancelTask={noop}
+      />,
+    );
+    expect(onAutoOpenHandled).toHaveBeenCalledTimes(1);
+    expect(screen.getByPlaceholderText("Filter projects...")).toBeInTheDocument();
   });
 
   it("masks .env secrets by default and requires confirmation before applying diff", () => {

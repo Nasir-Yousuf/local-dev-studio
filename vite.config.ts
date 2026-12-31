@@ -10,7 +10,7 @@ export default defineConfig({
     strictPort: true,
     host: "127.0.0.1",
     watch: {
-      ignored: ["**/src-tauri/**", "**/crates/**"],
+      ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**", "**/dist/**"],
     },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],

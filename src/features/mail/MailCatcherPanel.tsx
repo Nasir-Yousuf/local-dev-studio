@@ -10,6 +10,16 @@ import {
   type CapturedEmail,
   type MailCatcherStatus,
 } from "../../api/tools";
+import { formatError } from "../../utils/format";
+
+function formatMailError(err: unknown, port: number): string {
+  const formatted = formatError(err);
+  if (/addrinuse|address already in use|10048|only one usage of each socket address/i.test(formatted)) {
+    if (/already in use/i.test(formatted)) return formatted;
+    return `Port ${port} is in use by another app (for example, Mailpit). Stop that app or point your project to its existing SMTP port.`;
+  }
+  return formatted;
+}
 
 const DEFAULT_ENV_SNIPPET =
   "MAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=1025\nMAIL_USERNAME=null\nMAIL_PASSWORD=null\nMAIL_ENCRYPTION=null";
@@ -31,7 +41,7 @@ export function MailCatcherPanel() {
       setMessages(list);
       if (selected && !list.some((m) => m.id === selected.id)) setSelected(null);
     } catch (e) {
-      setError(String(e));
+      setError(formatMailError(e, status?.port ?? 1025));
     }
   }
 
@@ -68,7 +78,7 @@ export function MailCatcherPanel() {
                     setStatus(st);
                     return refresh();
                   })
-                  .catch((e) => setError(String(e)))
+                  .catch((e) => setError(formatMailError(e, status?.port ?? 1025)))
                   .finally(() => setBusy(false));
               }}
               className="ld-btn"
@@ -81,12 +91,13 @@ export function MailCatcherPanel() {
               disabled={!bridge || busy}
               onClick={() => {
                 setBusy(true);
+                setError(null);
                 void startMailCatcher(1025)
                   .then((st) => {
                     setStatus(st);
                     return refresh();
                   })
-                  .catch((e) => setError(String(e)))
+                  .catch((e) => setError(formatMailError(e, 1025)))
                   .finally(() => setBusy(false));
               }}
               className="ld-btn-primary"
@@ -104,7 +115,7 @@ export function MailCatcherPanel() {
                   setMessages([]);
                   setSelected(null);
                 })
-                .catch((e) => setError(String(e)));
+                .catch((e) => setError(formatMailError(e, status?.port ?? 1025)));
             }}
             className="ld-btn"
           >

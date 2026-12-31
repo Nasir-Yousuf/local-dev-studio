@@ -124,12 +124,24 @@ impl MailCatcherState {
         let listener = TcpListener::bind((MAIL_CATCHER_BIND_HOST, port))
             .await
             .map_err(|e| {
-                ApiError::new(
+                let mut err = ApiError::new(
                     ErrorCode::PortConflict,
-                    format!(
-                        "Could not bind local mail catcher to {MAIL_CATCHER_BIND_HOST}:{port}: {e}"
-                    ),
-                )
+                    if e.kind() == std::io::ErrorKind::AddrInUse {
+                        format!(
+                            "Port {port} is already in use by another app (for example, Mailpit)."
+                        )
+                    } else {
+                        format!(
+                            "Could not bind local mail catcher to {MAIL_CATCHER_BIND_HOST}:{port}: {e}"
+                        )
+                    },
+                );
+                if e.kind() == std::io::ErrorKind::AddrInUse {
+                    err = err.with_remediation(
+                        "Stop the other mail server on port 1025 or configure your project to use its existing SMTP port.",
+                    );
+                }
+                err
             })?;
         let bound_port = listener
             .local_addr()

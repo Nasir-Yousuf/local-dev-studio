@@ -38,11 +38,10 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     expect(screen.getByText("Runtimes")).toBeInTheDocument();
     expect(screen.getAllByText("System Doctor").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Logs")).toBeInTheDocument();
-    expect(screen.getAllByText("Settings").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText("Settings").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Recent Activity")).toBeInTheDocument();
-    expect(screen.getByText("Framework & Runtime")).toBeInTheDocument();
-    expect(screen.getByText("Local URL")).toBeInTheDocument();
-    expect(screen.getByText("Actions")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Start All|Stop All/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Database \(phpMyAdmin\)/i })).toBeInTheDocument();
     expect(screen.getAllByText("Terminal").length).toBeGreaterThanOrEqual(1);
     expect(
       screen.getByText(/without the Tauri native bridge/i),
@@ -292,7 +291,7 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
       active_selection: null,
     };
 
-    render(
+    const { rerender } = render(
       <PhpManagerSection
         overview={overview}
         busy={false}
@@ -301,9 +300,20 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
       />,
     );
     expect(screen.getByText("PHP 8.2.12")).toBeInTheDocument();
-    expect(screen.getByText("TS")).toBeInTheDocument();
+    expect(screen.queryByText("TS")).not.toBeInTheDocument();
     expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Windows PATH is never modified/i)).toBeInTheDocument();
+
+    rerender(
+      <PhpManagerSection
+        overview={overview}
+        busy={false}
+        showTechnicalDetails
+        onSetActive={vi.fn()}
+        onToggleExtension={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("TS")).toBeInTheDocument();
   });
 
   it("renders ComposerManagerSection with read-only external badge and safe controls", () => {

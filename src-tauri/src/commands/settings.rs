@@ -59,6 +59,47 @@ pub fn settings_update(
     Ok(settings)
 }
 
+fn clean_display_path(raw: String) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+#[tauri::command]
+pub fn system_open_data_root(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), ApiError> {
+    let paths = {
+        let db = state
+            .db
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
+        let (_, paths) = current_paths(&db)?;
+        paths
+    };
+    let root = paths.data_root();
+    if !root.is_dir() {
+        return Err(ApiError::new(
+            ErrorCode::NotFound,
+            format!(
+                "Data Root folder does not exist: {}",
+                clean_display_path(root.display().to_string())
+            ),
+        ));
+    }
+    app.opener()
+        .open_path(clean_display_path(root.display().to_string()), None::<&str>)
+        .map_err(|e| {
+            ApiError::new(ErrorCode::IoError, "Failed to open Data Root folder.")
+                .with_detail(e.to_string())
+        })
+}
+
 #[tauri::command]
 pub fn system_get_doctor(state: State<'_, AppState>) -> Result<DoctorSnapshot, ApiError> {
     let (settings, paths) = {
@@ -74,9 +115,9 @@ pub fn system_get_doctor(state: State<'_, AppState>) -> Result<DoctorSnapshot, A
     let port_conflicts = inspect_service_ports(settings.apache_port, settings.mysql_port);
 
     Ok(DoctorSnapshot {
-        data_root: settings.data_root.clone(),
-        metadata_dir: paths.metadata_dir().display().to_string(),
-        app_logs_dir: paths.app_logs_dir().display().to_string(),
+        data_root: clean_display_path(settings.data_root.clone()),
+        metadata_dir: clean_display_path(paths.metadata_dir().display().to_string()),
+        app_logs_dir: clean_display_path(paths.app_logs_dir().display().to_string()),
         path_warnings: StoragePaths::inspect_path_warnings(data_root_path),
         prerequisites,
         port_conflicts,

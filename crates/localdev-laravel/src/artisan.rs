@@ -153,6 +153,9 @@ pub fn build_artisan_args(
     action: &ArtisanAction,
 ) -> Result<Vec<String>, LaravelError> {
     let mut args = Vec::new();
+    // Always pass `-n` before `-c <ini>` so Windows registry, C:\Windows\php.ini,
+    // and PHP_INI_SCAN_DIR are never loaded.
+    args.push("-n".into());
     if let Some(ini) = php_ini
         && ini.is_file()
     {
@@ -251,7 +254,8 @@ pub fn build_artisan_args(
 }
 
 /// Builds a strictly allow-listed environment map matching M0.3 Composer isolation.
-pub fn build_artisan_env(php_exe: &Path, php_ini: Option<&Path>) -> BTreeMap<String, String> {
+/// Omits `PHPRC`, `PHP_INI_SCAN_DIR`, `COMPOSER*`, and system PHP paths.
+pub fn build_artisan_env(php_exe: &Path, _php_ini: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for &allowed in ALLOWED_AMBIENT_WINDOWS_ENV {
         if let Ok(val) = std::env::var(allowed)
@@ -272,11 +276,6 @@ pub fn build_artisan_env(php_exe: &Path, php_ini: Option<&Path>) -> BTreeMap<Str
     parts.push(sys_root.clone());
     parts.push(format!(r"{sys_root}\System32\Wbem"));
     env.insert("PATH".into(), parts.join(";"));
-    if let Some(ini) = php_ini
-        && let Some(dir) = ini.parent()
-    {
-        env.insert("PHPRC".into(), clean_path_str(dir));
-    }
     env
 }
 

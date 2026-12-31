@@ -14,6 +14,17 @@ use crate::model::{ExtensionStatus, LARAVEL_EXTENSIONS, PhpBuildInfo, PhpValidat
 
 const PROBE_SCRIPT: &str = r#"echo 'VER='.PHP_VERSION."\n";echo 'ZTS='.PHP_ZTS."\n";echo 'INT='.PHP_INT_SIZE."\n";echo 'INI='.(php_ini_loaded_file() ?: '')."\n";echo 'EXT='.ini_get('extension_dir')."\n";"#;
 
+fn clean_path_display(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
 fn run_php_cmd(php_exe: &Path, args: &[&str]) -> Result<(String, String), PhpError> {
     if !php_exe.is_file() {
         return Err(PhpError::InvalidInstallation(format!(
@@ -23,6 +34,8 @@ fn run_php_cmd(php_exe: &Path, args: &[&str]) -> Result<(String, String), PhpErr
     }
     let output = Command::new(php_exe)
         .args(args)
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -106,6 +119,8 @@ fn list_extension_dlls(ext_dir: &Path) -> Vec<String> {
 }
 
 /// Probes a real `php.exe` binary read-only using direct argv invocation (zero shell).
+/// For managed installations, strictly passes `-n -c <managed_ini>` (or `-n` when no managed
+/// ini exists yet) so system/XAMPP/registry `php.ini` files can never contaminate results.
 pub fn probe_php_binary(
     php_exe: &Path,
     is_managed: bool,
@@ -113,10 +128,28 @@ pub fn probe_php_binary(
     source_label: impl Into<String>,
     managed_ini: Option<String>,
 ) -> Result<PhpBuildInfo, PhpError> {
-    let (v_out, _) = run_php_cmd(php_exe, &["-v"])?;
+    let mut ini_prefix: Vec<&str> = Vec::new();
+    let valid_managed_ini = managed_ini
+        .as_deref()
+        .filter(|p| Path::new(p).is_file())
+        .map(str::to_string);
+    if is_managed {
+        ini_prefix.push("-n");
+        if let Some(ref ini) = valid_managed_ini {
+            ini_prefix.push("-c");
+            ini_prefix.push(ini.as_str());
+        }
+    }
+
+    let mut v_args = ini_prefix.clone();
+    v_args.push("-v");
+    let (v_out, _) = run_php_cmd(php_exe, &v_args)?;
     let banner = v_out.lines().next().unwrap_or("").trim().to_string();
 
-    let (probe_out, _) = run_php_cmd(php_exe, &["-r", PROBE_SCRIPT])?;
+    let mut probe_args = ini_prefix.clone();
+    probe_args.push("-r");
+    probe_args.push(PROBE_SCRIPT);
+    let (probe_out, _) = run_php_cmd(php_exe, &probe_args)?;
     let mut version = String::new();
     let mut thread_safe = false;
     let mut int_size: usize = 8;
@@ -154,7 +187,9 @@ pub fn probe_php_binary(
     let arch = if int_size >= 8 { "x64" } else { "x86" }.to_string();
     let vc_tag = detect_vc_tag(&banner);
 
-    let (m_out, _) = run_php_cmd(php_exe, &["-m"])?;
+    let mut m_args = ini_prefix;
+    m_args.push("-m");
+    let (m_out, _) = run_php_cmd(php_exe, &m_args)?;
     let enabled_extensions = parse_enabled_modules(&m_out);
 
     let install_dir = php_exe.parent().unwrap_or_else(|| Path::new("."));
@@ -177,8 +212,8 @@ pub fn probe_php_binary(
         .then(|| cgi_candidate.display().to_string());
 
     Ok(PhpBuildInfo {
-        executable_path: php_exe.display().to_string(),
-        cgi_executable_path,
+        executable_path: clean_path_display(php_exe),
+        cgi_executable_path: cgi_executable_path.map(|s| clean_path_display(Path::new(&s))),
         version,
         major,
         minor,
@@ -188,9 +223,9 @@ pub fn probe_php_binary(
         arch,
         vc_tag,
         banner,
-        loaded_ini,
-        managed_ini,
-        extension_dir: resolved_ext_dir.map(|p| p.display().to_string()),
+        loaded_ini: loaded_ini.map(|s| clean_path_display(Path::new(&s))),
+        managed_ini: managed_ini.map(|s| clean_path_display(Path::new(&s))),
+        extension_dir: resolved_ext_dir.map(|p| clean_path_display(&p)),
         enabled_extensions,
         available_extension_dlls,
         is_managed,

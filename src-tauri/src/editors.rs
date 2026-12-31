@@ -83,11 +83,42 @@ fn first_existing(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn vscode_candidates(local: Option<&Path>, pf: Option<&Path>, pf86: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(l) = local {
+        out.push(
+            l.join("Programs")
+                .join("Microsoft VS Code")
+                .join("Code.exe"),
+        );
+    }
+    if let Some(p) = pf {
+        out.push(p.join("Microsoft VS Code").join("Code.exe"));
+    }
+    if let Some(p) = pf86 {
+        out.push(p.join("Microsoft VS Code").join("Code.exe"));
+    }
+    out
+}
+
+fn cursor_candidates(local: Option<&Path>, pf: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(l) = local {
+        out.push(l.join("Programs").join("cursor").join("Cursor.exe"));
+        out.push(l.join("Programs").join("Cursor").join("Cursor.exe"));
+    }
+    if let Some(p) = pf {
+        out.push(p.join("Cursor").join("Cursor.exe"));
+    }
+    out
+}
+
 fn detect_phpstorm_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for env_key in ["ProgramFiles", "LOCALAPPDATA"] {
         if let Some(base) = std::env::var_os(env_key) {
-            let jb = PathBuf::from(base).join("JetBrains");
+            let base_path = PathBuf::from(&base);
+            let jb = base_path.join("JetBrains");
             if let Ok(entries) = std::fs::read_dir(&jb) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -96,10 +127,13 @@ fn detect_phpstorm_candidates() -> Vec<PathBuf> {
                     }
                 }
             }
-            let toolbox_root = PathBuf::from(std::env::var_os(env_key).unwrap_or_default())
-                .join("Programs")
-                .join("PhpStorm");
-            out.push(toolbox_root.join("bin").join("phpstorm64.exe"));
+            out.push(
+                base_path
+                    .join("Programs")
+                    .join("PhpStorm")
+                    .join("bin")
+                    .join("phpstorm64.exe"),
+            );
         }
     }
     out
@@ -109,26 +143,35 @@ fn detect_phpstorm_candidates() -> Vec<PathBuf> {
 /// Never modifies `PATH` or registry.
 pub fn detect_installed_editors() -> Vec<DetectedEditor> {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let pf86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+    let pf = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                Some(PathBuf::from(r"C:\Program Files"))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
+    let pf86 = std::env::var_os("ProgramFiles(x86)")
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                Some(PathBuf::from(r"C:\Program Files (x86)"))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        });
 
     let mut editors = Vec::new();
 
     // VS Code
-    let mut vscode_cands = Vec::new();
-    if let Some(ref l) = local {
-        vscode_cands.push(
-            l.join("Programs")
-                .join("Microsoft VS Code")
-                .join("Code.exe"),
-        );
-    }
-    if let Some(ref p) = pf {
-        vscode_cands.push(p.join("Microsoft VS Code").join("Code.exe"));
-    }
-    if let Some(ref p) = pf86 {
-        vscode_cands.push(p.join("Microsoft VS Code").join("Code.exe"));
-    }
+    let vscode_cands = vscode_candidates(local.as_deref(), pf.as_deref(), pf86.as_deref());
     if let Some(exe) = first_existing(vscode_cands).or_else(|| query_app_paths_registry("Code.exe"))
     {
         editors.push(DetectedEditor {
@@ -139,14 +182,7 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
     }
 
     // Cursor
-    let mut cursor_cands = Vec::new();
-    if let Some(ref l) = local {
-        cursor_cands.push(l.join("Programs").join("cursor").join("Cursor.exe"));
-        cursor_cands.push(l.join("Programs").join("Cursor").join("Cursor.exe"));
-    }
-    if let Some(ref p) = pf {
-        cursor_cands.push(p.join("Cursor").join("Cursor.exe"));
-    }
+    let cursor_cands = cursor_candidates(local.as_deref(), pf.as_deref());
     if let Some(exe) =
         first_existing(cursor_cands).or_else(|| query_app_paths_registry("Cursor.exe"))
     {
@@ -255,5 +291,30 @@ mod tests {
         let existing_file = tmp.path().join("editor.exe");
         std::fs::write(&existing_file, b"stub").unwrap();
         assert!(open_project_dir_with_editor(&existing_file, &tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn vscode_and_cursor_candidates_cover_standard_install_paths() {
+        let local = Path::new(r"C:\Users\dev\AppData\Local");
+        let pf = Path::new(r"C:\Program Files");
+        let pf86 = Path::new(r"C:\Program Files (x86)");
+
+        let vscode = vscode_candidates(Some(local), Some(pf), Some(pf86));
+        assert_eq!(
+            vscode,
+            vec![
+                local
+                    .join("Programs")
+                    .join("Microsoft VS Code")
+                    .join("Code.exe"),
+                pf.join("Microsoft VS Code").join("Code.exe"),
+                pf86.join("Microsoft VS Code").join("Code.exe"),
+            ]
+        );
+
+        let cursor = cursor_candidates(Some(local), Some(pf));
+        assert!(cursor.contains(&local.join("Programs").join("cursor").join("Cursor.exe")));
+        assert!(cursor.contains(&local.join("Programs").join("Cursor").join("Cursor.exe")));
+        assert!(cursor.contains(&pf.join("Cursor").join("Cursor.exe")));
     }
 }

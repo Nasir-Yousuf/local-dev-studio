@@ -68,6 +68,7 @@ import {
   listProcesses,
   listRuntimes,
   openApprovedExternalUrl,
+  openDataRootFolder,
   openPhpMyAdminInChrome,
   previewHostsBackupRestore,
   previewHostsDiff,
@@ -116,7 +117,7 @@ import { CommandPalette, type CommandPaletteItem } from "./components/CommandPal
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ErrorExplainerButton } from "./components/ErrorExplainerButton";
 import { PageBanner } from "./components/PageBanner";
-import { checkRuntimeUpdates, type RuntimeUpdateReport } from "./api/tools";
+import { checkRuntimeUpdates, getMailCatcherStatus, startMailCatcher, stopMailCatcher, type MailCatcherStatus, type RuntimeUpdateReport } from "./api/tools";
 import { MailCatcherPanel } from "./features/mail/MailCatcherPanel";
 import { DoctorView } from "./features/doctor/DoctorView";
 import { DomainsPanel } from "./features/domains/DomainsPanel";
@@ -127,6 +128,8 @@ import { useNotifications } from "./hooks/useNotifications";
 import { useOnboarding } from "./hooks/useOnboarding";
 import { useStackStatus } from "./hooks/useStackStatus";
 import { useTheme } from "./hooks/useTheme";
+import { useTechnicalDetails } from "./hooks/useTechnicalDetails";
+import { stripVerbatimPath } from "./utils/format";
 import { ProjectTerminalPanel } from "./features/projects/ProjectTerminalPanel";
 import {
   listProjectServers,
@@ -214,6 +217,7 @@ export default function App() {
   const bridgeAvailable = hasTauriBridge();
   const [section, setSection] = useState<NavSection>("overview");
   const [runtimeTab, setRuntimeTab] = useState<RuntimeTab>("quick");
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
   const [globalQuery, setGlobalQuery] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [updateReport, setUpdateReport] = useState<RuntimeUpdateReport | null>(null);
@@ -222,8 +226,11 @@ export default function App() {
   const [initialProjectId, setInitialProjectId] = useState<string | null>(null);
   const [terminalProject, setTerminalProject] = useState<{ id: string; name: string } | null>(null);
   const [phpMyAdminStatus, setPhpMyAdminStatus] = useState<PhpMyAdminStatus | null>(null);
+  const [mailCatcherStatus, setMailCatcherStatus] = useState<MailCatcherStatus | null>(null);
   const [homeProjects, setHomeProjects] = useState<ProjectSummaryView[]>([]);
   const [homeProjectServers, setHomeProjectServers] = useState<Record<string, ProjectServerStatus>>({});
+  const { showTechnicalDetails, setShowTechnicalDetails, toggleTechnicalDetails } =
+    useTechnicalDetails();
   const [userName, setUserName] = useState<string>(() => {
     try {
       return localStorage.getItem("localdev.displayName") || "Developer";
@@ -390,6 +397,7 @@ export default function App() {
         listProjects(),
         listProjectServers(),
         getPhpMyAdminStatus(),
+        getMailCatcherStatus(),
       ]);
 
       const doc = pick(results[0], "Doctor");
@@ -403,6 +411,7 @@ export default function App() {
       const projList = pick(results[8], "Projects");
       const projSrvList = pick(results[9], "Dev Servers");
       const pmaData = pick(results[10], "phpMyAdmin");
+      const mailData = pick(results[11], "Mail Catcher");
 
       if (doc) setDoctor(doc);
       if (cfg) {
@@ -421,6 +430,7 @@ export default function App() {
       if (apData) setApacheOverview(apData);
       if (myData) setMysqlOverview(myData);
       if (pmaData) setPhpMyAdminStatus(pmaData);
+      if (mailData) setMailCatcherStatus(mailData);
       if (projList) setHomeProjects(projList);
       if (projSrvList) {
         const srvMap: Record<string, ProjectServerStatus> = {};
@@ -439,6 +449,34 @@ export default function App() {
       setLoading(false);
     }
   }
+
+  function handleCheckUpdates() {
+    if (!ensureBridge()) return;
+    setCheckingUpdates(true);
+    void checkRuntimeUpdates()
+      .then((rep) => {
+        setUpdateReport(rep);
+        const avail = rep.items.filter((i) => i.update_available).length;
+        setNotice(
+          avail > 0
+            ? `${avail} runtime update(s) available (manual upgrade only).`
+            : "Official feeds checked: installed runtimes are up to date.",
+        );
+      })
+      .catch((e) => setError(formatError(e)))
+      .finally(() => setCheckingUpdates(false));
+  }
+
+  // Reset the main content scroll position to top whenever switching pages or runtime tabs
+  useEffect(() => {
+    const el = mainScrollRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: 0, behavior: "instant" });
+    } else {
+      el.scrollTop = 0;
+    }
+  }, [section, runtimeTab]);
 
   // Lazy-load section-specific IPC data when navigating between tabs
   useEffect(() => {
@@ -859,21 +897,21 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top Header matching Image 1 */}
-        <header className="studio-header relative z-20 flex items-center justify-between gap-3 px-5 py-2.5">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <h1 className="truncate text-[17px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100">
+        {/* Top Header — responsive down to 900px window minWidth */}
+        <header className="studio-header relative z-20 flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 lg:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <h1 className="truncate text-[16px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100 lg:text-[17px]">
               {pageTitleMap[section]}
             </h1>
-            <span className={headerStatusTone.pill}>
+            <span className={`shrink-0 ${headerStatusTone.pill}`}>
               <span className={`h-1.5 w-1.5 rounded-full ${headerStatusTone.dot}`} />
               {headerStatusLabel}
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 lg:gap-2">
             {/* Search Input */}
-            <div className="relative hidden w-56 sm:block lg:w-64">
+            <div className="relative hidden w-40 sm:block md:w-48 lg:w-64">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
@@ -890,7 +928,7 @@ export default function App() {
                 placeholder="Search projects..."
                 className="w-full rounded-md border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] py-1.5 pl-8 pr-10 text-[12px] text-[var(--ld-text)] placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
               />
-              <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 -translate-y-1/2">
+              <span className="ld-kbd pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 lg:inline-flex">
                 Ctrl+K
               </span>
               {searchResults.length > 0 && (
@@ -916,7 +954,7 @@ export default function App() {
               aria-label={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
               title={isDarkEffective ? "Switch to Light Mode" : "Switch to Dark Mode"}
               onClick={() => setThemeMode(isDarkEffective ? "light" : "dark")}
-              className="ld-btn h-8 w-8 p-0"
+              className="ld-btn h-8 w-8 shrink-0 p-0"
             >
               {isDarkEffective ? (
                 <Sun className="h-3.5 w-3.5 text-amber-400" />
@@ -925,7 +963,7 @@ export default function App() {
               )}
             </button>
 
-            <div className="relative">
+            <div className="relative shrink-0">
               <button
                 type="button"
                 aria-label="Notifications"
@@ -975,54 +1013,33 @@ export default function App() {
 
             <button
               type="button"
-              disabled={!bridgeAvailable || checkingUpdates}
-              onClick={() => {
-                if (!ensureBridge()) return;
-                setCheckingUpdates(true);
-                void checkRuntimeUpdates()
-                  .then((rep) => {
-                    setUpdateReport(rep);
-                    const avail = rep.items.filter((i) => i.update_available).length;
-                    setNotice(
-                      avail > 0
-                        ? `${avail} runtime update(s) available (manual upgrade only).`
-                        : "Official feeds checked: installed runtimes are up to date.",
-                    );
-                  })
-                  .catch((e) => setError(formatError(e)))
-                  .finally(() => setCheckingUpdates(false));
-              }}
-              title="Check official feeds for patch updates (read-only)"
-              className="ld-btn hidden h-8 md:inline-flex"
-            >
-              {checkingUpdates ? "Checking…" : "Check Updates"}
-            </button>
-
-            <button
-              type="button"
               onClick={() => void refreshAll()}
               disabled={!bridgeAvailable || loading}
               title="Refresh"
               aria-label="Refresh"
-              className="ld-btn h-8 w-8 p-0"
+              className="ld-btn h-8 w-8 shrink-0 p-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             </button>
 
             <button
               type="button"
+              aria-label="New Laravel Project"
               onClick={() => {
                 setAutoOpenCreateKey((k) => k + 1);
                 setSection("projects");
               }}
-              className="ld-btn-primary h-8 whitespace-nowrap"
+              className="ld-btn-primary h-8 shrink-0 whitespace-nowrap px-2.5 lg:px-3"
             >
-              + New Laravel Project
+              + New <span className="hidden xl:inline">Laravel </span>Project
             </button>
           </div>
         </header>
 
-        <div className="studio-content flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div
+          ref={mainScrollRef}
+          className="studio-content flex-1 space-y-4 overflow-y-auto px-5 py-4"
+        >
           {!bridgeAvailable && (
             <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2 text-[11.5px] text-amber-800 backdrop-blur-sm dark:border-amber-400/25 dark:text-amber-200">
               <span>
@@ -1173,8 +1190,18 @@ export default function App() {
               icon={<Activity className="h-5 w-5" />}
               iconGradient="from-emerald-500 to-teal-600"
               title="System Doctor"
-              subtitle="Live Windows prerequisites, elevated helper verification, port conflicts, and storage health."
+              subtitle="Live Windows prerequisites, port checks, and storage health."
               badge={doctor ? (doctor.is_loopback_bind ? "Loopback Safe" : "Check Bindings") : "Diagnostics"}
+              actions={
+                <button
+                  type="button"
+                  aria-pressed={showTechnicalDetails}
+                  onClick={toggleTechnicalDetails}
+                  className="ld-btn px-2.5 py-1 text-[11px]"
+                >
+                  {showTechnicalDetails ? "Simple Mode" : "Technical Details"}
+                </button>
+              }
             />
           )}
           {section === "databases" && (
@@ -1184,6 +1211,16 @@ export default function App() {
               title="Databases"
               subtitle="Manage MySQL 8.4 LTS instances, databases, scoped users, verified backups, and server logs."
               badge="MySQL 8.4 LTS"
+              actions={
+                <button
+                  type="button"
+                  aria-pressed={showTechnicalDetails}
+                  onClick={toggleTechnicalDetails}
+                  className="ld-btn px-2.5 py-1 text-[11px]"
+                >
+                  {showTechnicalDetails ? "Simple Mode" : "Technical Details"}
+                </button>
+              }
             />
           )}
           {section === "runtimes" && (
@@ -1193,6 +1230,16 @@ export default function App() {
               title="Runtime Manager"
               subtitle="One-click Quick Setup, isolated PHP, Composer, Apache, MySQL runtimes, and verified archive imports."
               badge="Isolated Stack"
+              actions={
+                <button
+                  type="button"
+                  aria-pressed={showTechnicalDetails}
+                  onClick={toggleTechnicalDetails}
+                  className="ld-btn px-2.5 py-1 text-[11px]"
+                >
+                  {showTechnicalDetails ? "Simple Mode" : "Technical Details"}
+                </button>
+              }
             />
           )}
           {section === "domains" && (
@@ -1242,9 +1289,12 @@ export default function App() {
               mysqlOverview={mysqlOverview}
               apacheOverview={apacheOverview}
               stackStatus={stackStatus}
+              mailCatcherStatus={mailCatcherStatus}
               logs={logs}
               projects={homeProjects}
               projectServers={homeProjectServers}
+              dataRoot={stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev")}
+              showTechnicalDetails={showTechnicalDetails}
               busy={loading}
               onCreateProject={() => {
                 setAutoOpenCreateKey((k) => k + 1);
@@ -1279,6 +1329,57 @@ export default function App() {
                 setRuntimeTab("mysql");
                 setSection("databases");
               }}
+              onOpenDoctor={() => setSection("doctor")}
+              onOpenMailCatcher={() => setSection("processes")}
+              onStartAll={() => {
+                setLoading(true);
+                setError(null);
+                void startStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onStopAll={() => {
+                setLoading(true);
+                setError(null);
+                void stopStackAll()
+                  .then((rep) => {
+                    setLastStackReport(rep);
+                    if (rep.succeeded) setNotice(rep.message);
+                    else setError(rep.message);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onOpenPhpMyAdmin={() => {
+                if (!bridgeAvailable) {
+                  setRuntimeTab("mysql");
+                  setSection("databases");
+                  return;
+                }
+                setLoading(true);
+                setError(null);
+                void openPhpMyAdminInChrome()
+                  .then((st) => {
+                    setPhpMyAdminStatus(st);
+                    setNotice(st.url ? `phpMyAdmin opened at ${st.url}.` : "phpMyAdmin launched.");
+                  })
+                  .catch(() => {
+                    setRuntimeTab("mysql");
+                    setSection("databases");
+                  })
+                  .finally(() => setLoading(false));
+              }}
+              onOpenDataRoot={() => {
+                void openDataRootFolder().catch((e) => setError(formatError(e)));
+              }}
+              onRequestPortChange={requestPortChange}
               onToggleApache={(start) => {
                 setLoading(true);
                 setError(null);
@@ -1302,6 +1403,25 @@ export default function App() {
                   })
                   .catch((e) => setError(formatError(e)))
                   .finally(() => setLoading(false));
+              }}
+              onToggleMailCatcher={(start) => {
+                setLoading(true);
+                setError(null);
+                void (start ? startMailCatcher(1025) : stopMailCatcher())
+                  .then((st) => {
+                    setMailCatcherStatus(st);
+                    setNotice(start ? `Mail Catcher listening on :${st.port}.` : "Mail Catcher stopped.");
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onEditorError={(msg) => {
+                setNotice(null);
+                setError(msg);
+              }}
+              onEditorOpened={(editorName) => {
+                setError(null);
+                setNotice(`Opened project in ${editorName}.`);
               }}
             />
           )}
@@ -1351,6 +1471,7 @@ export default function App() {
               onboardingStatus={onboardingStatus}
               stackStatus={stackStatus}
               lastStackReport={lastStackReport}
+              showTechnicalDetails={showTechnicalDetails}
               onManageRuntimes={() => setSection("runtimes")}
               onOpenWizard={() => openWizardAt(1)}
               onStartAll={() => {
@@ -1394,6 +1515,11 @@ export default function App() {
               mysqlOverview={mysqlOverview}
               apacheInstalled={(apacheOverview?.managed.length ?? 0) > 0}
               autoOpenCreateKey={autoOpenCreateKey}
+              onAutoOpenHandled={() => setAutoOpenCreateKey(0)}
+              onProjectsChanged={(list, srvMap) => {
+                setHomeProjects(list);
+                setHomeProjectServers(srvMap);
+              }}
               initialProjectId={initialProjectId}
               onInitialProjectHandled={() => setInitialProjectId(null)}
               onNotify={(msg) => {
@@ -1483,6 +1609,15 @@ export default function App() {
                     {t.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  disabled={!bridgeAvailable || checkingUpdates}
+                  onClick={handleCheckUpdates}
+                  title="Check official feeds for patch updates (read-only)"
+                  className="ld-btn ml-auto h-7 px-2.5 text-[11px]"
+                >
+                  {checkingUpdates ? "Checking…" : "Check Updates"}
+                </button>
               </div>
 
               {runtimeTab === "quick" && (
@@ -1591,6 +1726,7 @@ export default function App() {
                 overview={phpOverview}
                 caBundle={caBundle}
                 busy={loading}
+                showTechnicalDetails={showTechnicalDetails}
                 onSetActive={(runtimeId) => {
                   setLoading(true);
                   setError(null);
@@ -2428,6 +2564,11 @@ export default function App() {
               draftSettings={draftSettings}
               onChangeDraft={setDraftSettings}
               onSaveSettings={(e) => void handleSaveSettings(e)}
+              bridgeAvailable={bridgeAvailable}
+              checkingUpdates={checkingUpdates}
+              onCheckUpdates={handleCheckUpdates}
+              showTechnicalDetails={showTechnicalDetails}
+              onChangeShowTechnicalDetails={setShowTechnicalDetails}
             />
           )}
         </div>

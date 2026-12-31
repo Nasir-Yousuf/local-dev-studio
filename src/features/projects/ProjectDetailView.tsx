@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
@@ -13,19 +13,20 @@ import {
   Folder,
   FolderOpen,
   Globe,
-  Lock,
+  MoreHorizontal,
   Play,
   RefreshCw,
   RotateCw,
-  Server,
   Square,
   Trash2,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { EditorPickerButton } from "../../components/EditorPickerButton";
 import { hasTauriBridge, tauriInvoke } from "../../api/client";
 import {
   applyProjectEnvSync,
+  fixPhpLaravelExtensions,
   getProjectEnvDbSyncStatus,
   previewProjectEnvSync,
 } from "../../api/projects";
@@ -55,8 +56,9 @@ import type {
 import { ProjectEnvEditor } from "./ProjectEnvEditor";
 import { ProjectHealthStrip } from "./ProjectHealthStrip";
 import { ProjectTerminalPanel } from "./ProjectTerminalPanel";
+import { stripVerbatimPath } from "../../utils/format";
 
-type DetailTab = "overview" | "runtime" | "domain" | "database" | "artisan" | "env" | "logs";
+type DetailTab = "overview" | "env" | "database" | "domain" | "logs_runtime";
 
 interface ProjectDetailViewProps {
   detail: ProjectDetailView;
@@ -93,6 +95,8 @@ interface ProjectDetailViewProps {
   onClearEnvPreview: () => void;
   onReadLog: (id: string, filename: string, offset: number) => void;
   onRequestUnregister: (id: string, name: string) => void;
+  onNotify?: (msg: string) => void;
+  onError?: (msg: string) => void;
 }
 
 const SAFE_ARTISAN_BUTTONS: { label: string; action: ArtisanAction }[] = [
@@ -141,6 +145,8 @@ export function ProjectDetailView({
   onClearEnvPreview,
   onReadLog,
   onRequestUnregister,
+  onNotify,
+  onError,
 }: ProjectDetailViewProps) {
   const { summary, discovery, compatibility, log_files } = detail;
   const [tab, setTab] = useState<DetailTab>("overview");
@@ -267,24 +273,62 @@ export function ProjectDetailView({
   const [confirmKeyGen, setConfirmKeyGen] = useState(false);
   const [selectedLog, setSelectedLog] = useState(log_files[0]?.name ?? "laravel.log");
   const [copiedField, setCopiedField] = useState<"url" | "path" | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [fixingExts, setFixingExts] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
 
   const tabs: { id: DetailTab; label: string }[] = [
     { id: "overview", label: "Overview" },
-    { id: "runtime", label: "Runtime" },
     { id: "env", label: ".env" },
-    { id: "artisan", label: "Artisan" },
-    { id: "logs", label: "Logs" },
-    { id: "domain", label: "Domain" },
     { id: "database", label: "Database" },
+    { id: "domain", label: "Domain & HTTPS" },
+    { id: "logs_runtime", label: "Logs & Runtime" },
   ];
 
-  const isRunning = Boolean(serverStatus?.running || summary.vhost_enabled);
-  const displayUrl = serverStatus?.url ?? summary.effective_url ?? (summary.domain ? `http://${summary.domain}` : "—");
-  const serverLabel = serverStatus?.running
-    ? `Artisan (:${serverStatus.port ?? 8000})`
-    : summary.vhost_id
-      ? `Apache${summary.vhost_enabled ? " (enabled)" : " (disabled)"}`
-      : "Stopped";
+  const isRunning = Boolean(
+    serverStatus?.running || (summary.vhost_enabled && summary.domain_state === "Active"),
+  );
+  const displayUrl =
+    serverStatus?.running && serverStatus.url
+      ? serverStatus.url
+      : summary.effective_url ?? (summary.domain ? `http://${summary.domain}` : "—");
+  const dbSummary = discovery.database.connection
+    ? `${discovery.database.connection.toUpperCase()}${discovery.database.database ? ` · ${discovery.database.database}` : ""}`
+    : summary.db_name
+      ? `MySQL · ${summary.db_name}`
+      : "Not configured";
+
+  function handleFixExtensions() {
+    if (!summary.php_runtime_id) return;
+    setFixingExts(true);
+    void fixPhpLaravelExtensions(summary.php_runtime_id)
+      .then(() => {
+        onNotify?.(
+          `Enabled required Laravel PHP extensions and CA bundle on ${summary.php_runtime_id}.`,
+        );
+        onCheckHealth(summary.id);
+      })
+      .catch((e) => onError?.(extractErrMessage(e)))
+      .finally(() => setFixingExts(false));
+  }
 
   function copyText(field: "url" | "path", value: string) {
     void navigator.clipboard?.writeText(value);
@@ -293,236 +337,264 @@ export function ProjectDetailView({
   }
 
   return (
-    <div className="space-y-4 text-xs">
-      {/* Top Inspector Header (Image 2 style) */}
-      <div className="space-y-3 border-b border-[var(--ld-border)] pb-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={onBack}
-              className="ld-btn px-2 py-1 text-[11px] xl:hidden"
-              aria-label="Back to projects list"
-            >
-              <ArrowLeft className="h-3 w-3" /> Back
-            </button>
-            <Folder className="h-5 w-5 text-slate-500 dark:text-zinc-300" />
-            <h2 className="text-[19px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100">
-              {summary.name}
-            </h2>
+    <div className="space-y-3 text-xs">
+      {/* Single Clean Action Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--ld-border)] pb-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onBack}
+            className="ld-btn px-2 py-1 text-[11px] lg:hidden"
+            aria-label="Back to projects list"
+          >
+            <ArrowLeft className="h-3 w-3" /> Back
+          </button>
+          <Folder className="h-4.5 w-4.5 shrink-0 text-slate-500 dark:text-zinc-300" />
+          <h2 className="truncate text-[18px] font-semibold tracking-tight text-slate-900 dark:text-zinc-100">
+            {summary.name}
+          </h2>
+          <span
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+              isRunning
+                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                : "bg-slate-200/70 text-slate-600 dark:bg-zinc-700/50 dark:text-zinc-300"
+            }`}
+          >
             <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                isRunning
-                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
-                  : "bg-slate-200/70 text-slate-600 dark:bg-zinc-700/50 dark:text-zinc-300"
+              className={`h-1.5 w-1.5 rounded-full ${
+                isRunning ? "bg-emerald-500" : "bg-slate-400 dark:bg-zinc-500"
               }`}
-            >
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  isRunning ? "bg-emerald-500" : "bg-slate-400 dark:bg-zinc-500"
-                }`}
-              />
-              {isRunning ? "Running" : "Stopped"}
-            </span>
-            <ProjectHealthStrip project={summary} />
-          </div>
-          <div className="flex items-center gap-1.5">
-            <EditorPickerButton projectId={summary.id} />
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onRequestUnregister(summary.id, summary.name)}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 cursor-pointer"
-            >
-              <Trash2 className="h-3 w-3" /> Remove
-            </button>
-          </div>
+            />
+            {isRunning ? "Running" : "Stopped"}
+          </span>
         </div>
 
-        {/* Action Toolbar */}
-        <div className="flex flex-wrap items-center gap-2">
-          {displayUrl !== "—" && onOpenInBrowser && (
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          {isRunning && displayUrl !== "—" && onOpenInBrowser ? (
             <button
               type="button"
               disabled={busy}
               onClick={() => onOpenInBrowser(displayUrl)}
-              className="ld-btn"
+              className="ld-btn-primary h-8 px-3 py-1"
             >
               <ExternalLink className="h-3.5 w-3.5" /> Open in Browser
             </button>
-          )}
+          ) : onStartServer ? (
+            <button
+              type="button"
+              disabled={busy || !summary.php_runtime_id}
+              onClick={() => onStartServer(summary.id)}
+              className="ld-btn-primary h-8 px-3 py-1"
+            >
+              <Play className="h-3.5 w-3.5" /> Start
+            </button>
+          ) : null}
+
+          <EditorPickerButton
+            projectId={summary.id}
+            onError={onError}
+            onOpened={(editorName) => onNotify?.(`Opened project in ${editorName}.`)}
+          />
+
           <button
             type="button"
             disabled={busy}
             onClick={() => onOpenFolder(summary.id)}
-            className="ld-btn"
+            className="ld-btn h-8 px-2.5 py-1"
           >
-            <FolderOpen className="h-3.5 w-3.5" /> Open Folder
+            <FolderOpen className="h-3.5 w-3.5" /> Folder
           </button>
-          {serverStatus?.running ? (
-            <>
-              {onRestartServer && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onRestartServer(summary.id)}
-                  className="ld-btn"
-                >
-                  <RotateCw className="h-3.5 w-3.5" /> Restart
-                </button>
-              )}
-              {onStopServer && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onStopServer(summary.id)}
-                  className="ld-btn"
-                >
-                  <Square className="h-3.5 w-3.5" /> Stop
-                </button>
-              )}
-            </>
-          ) : (
-            onStartServer && (
-              <button
-                type="button"
-                disabled={busy || !summary.php_runtime_id}
-                onClick={() => onStartServer(summary.id)}
-                className="ld-btn-primary py-1.5"
+
+          <div ref={menuRef} className="relative">
+            <button
+              type="button"
+              aria-label="More project actions"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              onClick={() => setMenuOpen((v) => !v)}
+              className="ld-btn h-8 w-8 p-0"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </button>
+            {menuOpen && (
+              <div
+                role="menu"
+                className="ld-card absolute right-0 top-[calc(100%+4px)] z-30 min-w-[168px] py-1 shadow-lg"
               >
-                <Play className="h-3.5 w-3.5" /> Start
-              </button>
-            )
-          )}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => onCheckHealth(summary.id)}
-            className="ld-btn"
-          >
-            <Activity className="h-3.5 w-3.5" /> Health Check
-          </button>
+                {serverStatus?.running && onRestartServer && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRestartServer(summary.id);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
+                  >
+                    <RotateCw className="h-3.5 w-3.5 text-slate-400" /> Restart
+                  </button>
+                )}
+                {serverStatus?.running && onStopServer && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onStopServer(summary.id);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
+                  >
+                    <Square className="h-3.5 w-3.5 text-slate-400" /> Stop
+                  </button>
+                )}
+                {!isRunning && displayUrl !== "—" && onOpenInBrowser && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={busy}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onOpenInBrowser(displayUrl);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-slate-400" /> Open in Browser
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={busy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onCheckHealth(summary.id);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] hover:bg-[var(--ld-bg-hover)] cursor-pointer"
+                >
+                  <Activity className="h-3.5 w-3.5 text-slate-400" /> Health Check
+                </button>
+                <div className="my-1 border-t border-[var(--ld-border)]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={busy}
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onRequestUnregister(summary.id, summary.name);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[11.5px] text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" /> Remove
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Project Details Key-Value Hairline Table (Image 2 style) */}
-      <div className="space-y-1">
-        <div className="mb-1.5 text-[12px] font-semibold text-slate-900 dark:text-zinc-200">
-          Project Details
-        </div>
-        <div className="divide-y divide-[var(--ld-border)] border-t border-b border-[var(--ld-border)] text-[12px]">
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">URL</span>
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-mono text-slate-900 dark:text-zinc-100">
-                {displayUrl}
-              </span>
-              {displayUrl !== "—" && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="Copy URL"
-                    onClick={() => copyText("url", displayUrl)}
-                    className="text-slate-400 hover:text-slate-700 dark:hover:text-zinc-100 cursor-pointer"
-                  >
-                    {copiedField === "url" ? (
-                      <Check className="h-3.5 w-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  {onOpenInBrowser && (
-                    <button
-                      type="button"
-                      aria-label="Open URL"
-                      onClick={() => onOpenInBrowser(displayUrl)}
-                      className="text-slate-400 hover:text-blue-500 cursor-pointer"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">Path</span>
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate font-mono text-slate-800 dark:text-zinc-200">
-                {summary.root_path}
-              </span>
+      {/* Compact 2-Row Horizontal Metadata Strip */}
+      <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] px-3.5 py-2.5 sm:grid-cols-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="w-16 shrink-0 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+            URL
+          </span>
+          <span className="truncate font-mono text-[11.5px] text-slate-900 dark:text-zinc-100">
+            {displayUrl}
+          </span>
+          {displayUrl !== "—" && (
+            <div className="ml-auto flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                aria-label="Copy Path"
-                onClick={() => copyText("path", summary.root_path)}
+                aria-label="Copy URL"
+                onClick={() => copyText("url", displayUrl)}
                 className="text-slate-400 hover:text-slate-700 dark:hover:text-zinc-100 cursor-pointer"
               >
-                {copiedField === "path" ? (
+                {copiedField === "url" ? (
                   <Check className="h-3.5 w-3.5 text-emerald-500" />
                 ) : (
                   <Copy className="h-3.5 w-3.5" />
                 )}
               </button>
+              {onOpenInBrowser && (
+                <button
+                  type="button"
+                  aria-label="Open URL"
+                  onClick={() => onOpenInBrowser(displayUrl)}
+                  className="text-slate-400 hover:text-blue-500 cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
-          </div>
+          )}
+        </div>
 
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">PHP Version</span>
-            <div className="flex items-center gap-2">
-              <select
-                aria-label="PHP Version"
-                value={phpDraft}
-                disabled={busy}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setPhpDraft(next);
-                  onUpdateRuntimes(summary.id, next || null, compDraft || null);
-                }}
-                className="rounded border border-[var(--ld-border-strong)] bg-[var(--ld-bg-subtle)] px-2.5 py-1 text-[11.5px] font-medium text-slate-900 dark:text-zinc-100"
-              >
-                <option value="">(Unassigned)</option>
-                {phpRuntimeIds.map((id) => (
-                  <option key={id} value={id}>
-                    {id}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="w-16 shrink-0 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+            PHP
+          </span>
+          <select
+            aria-label="PHP Version"
+            value={phpDraft}
+            disabled={busy}
+            onChange={(e) => {
+              const next = e.target.value;
+              setPhpDraft(next);
+              onUpdateRuntimes(summary.id, next || null, compDraft || null);
+            }}
+            className="min-w-0 flex-1 rounded border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-2 py-0.5 text-[11.5px] font-medium text-slate-900 dark:text-zinc-100"
+          >
+            <option value="">(Unassigned)</option>
+            {phpRuntimeIds.map((id) => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ))}
+          </select>
+        </div>
 
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">Database</span>
-            <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-zinc-200">
-              <Database className="h-3.5 w-3.5 text-slate-400" />
-              {discovery.database.connection
-                ? `${discovery.database.connection.toUpperCase()}${discovery.database.database ? ` · ${discovery.database.database}` : ""}`
-                : summary.db_name
-                  ? `MySQL · ${summary.db_name}`
-                  : "Not configured"}
-            </span>
-          </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="w-16 shrink-0 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+            Database
+          </span>
+          <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-[var(--ld-border)] bg-[var(--ld-bg-card)] px-2 py-0.5 text-[11px] font-medium text-slate-800 dark:text-zinc-200">
+            <Database className="h-3 w-3 shrink-0 text-slate-400" />
+            <span className="truncate">{dbSummary}</span>
+          </span>
+        </div>
 
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">Server</span>
-            <span className="inline-flex items-center gap-1.5 text-slate-800 dark:text-zinc-200">
-              <Server className="h-3.5 w-3.5 text-slate-400" />
-              {serverLabel}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-[120px_1fr] items-center gap-3 py-2">
-            <span className="text-slate-500 dark:text-zinc-400">SSL</span>
-            <span className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-300">
-              <Lock className="h-3.5 w-3.5 text-slate-400" />
-              HTTP (Loopback Only)
-            </span>
-          </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="w-16 shrink-0 text-[11px] font-medium text-slate-500 dark:text-zinc-400">
+            Path
+          </span>
+          <span
+            title={stripVerbatimPath(summary.root_path)}
+            className="truncate font-mono text-[11px] text-slate-700 dark:text-zinc-300"
+          >
+            {stripVerbatimPath(summary.root_path)}
+          </span>
+          <button
+            type="button"
+            aria-label="Copy Path"
+            onClick={() => copyText("path", stripVerbatimPath(summary.root_path))}
+            className="ml-auto shrink-0 text-slate-400 hover:text-slate-700 dark:hover:text-zinc-100 cursor-pointer"
+          >
+            {copiedField === "path" ? (
+              <Check className="h-3.5 w-3.5 text-emerald-500" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+          </button>
         </div>
       </div>
 
-      {/* Segmented Pill Tabs (Image 2 style) */}
-      <div className="grid grid-cols-4 gap-1 rounded-lg border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] p-1 sm:grid-cols-7">
+      {/* Health chain indicator (kept strictly in Detail view) */}
+      <ProjectHealthStrip project={summary} />
+
+      {/* 5 Clean Consolidated Tabs */}
+      <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] p-1 sm:grid-cols-5">
         {tabs.map((t) => (
           <button
             key={t.id}
@@ -531,7 +603,7 @@ export function ProjectDetailView({
               setTab(t.id);
               if (t.id === "env" && !envView) onLoadEnv(summary.id, []);
             }}
-            className={`rounded-md px-2.5 py-1.5 text-[11.5px] font-medium transition cursor-pointer ${
+            className={`truncate rounded-md px-2.5 py-1.5 text-[11.5px] font-medium transition cursor-pointer ${
               tab === t.id
                 ? "bg-[var(--ld-bg-card)] text-slate-900 shadow-sm dark:bg-zinc-600/80 dark:text-white"
                 : "text-slate-500 hover:text-slate-800 dark:text-zinc-400 dark:hover:text-zinc-200"
@@ -576,6 +648,19 @@ export function ProjectDetailView({
                         <div className="text-[10px] text-slate-500">{c.remediation}</div>
                       )}
                     </div>
+                    {c.id === "php_extensions" &&
+                      c.status !== "compatible" &&
+                      summary.php_runtime_id && (
+                        <button
+                          type="button"
+                          disabled={busy || fixingExts}
+                          onClick={handleFixExtensions}
+                          className="ld-btn-primary shrink-0 px-2.5 py-1 text-[11px]"
+                        >
+                          <Wrench className="h-3 w-3" />
+                          {fixingExts ? "Fixing…" : "Fix Extensions Now"}
+                        </button>
+                      )}
                   </div>
                 ))}
               </div>
@@ -590,11 +675,16 @@ export function ProjectDetailView({
           </div>
         )}
 
-        {tab === "runtime" && (
-          <div className="space-y-3">
-            <p className="text-[11px] text-slate-500">
-              Per-project runtime assignment never changes your global default PHP selection.
-            </p>
+        {tab === "logs_runtime" && (
+          <div className="space-y-4">
+            {/* Runtime & Team Manifest */}
+            <div className="space-y-2.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                Runtime &amp; Manifest
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Per-project runtime assignment never changes your global default PHP selection.
+              </p>
             <div className="flex flex-wrap items-end gap-2">
               <label className="space-y-1">
                 <span className="block text-[10px] font-medium">PHP Runtime</span>
@@ -689,6 +779,7 @@ export function ProjectDetailView({
                 </pre>
               </div>
             )}
+            </div>
           </div>
         )}
 
@@ -921,9 +1012,14 @@ export function ProjectDetailView({
           </div>
         )}
 
-        {tab === "artisan" && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap gap-1.5">
+        {tab === "logs_runtime" && (
+          <div className="space-y-4 border-t border-[var(--ld-border)] pt-3">
+            {/* Artisan Quick Actions */}
+            <div className="space-y-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+                Artisan Commands
+              </div>
+              <div className="flex flex-wrap gap-1.5">
               {SAFE_ARTISAN_BUTTONS.map((btn) => (
                 <button
                   key={btn.label}
@@ -1033,6 +1129,7 @@ export function ProjectDetailView({
                   : ""}
               </pre>
             )}
+            </div>
           </div>
         )}
 
@@ -1059,8 +1156,11 @@ export function ProjectDetailView({
           </div>
         )}
 
-        {tab === "logs" && (
-          <div className="space-y-2">
+        {tab === "logs_runtime" && (
+          <div className="space-y-2 border-t border-[var(--ld-border)] pt-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-zinc-400">
+              Application Logs
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <select
                 value={selectedLog}
