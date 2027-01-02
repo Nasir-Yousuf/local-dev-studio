@@ -322,6 +322,8 @@ export default function App() {
   const [bundledProgress, setBundledProgress] = useState<BundledStepProgress[]>([]);
   const [pending, setPending] = useState<PendingAction | null>(null);
   const loadedSectionsRef = useRef<Set<NavSection>>(new Set());
+  const smartStartAllRef = useRef<() => void>(() => {});
+  const smartStopAllRef = useRef<() => void>(() => {});
 
   async function loadSectionData(target: NavSection, failedSections?: string[]) {
     if (!bridgeAvailable) return;
@@ -546,23 +548,9 @@ export default function App() {
     });
     void listen<string>("localdev://tray-action", (event) => {
       if (event.payload === "start_all") {
-        void startStackAll()
-          .then((rep) => {
-            setLastStackReport(rep);
-            if (rep.succeeded) setNotice(rep.message);
-            else setError(rep.message);
-            return refreshAll();
-          })
-          .catch((e) => setError(formatError(e)));
+        smartStartAllRef.current();
       } else if (event.payload === "stop_all") {
-        void stopStackAll()
-          .then((rep) => {
-            setLastStackReport(rep);
-            if (rep.succeeded) setNotice(rep.message);
-            else setError(rep.message);
-            return refreshAll();
-          })
-          .catch((e) => setError(formatError(e)));
+        smartStopAllRef.current();
       }
     }).then((fn) => {
       unlistenTray = fn;
@@ -867,6 +855,11 @@ export default function App() {
     })();
   }
 
+  useEffect(() => {
+    smartStartAllRef.current = handleSmartStartAll;
+    smartStopAllRef.current = handleSmartStopAll;
+  });
+
   function handleOpenWeb() {
     if (activeOverviewProject) {
       const activeSrv = homeProjectServers[activeOverviewProject.id];
@@ -997,16 +990,23 @@ export default function App() {
     : "8.4.29";
   const cleanRoot = stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev");
 
+  const hasManagedApache = Boolean(apacheOverview?.managed.length);
+  const hasInitializedMysql = Boolean(mysqlOverview?.instances.some((i) => i.initialized));
+  const hasRelevantPortConflict =
+    doctor?.port_conflicts.some(
+      (c) =>
+        c.in_use &&
+        !(c.service === "apache" && !hasManagedApache) &&
+        !(c.service === "mysql" && !hasInitializedMysql),
+    ) ?? false;
   const coreReady = bridgeAvailable
     ? Boolean(phpOverview?.managed.length) &&
       Boolean(composerOverview?.managed.length) &&
       !(onboardingStatus?.data_root_missing ?? false) &&
-      !(doctor?.port_conflicts.some((c) => c.in_use) ?? false)
+      !hasRelevantPortConflict
     : true;
   const fullStackReady = bridgeAvailable
-    ? coreReady &&
-      Boolean(apacheOverview?.managed.length) &&
-      Boolean(mysqlOverview?.instances.some((i) => i.initialized))
+    ? coreReady && hasManagedApache && hasInitializedMysql
     : false;
   const statusDotClass = fullStackReady || coreReady ? "bg-emerald-500" : "bg-amber-500";
   const statusDotTitle = fullStackReady

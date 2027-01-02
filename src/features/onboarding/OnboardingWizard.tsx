@@ -170,16 +170,16 @@ export function OnboardingWizard({
       aria-modal="true"
       aria-labelledby="onboarding-title"
     >
-      <div className="glass-card flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 text-xs shadow-2xl">
+      <div className="glass-card flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--ld-border)] text-xs text-[var(--ld-text)] shadow-2xl">
         {/* Header */}
-        <div className="border-b border-white/10 bg-[#0b1022]/80 px-5 py-4">
+        <div className="border-b border-[var(--ld-border)] bg-[var(--ld-bg-sidebar)] px-5 py-4">
           <div className="flex items-center justify-between gap-2">
             <div>
-              <h2 id="onboarding-title" className="text-sm font-semibold">
+              <h2 id="onboarding-title" className="text-sm font-semibold text-[var(--ld-text)]">
                 Welcome to LocalDev Studio Setup
               </h2>
-              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                v{status.app_version} · No runtimes downloaded automatically · Windows PATH is never modified
+              <p className="mt-0.5 text-[11px] text-[var(--ld-text-secondary)]">
+                v{status.app_version} · Core runtimes (PHP, Composer, MySQL 8.4 LTS, phpMyAdmin) are pre-bundled offline · Windows PATH is never modified
               </p>
             </div>
             {canClose && (
@@ -203,8 +203,8 @@ export function OnboardingWizard({
                 disabled={busy}
                 className={`rounded-xl border px-2 py-1.5 text-center text-[11px] font-medium transition cursor-pointer ${
                   step === s
-                    ? "nav-pill-active text-white"
-                    : "border-white/10 bg-slate-900/60 text-slate-300 hover:bg-slate-800/80"
+                    ? "nav-pill-active border-blue-200 dark:border-blue-500/40"
+                    : "border-[var(--ld-border)] bg-[var(--ld-bg-card)] text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)]"
                 }`}
               >
                 {STEP_LABELS[s]}
@@ -566,7 +566,7 @@ export function OnboardingWizard({
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between border-t border-white/10 bg-[#0b1022]/85 px-5 py-3">
+        <div className="flex items-center justify-between border-t border-[var(--ld-border)] bg-[var(--ld-bg-sidebar)] px-5 py-3">
           <button
             type="button"
             disabled={busy || step === 1}

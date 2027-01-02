@@ -512,6 +512,13 @@ pub fn provision_bundled_runtimes_with_redactor(
                 let existing = discover_managed_php_installations(paths, db).unwrap_or_default();
                 if !existing.is_empty() {
                     report.skipped.push("php".into());
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "skipped".into(),
+                        detail: "Already installed.".into(),
+                    });
                     continue;
                 }
                 let req = ImportRuntimeRequest {

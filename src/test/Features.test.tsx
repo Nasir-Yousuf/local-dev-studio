@@ -385,27 +385,38 @@ describe("Batch 2–6 New Features & Regressions", () => {
 
   it("HomeDashboard shows clean port conflict action and never renders [object Object]", () => {
     const onRequestPortChange = vi.fn();
-    render(
+    const portConflictDoctor = {
+      data_root: "\\\\?\\C:\\LocalDev",
+      metadata_dir: "C:\\Meta",
+      app_logs_dir: "C:\\Logs",
+      path_warnings: { has_spaces: false, exceeds_recommended_length: false, in_program_files: false },
+      prerequisites: [],
+      port_conflicts: [
+        {
+          service: "apache" as const,
+          configured_port: 80,
+          in_use: true,
+          owners: [],
+          suggested_port: 8080,
+          explanation: "Laragon Apache is listening on port 80.",
+        },
+        {
+          service: "mysql" as const,
+          configured_port: 3306,
+          in_use: true,
+          owners: [],
+          suggested_port: 3307,
+          explanation: "Laragon MySQL is listening on port 3306.",
+        },
+      ],
+      is_loopback_bind: true,
+    };
+
+    // Uninstalled Apache & uninitialized MySQL conflicts are ignored on Overview.
+    const { rerender } = render(
       <HomeDashboard
         bridgeAvailable
-        doctor={{
-          data_root: "\\\\?\\C:\\LocalDev",
-          metadata_dir: "C:\\Meta",
-          app_logs_dir: "C:\\Logs",
-          path_warnings: { has_spaces: false, exceeds_recommended_length: false, in_program_files: false },
-          prerequisites: [],
-          port_conflicts: [
-            {
-              service: "apache",
-              configured_port: 80,
-              in_use: true,
-              owners: [],
-              suggested_port: 8080,
-              explanation: "Laragon Apache is listening on port 80.",
-            },
-          ],
-          is_loopback_bind: true,
-        }}
+        doctor={portConflictDoctor}
         onboardingStatus={null}
         phpOverview={null}
         composerOverview={null}
@@ -428,8 +439,39 @@ describe("Batch 2–6 New Features & Regressions", () => {
         onToggleMysql={vi.fn()}
       />,
     );
+    expect(screen.queryByRole("button", { name: "Use 8080" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Use 3307" })).not.toBeInTheDocument();
+
+    // Managed Apache installed -> Apache conflict surfaces cleanly while uninitialized MySQL stays hidden.
+    rerender(
+      <HomeDashboard
+        bridgeAvailable
+        doctor={portConflictDoctor}
+        onboardingStatus={null}
+        phpOverview={null}
+        composerOverview={null}
+        mysqlOverview={null}
+        apacheOverview={makeApacheOverview([makeApacheInstall(true)], [])}
+        stackStatus={null}
+        logs={null}
+        projects={[]}
+        projectServers={{}}
+        busy={false}
+        onCreateProject={vi.fn()}
+        onOpenProjectDetail={vi.fn()}
+        onOpenProjectUrl={vi.fn()}
+        onOpenProjectTerminal={vi.fn()}
+        onStartProjectServer={vi.fn()}
+        onOpenRuntimesTab={vi.fn()}
+        onOpenDatabases={vi.fn()}
+        onRequestPortChange={onRequestPortChange}
+        onToggleApache={vi.fn()}
+        onToggleMysql={vi.fn()}
+      />,
+    );
 
     const useAltBtn = screen.getByRole("button", { name: "Use 8080" });
+    expect(screen.queryByRole("button", { name: "Use 3307" })).not.toBeInTheDocument();
     fireEvent.click(useAltBtn);
     expect(onRequestPortChange).toHaveBeenCalledTimes(1);
     expect(formatError({ message: "Port 1025 in use.", remediation: "Stop Mailpit." })).toBe(

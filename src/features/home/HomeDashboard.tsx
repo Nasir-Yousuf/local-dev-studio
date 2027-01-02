@@ -329,8 +329,13 @@ export function HomeDashboard(props: HomeDashboardProps) {
     : orderedProjectRows.slice(0, COLLAPSED_PROJECT_LIMIT);
   const hiddenProjectCount = Math.max(0, projectRows.length - COLLAPSED_PROJECT_LIMIT);
 
-  // Port conflicts (only displayed when an external app already owns a configured port)
-  const portConflicts = (props.doctor?.port_conflicts ?? []).filter((c) => c.in_use);
+  // Port conflicts (ignore uninstalled Apache / uninitialized MySQL; full list stays in Doctor)
+  const portConflicts = (props.doctor?.port_conflicts ?? []).filter((c) => {
+    if (!c.in_use) return false;
+    if (c.service === "apache" && !props.apacheOverview?.managed.length) return false;
+    if (c.service === "mysql" && !mysqlInitialized) return false;
+    return true;
+  });
 
   const activityLines = props.bridgeAvailable
     ? (props.logs?.lines ?? [])
