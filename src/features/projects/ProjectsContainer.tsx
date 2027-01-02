@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { cancelTask, createBridgeUnavailableError, listTasks } from "../../api/client";
 import {
@@ -13,6 +14,7 @@ import {
   listProjects,
   openProjectFolder,
   openProjectInBrowser,
+  openProjectInEditor,
   openProjectTerminal,
   previewKeyGenerate,
   previewProjectDbProvision,
@@ -37,12 +39,19 @@ import type {
   EnvDiffPreview,
   EnvView,
   LaravelLogTailResult,
+  ProjectCreateProgressEvent,
   ProjectDetailView,
   ProjectDiscoveryReport,
   ProjectServerStatus,
   ProjectSummaryView,
 } from "../../types/projects";
-import type { WizardSubmitPayload } from "./ProjectCreateWizard";
+import {
+  defaultCreationSteps,
+  type CreatedProjectSummary,
+  type CreationPhase,
+  type CreationStepItem,
+  type WizardSubmitPayload,
+} from "./ProjectCreateWizard";
 import { ProjectsPanel } from "./ProjectsPanel";
 
 interface ProjectsContainerProps {
@@ -53,6 +62,7 @@ interface ProjectsContainerProps {
   composerOverview: ComposerOverview | null;
   mysqlOverview: MysqlOverview | null;
   apacheInstalled?: boolean;
+  nginxInstalled?: boolean;
   autoOpenCreateKey?: number;
   onAutoOpenHandled?: () => void;
   onProjectsChanged?: (
@@ -83,6 +93,7 @@ export function ProjectsContainer({
   composerOverview,
   mysqlOverview,
   apacheInstalled = false,
+  nginxInstalled = false,
   autoOpenCreateKey = 0,
   onAutoOpenHandled,
   onProjectsChanged,
@@ -105,6 +116,50 @@ export function ProjectsContainer({
   const [artisanResult, setArtisanResult] = useState<ArtisanExecutionResult | null>(null);
   const [logTail, setLogTail] = useState<LaravelLogTailResult | null>(null);
   const [busy, setBusy] = useState(false);
+  const [createPhase, setCreatePhase] = useState<CreationPhase>("form");
+  const [creatingName, setCreatingName] = useState("");
+  const [createProgressSteps, setCreateProgressSteps] = useState<CreationStepItem[]>([]);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [createdProject, setCreatedProject] = useState<CreatedProjectSummary | null>(null);
+
+  useEffect(() => {
+    if (!bridgeAvailable) return;
+    let unlisten: (() => void) | undefined;
+    void listen<ProjectCreateProgressEvent>(
+      "localdev://project-create-progress",
+      (event) => {
+        const ev = event.payload;
+        if (!ev || typeof ev.step !== "number") return;
+        setCreateProgressSteps((prev) => {
+          const base = prev.length > 0 ? prev : defaultCreationSteps("8.4", false);
+          return base.map((item) => {
+            if (ev.stage === "failed") {
+              if (item.step === ev.step) {
+                return { ...item, status: "failed", detail: ev.message };
+              }
+              return item;
+            }
+            if (item.step < ev.step) {
+              return { ...item, status: "done" };
+            }
+            if (item.step === ev.step) {
+              return {
+                ...item,
+                status: ev.stage === "done" ? "done" : "running",
+                detail: ev.detail ?? item.detail,
+              };
+            }
+            return item;
+          });
+        });
+      },
+    ).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [bridgeAvailable]);
 
   async function refresh() {
     if (!bridgeAvailable) return;
@@ -164,8 +219,26 @@ export function ProjectsContainer({
   const mysqlInstIds = (mysqlOverview?.instances ?? []).map((i) => i.id);
 
   async function handleCreateWizard(payload: WizardSubmitPayload) {
-    await runBusy(async () => {
+    const phpMatch = phpRuntimes.find((r) => r.id === payload.request.php_runtime_id);
+    setCreatingName(payload.request.name);
+    setCreateError(null);
+    setCreatedProject(null);
+    setCreateProgressSteps(defaultCreationSteps(phpMatch?.version ?? "8.4", payload.provisionDb));
+    setCreatePhase("creating");
+    setBusy(true);
+
+    try {
       const created = await createLaravelProject(payload.request);
+
+      setCreateProgressSteps((prev) =>
+        prev.map((s) =>
+          s.step <= 2
+            ? { ...s, status: "done" }
+            : s.step === 3
+              ? { ...s, status: "running" }
+              : s,
+        ),
+      );
       if (payload.provisionDb && payload.mysqlInstanceId) {
         const prev = await previewProjectDbProvision(
           created.project.id,
@@ -184,32 +257,87 @@ export function ProjectsContainer({
           true,
         );
       } else {
-        // Default SQLite: create database.sqlite, configure .env, and run initial migrations!
+        // Default SQLite: create database.sqlite, configure .env, and run initial migrations.
         await configureProjectSqlite(created.project.id, true);
       }
 
+      setCreateProgressSteps((prev) =>
+        prev.map((s) =>
+          s.step <= 3
+            ? { ...s, status: "done" }
+            : s.step === 4
+              ? { ...s, status: "running" }
+              : s,
+        ),
+      );
+
+      let hostsEntryActive = false;
       if (apacheInstalled && payload.configureVhost && payload.domain) {
-        await syncProjectVhost({
-          project_id: created.project.id,
-          domain: payload.domain,
-          enabled: true,
-        });
-        onNotify(`Created Laravel project "${created.project.name}" with ${payload.domain}.`);
-      } else {
-        // No Apache installed yet: automatically start loopback dev server so it works immediately!
         try {
-          const srv = await startProjectServer(created.project.id);
-          onNotify(
-            `Created "${created.project.name}"${srv.url ? ` — running at ${srv.url}` : ""}.`,
-          );
+          await syncProjectVhost({
+            project_id: created.project.id,
+            domain: payload.domain,
+            enabled: true,
+          });
+          const detail = await getProjectDetail(created.project.id);
+          hostsEntryActive = detail.summary.domain_state === "Active";
         } catch {
-          onNotify(
-            `Created Laravel project "${created.project.name}". Click Start to run locally.`,
-          );
+          hostsEntryActive = false;
         }
       }
+
+      let liveUrl: string | null = null;
+      if (!hostsEntryActive) {
+        // Always start the loopback project server if the .test hosts entry isn't active yet
+        // so clicking Open works immediately with zero UAC friction.
+        try {
+          const srv = await startProjectServer(created.project.id);
+          liveUrl = srv.url ?? null;
+        } catch {
+          liveUrl = null;
+        }
+      } else if (payload.domain) {
+        liveUrl =
+          apachePort === 80
+            ? `http://${payload.domain}/`
+            : `http://${payload.domain}:${apachePort}/`;
+      }
+
+      const siteNote =
+        nginxInstalled || apacheInstalled
+          ? hostsEntryActive && payload.domain
+            ? `Ready at ${payload.domain}`
+            : liveUrl
+              ? `Running locally at ${liveUrl}`
+              : "Project files ready"
+          : liveUrl
+            ? `Running locally at ${liveUrl}`
+            : "Project files ready";
+
+      setCreateProgressSteps((prev) =>
+        prev.map((s) => (s.step === 4 ? { ...s, status: "done", detail: siteNote } : s)),
+      );
+      setCreatedProject({
+        id: created.project.id,
+        name: created.project.name,
+        domain: payload.domain,
+        url: liveUrl,
+      });
+      setCreatePhase("ready");
+      onNotify(`Created "${created.project.name}" — ${siteNote}.`);
       await refresh();
-    });
+    } catch (e) {
+      const msg = fmtErr(e);
+      setCreateError(msg);
+      setCreateProgressSteps((prev) => {
+        const hasFailed = prev.some((s) => s.status === "failed");
+        if (hasFailed) return prev;
+        return prev.map((s) => (s.status === "running" ? { ...s, status: "failed", detail: msg } : s));
+      });
+      setCreatePhase("error");
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -230,6 +358,22 @@ export function ProjectsContainer({
       artisanResult={artisanResult}
       logTail={logTail}
       servers={servers}
+      createPhase={createPhase}
+      creatingName={creatingName}
+      createProgressSteps={createProgressSteps}
+      createError={createError}
+      createdProject={createdProject}
+      onResetCreate={() => {
+        setCreatePhase("form");
+        setCreateError(null);
+        setCreatedProject(null);
+        setCreateProgressSteps([]);
+      }}
+      onOpenCreatedEditor={(projectId) => {
+        void runBusy(async () => {
+          await openProjectInEditor(projectId, "vscode");
+        });
+      }}
       autoOpenCreateKey={autoOpenCreateKey}
       onAutoOpenHandled={onAutoOpenHandled}
       busy={busy}

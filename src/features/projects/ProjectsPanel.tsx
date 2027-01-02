@@ -27,7 +27,13 @@ import type {
   ProjectServerStatus,
   ProjectSummaryView,
 } from "../../types/projects";
-import { ProjectCreateWizard, type WizardSubmitPayload } from "./ProjectCreateWizard";
+import {
+  ProjectCreateWizard,
+  type CreatedProjectSummary,
+  type CreationPhase,
+  type CreationStepItem,
+  type WizardSubmitPayload,
+} from "./ProjectCreateWizard";
 import { ProjectDetailView } from "./ProjectDetailView";
 import { ProjectImportModal } from "./ProjectImportModal";
 import { TaskDrawer } from "./TaskDrawer";
@@ -50,6 +56,13 @@ interface ProjectsPanelProps {
   artisanResult: ArtisanExecutionResult | null;
   logTail: LaravelLogTailResult | null;
   servers?: Record<string, ProjectServerStatus>;
+  createPhase?: CreationPhase;
+  creatingName?: string;
+  createProgressSteps?: CreationStepItem[];
+  createError?: string | null;
+  createdProject?: CreatedProjectSummary | null;
+  onResetCreate?: () => void;
+  onOpenCreatedEditor?: (projectId: string) => void;
   autoOpenCreateKey?: number;
   onAutoOpenHandled?: () => void;
   busy: boolean;
@@ -461,13 +474,24 @@ export function ProjectsPanel(props: ProjectsPanelProps) {
         composerRuntimeIds={props.composerRuntimeIds}
         mysqlInstanceIds={props.mysqlInstanceIds}
         busy={props.busy}
+        phase={props.createPhase}
+        creatingName={props.creatingName}
+        progressSteps={props.createProgressSteps}
+        createError={props.createError}
+        createdProject={props.createdProject}
         onGoToRuntimes={props.onGoToRuntimes}
         onInstallCoreBundle={props.onInstallCoreBundle}
+        onOpenCreatedBrowser={props.onOpenInBrowser}
+        onOpenCreatedEditor={props.onOpenCreatedEditor}
+        onRetryCreate={() => props.onResetCreate?.()}
         onSubmit={(payload) => {
           props.onCreateWizardSubmit(payload);
+        }}
+        onClose={() => {
+          if (props.createPhase === "creating") return;
+          props.onResetCreate?.();
           setShowCreate(false);
         }}
-        onClose={() => setShowCreate(false)}
       />
 
       <ProjectImportModal

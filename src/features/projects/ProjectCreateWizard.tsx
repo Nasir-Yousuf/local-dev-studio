@@ -1,5 +1,15 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Download } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Circle,
+  Code2,
+  Download,
+  ExternalLink,
+  Loader2,
+  X,
+  XCircle,
+} from "lucide-react";
 import type { CreateLaravelProjectRequest } from "../../types/projects";
 
 export interface WizardSubmitPayload {
@@ -12,6 +22,22 @@ export interface WizardSubmitPayload {
   dbUser: string;
 }
 
+export type CreationPhase = "form" | "creating" | "ready" | "error";
+
+export interface CreationStepItem {
+  step: number;
+  label: string;
+  status: "pending" | "running" | "done" | "failed";
+  detail?: string | null;
+}
+
+export interface CreatedProjectSummary {
+  id: string;
+  name: string;
+  domain: string | null;
+  url: string | null;
+}
+
 interface ProjectCreateWizardProps {
   open: boolean;
   dataRoot: string;
@@ -20,8 +46,16 @@ interface ProjectCreateWizardProps {
   composerRuntimeIds: string[];
   mysqlInstanceIds: string[];
   busy: boolean;
+  phase?: CreationPhase;
+  creatingName?: string;
+  progressSteps?: CreationStepItem[];
+  createError?: string | null;
+  createdProject?: CreatedProjectSummary | null;
   onGoToRuntimes?: () => void;
   onInstallCoreBundle?: () => Promise<void>;
+  onOpenCreatedBrowser?: (url: string) => void;
+  onOpenCreatedEditor?: (projectId: string) => void;
+  onRetryCreate?: () => void;
   onSubmit: (payload: WizardSubmitPayload) => void;
   onClose: () => void;
 }
@@ -41,36 +75,72 @@ function dbSlug(raw: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
+function formatElapsed(seconds: number): string {
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+export function defaultCreationSteps(
+  phpVersion: string,
+  useMysql: boolean,
+): CreationStepItem[] {
+  return [
+    {
+      step: 1,
+      label: `Prepared PHP ${phpVersion} & Composer`,
+      status: "running",
+    },
+    {
+      step: 2,
+      label: "Installing Laravel via Composer (30–60s)",
+      status: "pending",
+    },
+    {
+      step: 3,
+      label: useMysql
+        ? "Configuring MySQL database & .env"
+        : "Configuring SQLite & migrations",
+      status: "pending",
+    },
+    {
+      step: 4,
+      label: "Starting local server & Nginx site",
+      status: "pending",
+    },
+  ];
+}
+
 export function ProjectCreateWizard({
   open,
   dataRoot,
-  apachePort,
   phpRuntimes,
   composerRuntimeIds,
   mysqlInstanceIds,
   busy,
+  phase = "form",
+  creatingName,
+  progressSteps,
+  createError = null,
+  createdProject = null,
   onGoToRuntimes,
   onInstallCoreBundle,
+  onOpenCreatedBrowser,
+  onOpenCreatedEditor,
+  onRetryCreate,
   onSubmit,
   onClose,
 }: ProjectCreateWizardProps) {
-  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [name, setName] = useState("");
-  const [folderName, setFolderName] = useState("");
   const [laravelVersion, setLaravelVersion] = useState("^12.0");
+  const [dbMode, setDbMode] = useState<"sqlite" | "mysql">("sqlite");
   const [phpId, setPhpId] = useState(phpRuntimes[0]?.id ?? "");
   const [compId, setCompId] = useState(composerRuntimeIds[0] ?? "");
-  const [provisionDb, setProvisionDb] = useState(false);
   const [mysqlInstId, setMysqlInstId] = useState(mysqlInstanceIds[0] ?? "");
-  const [dbName, setDbName] = useState("");
-  const [dbUser, setDbUser] = useState("");
-  const [configureVhost, setConfigureVhost] = useState(true);
-  const [domain, setDomain] = useState("");
-  const [confirmAck, setConfirmAck] = useState(false);
   const [installConfirmOpen, setInstallConfirmOpen] = useState(false);
   const [installingBundle, setInstallingBundle] = useState(false);
+  const [elapsedSecs, setElapsedSecs] = useState(0);
 
-  // Auto-select newly installed PHP/Composer/MySQL right after 1-click setup!
   useEffect(() => {
     if (!phpId && phpRuntimes.length > 0) {
       setPhpId(phpRuntimes[0].id);
@@ -87,125 +157,130 @@ export function ProjectCreateWizard({
     }
   }, [mysqlInstId, mysqlInstanceIds]);
 
+  useEffect(() => {
+    if (!open || phase !== "creating") {
+      setElapsedSecs(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setElapsedSecs((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [open, phase]);
+
   if (!open) return null;
 
-  const effectiveFolder = folderName.trim() || slugify(name);
-  const effectiveDomain = (domain.trim() || `${slugify(effectiveFolder)}.test`).toLowerCase();
+  const effectiveFolder = slugify(name);
+  const effectiveDomain = effectiveFolder ? `${effectiveFolder}.test` : "my-app.test";
   const baseDbSlug = dbSlug(effectiveFolder || "app");
-  const effectiveDbName = dbName.trim() || `laravel_${baseDbSlug}`.slice(0, 64);
-  const effectiveDbUser = dbUser.trim() || `${baseDbSlug.slice(0, 28)}_usr`;
-
-  const selectedPhp = phpRuntimes.find((r) => r.id === phpId);
-  const domainValid = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.test$/.test(effectiveDomain);
+  const effectiveDbName = `laravel_${baseDbSlug}`.slice(0, 64);
+  const effectiveDbUser = `${baseDbSlug.slice(0, 28)}_usr`;
+  const targetPath = `${dataRoot.replace(/[\\/]$/, "")}\\projects\\${effectiveFolder || "my-app"}`;
+  const selectedPhp = phpRuntimes.find((r) => r.id === phpId) ?? phpRuntimes[0];
+  const provisionDb = dbMode === "mysql";
+  const mysqlReady = mysqlInstanceIds.length > 0 && mysqlInstId.length > 0;
   const folderValid =
     effectiveFolder.length > 0 &&
     !effectiveFolder.includes("..") &&
     !/[\\/:]/.test(effectiveFolder) &&
     !/[ .]$/.test(effectiveFolder);
-  const dbValid =
-    !provisionDb ||
-    (mysqlInstId.length > 0 &&
-      /^[A-Za-z0-9_]{1,64}$/.test(effectiveDbName) &&
-      /^[A-Za-z0-9_]{1,32}$/.test(effectiveDbUser));
+  const canSubmit =
+    !busy &&
+    name.trim().length > 0 &&
+    folderValid &&
+    Boolean(phpId || phpRuntimes[0]?.id) &&
+    (!provisionDb || mysqlReady);
 
-  const targetPath = `${dataRoot.replace(/[\\/]$/, "")}\\projects\\${effectiveFolder || "<folder>"}`;
-  const effectiveUrl =
-    apachePort === 80 ? `http://${effectiveDomain}/` : `http://${effectiveDomain}:${apachePort}/`;
+  const steps =
+    progressSteps && progressSteps.length > 0
+      ? progressSteps
+      : defaultCreationSteps(selectedPhp?.version ?? "8.4", provisionDb);
+  const completedCount = steps.filter((s) => s.status === "done").length;
+  const progressPct =
+    phase === "ready"
+      ? 100
+      : Math.max(8, Math.round(((completedCount + 0.4) / steps.length) * 100));
+
+  function handleFormSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canSubmit) return;
+    onSubmit({
+      request: {
+        name: name.trim(),
+        folder_name: effectiveFolder,
+        laravel_version: laravelVersion,
+        stability: "stable",
+        php_runtime_id: phpId || phpRuntimes[0].id,
+        composer_runtime_id: compId || null,
+      },
+      domain: effectiveDomain,
+      configureVhost: true,
+      provisionDb,
+      mysqlInstanceId: provisionDb ? mysqlInstId : null,
+      dbName: effectiveDbName,
+      dbUser: effectiveDbUser,
+    });
+  }
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/25 p-4 backdrop-blur-[2px] dark:bg-black/55"
       role="dialog"
       aria-modal="true"
-      aria-label="Create Laravel Project Wizard"
+      aria-label="Create Laravel Project"
     >
-      <div className="glass-card w-full max-w-xl space-y-4 rounded-2xl border border-white/15 p-5 text-xs shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 pb-3">
-          <h2 className="text-sm font-semibold text-white">Create Laravel Project</h2>
-          <div className="flex gap-1.5 text-[10px]">
-            {[1, 2, 3].map((n) => (
-              <span
-                key={n}
-                className={`rounded-full px-2.5 py-0.5 font-medium ${
-                  step === n
-                    ? "nav-pill-active text-white"
-                    : "border border-white/10 bg-slate-900/70 text-slate-400"
-                }`}
-              >
-                Step {n}/3
-              </span>
-            ))}
-          </div>
-        </div>
-
-        {step === 1 && (
-          <div className="space-y-3">
-            <label className="block space-y-1">
-              <span className="font-medium">Project Name</span>
-              <input
-                type="text"
-                placeholder="Shop App"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-              />
-            </label>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="block space-y-1">
-                <span className="font-medium">Folder Name (under DataRoot\projects)</span>
-                <input
-                  type="text"
-                  placeholder={slugify(name) || "shop-app"}
-                  value={folderName}
-                  onChange={(e) => setFolderName(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="font-medium">Laravel Version Constraint</span>
-                <select
-                  value={laravelVersion}
-                  onChange={(e) => setLaravelVersion(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="^12.0">Laravel 12 (^12.0)</option>
-                  <option value="^13.0">Laravel 13 (^13.0)</option>
-                  <option value="^11.0">Laravel 11 (^11.0)</option>
-                </select>
-              </label>
-            </div>
-            <div className="rounded border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950">
-              Target directory: <code className="font-mono">{targetPath}</code>
-              <div className="mt-1 text-[10px] text-slate-500">
-                Existing non-empty directories and internal LocalDev folders are strictly refused.
-              </div>
-            </div>
-            {!folderValid && effectiveFolder && (
-              <div className="text-[11px] text-red-600">
-                Invalid folder name. Use a single segment without slashes or traversal.
-              </div>
+      <div className="w-full max-w-[500px] overflow-hidden rounded-2xl border border-[var(--ld-border)] bg-[var(--ld-bg-card)] shadow-[0_20px_50px_-12px_rgba(15,23,42,0.18)]">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[var(--ld-border)] px-6 py-4">
+          <div className="min-w-0">
+            <h2 className="text-[15.5px] font-semibold tracking-tight text-[var(--ld-text)]">
+              {phase === "creating"
+                ? `Creating ${creatingName || name.trim() || "project"}…`
+                : phase === "ready"
+                  ? "Project Ready!"
+                  : phase === "error"
+                    ? "Creation Failed"
+                    : "Create Laravel Project"}
+            </h2>
+            {phase === "creating" && (
+              <p className="mt-0.5 text-[12px] text-[var(--ld-text-secondary)]">
+                Setting up your isolated workspace — keep this window open
+              </p>
             )}
           </div>
-        )}
+          {phase === "creating" ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] px-2.5 py-1 font-mono text-[11px] tabular-nums text-[var(--ld-text-secondary)]">
+              <Loader2 className="h-3 w-3 animate-spin text-blue-600" />
+              {formatElapsed(elapsedSecs)}
+            </span>
+          ) : (
+            <button
+              type="button"
+              aria-label="Close modal"
+              onClick={onClose}
+              className="rounded-lg p-1 text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
 
-        {step === 2 && (
-          <div className="space-y-3">
+        {/* Form Phase */}
+        {phase === "form" && (
+          <form onSubmit={handleFormSubmit} className="space-y-4 px-6 py-5 text-[12.5px]">
             {phpRuntimes.length === 0 && (
-              <div className="space-y-2 rounded border border-amber-300 bg-amber-50 px-3 py-2.5 text-[11px] text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+              <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50/70 p-3 text-[12px] text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-200">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    PHP &amp; Composer are not installed yet. Install them right here in one click
-                    (official HTTPS + SHA-256 verified).
-                  </span>
+                  <span>PHP &amp; Composer are not ready yet.</span>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {onInstallCoreBundle && !installConfirmOpen && (
                       <button
                         type="button"
                         disabled={busy || installingBundle}
                         onClick={() => setInstallConfirmOpen(true)}
-                        className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#1e3a8a] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#1e3373] disabled:opacity-50 cursor-pointer"
                       >
-                        <Download className="h-3 w-3" /> Install PHP + Composer + CA Bundle
+                        <Download className="h-3 w-3" /> Install Stack
                       </button>
                     )}
                     {onGoToRuntimes && (
@@ -215,7 +290,7 @@ export function ProjectCreateWizard({
                           onClose();
                           onGoToRuntimes();
                         }}
-                        className="rounded border border-amber-400 px-2 py-1 text-[11px] font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/40"
+                        className="ld-btn px-2 py-1 text-[11.5px]"
                       >
                         Open Runtimes
                       </button>
@@ -223,260 +298,302 @@ export function ProjectCreateWizard({
                   </div>
                 </div>
                 {onInstallCoreBundle && installConfirmOpen && (
-                  <div className="space-y-2 rounded border border-amber-400 bg-white/80 p-2.5 text-[11px] text-slate-800 dark:border-amber-700 dark:bg-slate-900 dark:text-slate-200">
-                    <div>
-                      Downloads official releases from <code>windows.php.net</code>,{" "}
-                      <code>getcomposer.org</code>, and <code>curl.se</code>, verifies SHA-256
-                      checksums, extracts into your Data Root, and configures HTTPS certificates.
-                      Existing installs are never overwritten.
-                    </div>
-                    <div className="flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        disabled={installingBundle}
-                        onClick={() => setInstallConfirmOpen(false)}
-                        className="rounded border border-slate-300 px-2.5 py-1 text-[11px] dark:border-slate-600"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        disabled={installingBundle}
-                        onClick={() => {
-                          setInstallingBundle(true);
-                          void onInstallCoreBundle()
-                            .finally(() => {
-                              setInstallingBundle(false);
-                              setInstallConfirmOpen(false);
-                            });
-                        }}
-                        className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
-                      >
-                        {installingBundle ? "Installing…" : "Confirm & Install Now"}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="block space-y-1">
-                <span className="font-medium">Managed PHP Runtime (per-project)</span>
-                <select
-                  value={phpId}
-                  onChange={(e) => setPhpId(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="">Select PHP runtime…</option>
-                  {phpRuntimes.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.id} (PHP {r.version} · {r.isNts ? "NTS" : "TS"})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block space-y-1">
-                <span className="font-medium">Managed Composer Runtime</span>
-                <select
-                  value={compId}
-                  onChange={(e) => setCompId(e.target.value)}
-                  className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
-                >
-                  <option value="">(Active default Composer)</option>
-                  {composerRuntimeIds.map((id) => (
-                    <option key={id} value={id}>
-                      {id}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            {selectedPhp && !selectedPhp.isNts && (
-              <div className="flex items-center gap-1.5 rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                Apache mod_fcgid requires PHP Non-Thread-Safe (NTS) x64. VirtualHost setup will
-                fail closed for TS builds.
-              </div>
-            )}
-
-            <div className="space-y-2 rounded border border-slate-200 p-3 dark:border-slate-800">
-              {!provisionDb && (
-                <div className="text-[11px] text-emerald-700 dark:text-emerald-300">
-                  <strong>Database: SQLite</strong> (Laravel default — works immediately, no MySQL
-                  setup required).
-                </div>
-              )}
-              <label className="flex cursor-pointer items-center gap-2 font-medium">
-                <input
-                  type="checkbox"
-                  checked={provisionDb}
-                  onChange={(e) => setProvisionDb(e.target.checked)}
-                />
-                Use MySQL instead (optional — provision scoped database &amp; loopback user)
-              </label>
-              {provisionDb && (
-                <div className="space-y-2 pt-1">
-                  <label className="block space-y-1">
-                    <span className="text-[10px] text-slate-500">MySQL Instance</span>
-                    <select
-                      value={mysqlInstId}
-                      onChange={(e) => setMysqlInstId(e.target.value)}
-                      className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={installingBundle}
+                      onClick={() => setInstallConfirmOpen(false)}
+                      className="ld-btn px-2 py-1 text-[11px]"
                     >
-                      <option value="">Select instance…</option>
-                      {mysqlInstanceIds.map((id) => (
-                        <option key={id} value={id}>
-                          {id}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <label className="space-y-1">
-                      <span className="text-[10px] text-slate-500">Database (max 64)</span>
-                      <input
-                        type="text"
-                        maxLength={64}
-                        value={effectiveDbName}
-                        onChange={(e) => setDbName(e.target.value)}
-                        className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="text-[10px] text-slate-500">User (max 32)</span>
-                      <input
-                        type="text"
-                        maxLength={32}
-                        value={effectiveDbUser}
-                        onChange={(e) => setDbUser(e.target.value)}
-                        className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
-                      />
-                    </label>
-                  </div>
-                  <p className="text-[10px] text-slate-500">
-                    Grants scoped privileges on <code>`{effectiveDbName}`.*</code> to{" "}
-                    <code>&apos;{effectiveDbUser}&apos;@&apos;127.0.0.1&apos;</code> only — no
-                    global privileges. Password stored in Windows Credential Manager only.
-                  </p>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {step === 3 && (
-          <div className="space-y-3">
-            <label className="flex cursor-pointer items-center gap-2 font-medium">
-              <input
-                type="checkbox"
-                checked={configureVhost}
-                onChange={(e) => setConfigureVhost(e.target.checked)}
-              />
-              Create managed Apache VirtualHost (<code>public/</code> docroot)
-            </label>
-            {configureVhost && (
-              <div className="space-y-2">
-                <label className="block space-y-1">
-                  <span className="font-medium">Local Domain (RFC 2606 *.test only)</span>
-                  <input
-                    type="text"
-                    value={domain}
-                    placeholder={`${slugify(effectiveFolder)}.test`}
-                    onChange={(e) => setDomain(e.target.value)}
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
-                  />
-                </label>
-                {!domainValid && (
-                  <div className="text-[11px] text-red-600">
-                    Domain must be a valid lowercase <code>*.test</code> hostname.
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={installingBundle}
+                      onClick={() => {
+                        setInstallingBundle(true);
+                        void onInstallCoreBundle().finally(() => {
+                          setInstallingBundle(false);
+                          setInstallConfirmOpen(false);
+                        });
+                      }}
+                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                    >
+                      {installingBundle ? "Installing…" : "Confirm Install"}
+                    </button>
                   </div>
                 )}
-                <div className="rounded border border-slate-200 bg-slate-50 p-2.5 font-mono text-[10px] dark:border-slate-800 dark:bg-slate-950">
-                  <div>ServerName {effectiveDomain}</div>
-                  <div>DocumentRoot &quot;{targetPath}\public&quot;</div>
-                  <div>URL (after optional UAC hosts sync): {effectiveUrl}</div>
-                </div>
               </div>
             )}
-            <div className="flex items-start gap-1.5 rounded border border-sky-200 bg-sky-50 p-2.5 text-[11px] text-sky-900 dark:border-sky-900 dark:bg-sky-950/40 dark:text-sky-200">
-              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>
-                Windows <code>hosts</code> is <strong>never</strong> modified automatically. After
-                creation, sync your <code>*.test</code> entry under <strong>Local Domains</strong>{" "}
-                with diff preview and UAC approval.
-              </span>
-            </div>
-            <label className="flex cursor-pointer items-center gap-1.5 text-[11px]">
-              <input
-                type="checkbox"
-                checked={confirmAck}
-                onChange={(e) => setConfirmAck(e.target.checked)}
-              />
-              Confirm running Composer <code>create-project</code> for{" "}
-              <strong>{name.trim() || effectiveFolder}</strong>.
-            </label>
-          </div>
-        )}
 
-        <div className="flex items-center justify-between border-t border-slate-200 pt-3 dark:border-slate-800">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded border border-slate-300 px-3 py-1 text-[11px] dark:border-slate-600"
-          >
-            Cancel
-          </button>
-          <div className="flex gap-2">
-            {step > 1 && (
-              <button
-                type="button"
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
-                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] dark:border-slate-600"
+            {/* Project Name */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="create-project-name"
+                className="block text-[12px] font-medium text-[var(--ld-text)]"
               >
-                <ChevronLeft className="h-3 w-3" /> Back
-              </button>
-            )}
-            {step < 3 ? (
-              <button
-                type="button"
-                disabled={
-                  (step === 1 && (!name.trim() || !folderValid)) ||
-                  (step === 2 && (!phpId || !dbValid))
-                }
-                onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
-                className="inline-flex items-center gap-1 rounded bg-slate-900 px-3 py-1 text-[11px] font-medium text-white disabled:opacity-50 dark:bg-sky-600"
+                Project Name
+              </label>
+              <input
+                id="create-project-name"
+                type="text"
+                autoFocus
+                placeholder="Shop App"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full rounded-lg border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3 py-2 text-[13px] text-[var(--ld-text)] outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15"
+              />
+              <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--ld-text-secondary)]">
+                <span className="truncate font-mono">{targetPath}</span>
+                <span className="shrink-0 rounded-full bg-blue-50 px-2 py-0.5 font-mono text-[10.5px] font-medium text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
+                  {effectiveDomain}
+                </span>
+              </div>
+            </div>
+
+            {/* Laravel Version + PHP badge/select */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto]">
+              <label className="block space-y-1.5">
+                <span className="block text-[12px] font-medium text-[var(--ld-text)]">
+                  Laravel Version
+                </span>
+                <select
+                  value={laravelVersion}
+                  onChange={(e) => setLaravelVersion(e.target.value)}
+                  className="w-full rounded-lg border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3 py-2 text-[12.5px] text-[var(--ld-text)] outline-none focus:border-blue-500"
+                >
+                  <option value="^12.0">Laravel 12 (Recommended)</option>
+                  <option value="^11.0">Laravel 11</option>
+                  <option value="^13.0">Laravel 13</option>
+                </select>
+              </label>
+
+              {phpRuntimes.length > 1 ? (
+                <label className="block space-y-1.5">
+                  <span className="block text-[12px] font-medium text-[var(--ld-text)]">
+                    PHP Version
+                  </span>
+                  <select
+                    value={phpId}
+                    onChange={(e) => setPhpId(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3 py-2 text-[12.5px] text-[var(--ld-text)] outline-none focus:border-blue-500"
+                  >
+                    {phpRuntimes.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        PHP {r.version}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                selectedPhp && (
+                  <div className="flex flex-col justify-end pb-1">
+                    <span className="mb-1.5 text-[11px] font-medium text-[var(--ld-text-secondary)]">
+                      PHP
+                    </span>
+                    <span className="ld-pill-muted px-2.5 py-1.5 text-[11.5px]">
+                      PHP {selectedPhp.version}
+                    </span>
+                  </div>
+                )
+              )}
+            </div>
+
+            {/* Database Segmented Toggle */}
+            <div className="space-y-1.5">
+              <span className="block text-[12px] font-medium text-[var(--ld-text)]">
+                Database
+              </span>
+              <div
+                role="radiogroup"
+                aria-label="Database engine"
+                className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)] p-1"
               >
-                Next <ChevronRight className="h-3 w-3" />
-              </button>
-            ) : (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={dbMode === "sqlite"}
+                  onClick={() => setDbMode("sqlite")}
+                  className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition cursor-pointer ${
+                    dbMode === "sqlite"
+                      ? "bg-[var(--ld-bg-card)] text-[var(--ld-text)] shadow-sm ring-1 ring-[var(--ld-border)]"
+                      : "text-[var(--ld-text-secondary)] hover:text-[var(--ld-text)]"
+                  }`}
+                >
+                  SQLite (Instant)
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={dbMode === "mysql"}
+                  onClick={() => setDbMode("mysql")}
+                  className={`rounded-lg px-3 py-1.5 text-[12px] font-medium transition cursor-pointer ${
+                    dbMode === "mysql"
+                      ? "bg-[var(--ld-bg-card)] text-[var(--ld-text)] shadow-sm ring-1 ring-[var(--ld-border)]"
+                      : "text-[var(--ld-text-secondary)] hover:text-[var(--ld-text)]"
+                  }`}
+                >
+                  MySQL 8.4
+                </button>
+              </div>
+              {dbMode === "mysql" && !mysqlReady && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  Initialize MySQL 8.4 under Databases first, or switch to SQLite (Instant).
+                </p>
+              )}
+              {dbMode === "mysql" && mysqlReady && (
+                <p className="text-[11px] text-[var(--ld-text-secondary)]">
+                  Creates <code className="font-mono">{effectiveDbName}</code> with a scoped local user on <code className="font-mono">{mysqlInstId}</code>.
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-[var(--ld-border)] pt-4">
               <button
                 type="button"
-                disabled={busy || !confirmAck || (configureVhost && !domainValid)}
-                onClick={() =>
-                  onSubmit({
-                    request: {
-                      name: name.trim(),
-                      folder_name: effectiveFolder,
-                      laravel_version: laravelVersion,
-                      stability: "stable",
-                      php_runtime_id: phpId,
-                      composer_runtime_id: compId || null,
-                    },
-                    domain: configureVhost ? effectiveDomain : null,
-                    configureVhost,
-                    provisionDb,
-                    mysqlInstanceId: provisionDb ? mysqlInstId : null,
-                    dbName: effectiveDbName,
-                    dbUser: effectiveDbUser,
-                  })
-                }
-                className="rounded bg-slate-900 px-3 py-1 text-[11px] font-medium text-white disabled:opacity-50 dark:bg-sky-600"
+                onClick={onClose}
+                className="ld-btn px-3.5 py-2 text-[12.5px]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1e3a8a] px-4 py-2 text-[12.5px] font-medium text-white shadow-sm transition hover:bg-[#1e3373] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
               >
                 Create Project
               </button>
-            )}
+            </div>
+          </form>
+        )}
+
+        {/* Live Progress Phase */}
+        {phase === "creating" && (
+          <div className="space-y-4 px-6 py-5" aria-live="polite">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--ld-bg-subtle)]">
+              <div
+                className="h-full rounded-full bg-[#1e3a8a] transition-all duration-500 ease-out dark:bg-blue-500"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+
+            <div className="divide-y divide-[var(--ld-border)] rounded-xl border border-[var(--ld-border)]">
+              {steps.map((item) => (
+                <div
+                  key={item.step}
+                  className="flex items-start gap-3 px-4 py-3 text-[12.5px]"
+                >
+                  <div className="mt-0.5 shrink-0">
+                    {item.status === "done" ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                    ) : item.status === "running" ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+                    ) : item.status === "failed" ? (
+                      <XCircle className="h-4 w-4 text-rose-500" />
+                    ) : (
+                      <Circle className="h-4 w-4 text-slate-300 dark:text-zinc-600" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`font-medium ${
+                        item.status === "pending"
+                          ? "text-[var(--ld-text-secondary)]"
+                          : "text-[var(--ld-text)]"
+                      }`}
+                    >
+                      {item.label}
+                    </div>
+                    {item.detail && (
+                      <div className="mt-0.5 text-[11px] text-[var(--ld-text-secondary)]">
+                        {item.detail}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
+
+        {/* Ready Phase */}
+        {phase === "ready" && (
+          <div className="space-y-5 px-6 py-6 text-center">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400">
+              <CheckCircle2 className="h-6 w-6" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-[15px] font-semibold text-[var(--ld-text)]">
+                {createdProject?.name ?? creatingName ?? "Project"} is live
+              </div>
+              {createdProject?.url && (
+                <p className="font-mono text-[12px] text-[var(--ld-text-secondary)]">
+                  {createdProject.url}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+              {createdProject?.url && onOpenCreatedBrowser && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCreatedBrowser(createdProject.url!)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#1e3a8a] px-4 py-2 text-[12.5px] font-medium text-white shadow-sm hover:bg-[#1e3373] cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" /> Open in Browser
+                </button>
+              )}
+              {createdProject?.id && onOpenCreatedEditor && (
+                <button
+                  type="button"
+                  onClick={() => onOpenCreatedEditor(createdProject.id)}
+                  className="ld-btn px-3.5 py-2 text-[12.5px]"
+                >
+                  <Code2 className="h-3.5 w-3.5" /> Open in VS Code
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                className="ld-btn px-3.5 py-2 text-[12.5px]"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Error Phase */}
+        {phase === "error" && (
+          <div className="space-y-4 px-6 py-5">
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50/70 p-3.5 text-[12px] text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 flex-1 break-words">
+                {createError || "Something went wrong while creating the project."}
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="ld-btn px-3.5 py-2 text-[12.5px]"
+              >
+                Close
+              </button>
+              {onRetryCreate && (
+                <button
+                  type="button"
+                  onClick={onRetryCreate}
+                  className="rounded-lg bg-[#1e3a8a] px-4 py-2 text-[12.5px] font-medium text-white hover:bg-[#1e3373] cursor-pointer"
+                >
+                  Try Again
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

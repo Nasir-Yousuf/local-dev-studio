@@ -47,14 +47,9 @@ export function NginxManagerSection({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-[15px] font-semibold text-[var(--ld-text)]">
-              Nginx for Windows {active ? active.version : "(Not installed)"}
+              Nginx {active ? active.version : ""}
             </h3>
-            <p className="text-[12.5px] text-[var(--ld-text-secondary)]">
-              Bundled standalone web server (BSD-2-Clause) with isolated loopback{" "}
-              <code className="font-mono">php-cgi.exe</code> FastCGI pools and instant{" "}
-              <code className="font-mono">.test</code> domains.
-            </p>
-            <div className="flex flex-wrap items-center gap-3 pt-1 text-[12px] text-[var(--ld-text-secondary)]">
+            <div className="flex flex-wrap items-center gap-3 pt-0.5 text-[12px] text-[var(--ld-text-secondary)]">
               <span className="font-mono text-[var(--ld-text)]">
                 127.0.0.1:{port}
                 {autoPortFrom && autoPortFrom !== port ? ` (auto from ${autoPortFrom})` : ""}

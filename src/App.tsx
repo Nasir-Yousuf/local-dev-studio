@@ -585,15 +585,18 @@ export default function App() {
   function requestPortChange(conflict: PortConflictReport) {
     if (!settings || !conflict.suggested_port) return;
     const nextPort = conflict.suggested_port;
-    const serviceLabel = conflict.service === "apache" ? "Apache" : "MySQL";
+    const isApache = conflict.service === "apache";
+    const isNginx = conflict.service === "nginx" || conflict.service === "web";
+    const serviceLabel = isApache ? "Apache" : isNginx ? "Nginx" : "MySQL";
     setPending({
       title: `Switch ${serviceLabel} port to ${nextPort}?`,
       description: `Port ${conflict.configured_port} is currently in use by an external process. LocalDev Studio will NOT stop or modify that process. Confirm to save port ${nextPort} for ${serviceLabel}.`,
       confirmLabel: `Use port ${nextPort}`,
       run: async () => {
-        const next: AppSettings =
-          conflict.service === "apache"
-            ? { ...settings, apache_port: nextPort }
+        const next: AppSettings = isApache
+          ? { ...settings, apache_port: nextPort }
+          : isNginx
+            ? { ...settings, nginx_port: nextPort }
             : { ...settings, mysql_port: nextPort };
         const saved = await updateSettings(next);
         setSettings(saved);
@@ -1037,12 +1040,15 @@ export default function App() {
   const cleanRoot = stripVerbatimPath(settings?.data_root ?? "C:\\LocalDev");
 
   const hasManagedApache = Boolean(apacheOverview?.managed.length);
+  const hasManagedNginx = nginxInstallations.length > 0;
   const hasInitializedMysql = Boolean(mysqlOverview?.instances.some((i) => i.initialized));
   const hasRelevantPortConflict =
     doctor?.port_conflicts.some(
       (c) =>
         c.in_use &&
         !(c.service === "apache" && !hasManagedApache) &&
+        !(c.service === "nginx" && !hasManagedNginx) &&
+        !(c.service === "web" && !hasManagedApache && !hasManagedNginx) &&
         !(c.service === "mysql" && !hasInitializedMysql),
     ) ?? false;
   const coreReady = bridgeAvailable
@@ -1460,42 +1466,40 @@ export default function App() {
             />
           )}
           {section === "databases" && (
-            <PageBanner
-              icon={<Database className="h-5 w-5" />}
-              iconGradient="from-cyan-500 to-blue-600"
-              title="Databases"
-              subtitle="Manage MySQL 8.4 LTS instances, databases, scoped users, verified backups, and server logs."
-              badge="MySQL 8.4 LTS"
-              actions={
-                <button
-                  type="button"
-                  aria-pressed={showTechnicalDetails}
-                  onClick={toggleTechnicalDetails}
-                  className="ld-btn px-2.5 py-1 text-[11px]"
-                >
-                  {showTechnicalDetails ? "Simple Mode" : "Technical Details"}
-                </button>
-              }
-            />
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-[19px] font-semibold tracking-tight text-[var(--ld-text)]">
+                  Databases
+                </h2>
+                <span className="ld-pill-muted">MySQL 8.4 LTS</span>
+              </div>
+            </div>
           )}
           {section === "runtimes" && (
-            <PageBanner
-              icon={<Package className="h-5 w-5" />}
-              iconGradient="from-violet-500 to-fuchsia-600"
-              title="Runtime Manager"
-              subtitle="One-click Quick Setup, isolated PHP, Composer, Apache, MySQL runtimes, and verified archive imports."
-              badge="Isolated Stack"
-              actions={
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-1">
+              <h2 className="text-[19px] font-semibold tracking-tight text-[var(--ld-text)]">
+                Runtimes
+              </h2>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!bridgeAvailable || checkingUpdates}
+                  onClick={handleCheckUpdates}
+                  title="Check official feeds for patch updates (read-only)"
+                  className="ld-btn px-2.5 py-1 text-[11.5px]"
+                >
+                  {checkingUpdates ? "Checking…" : "Check Updates"}
+                </button>
                 <button
                   type="button"
                   aria-pressed={showTechnicalDetails}
                   onClick={toggleTechnicalDetails}
-                  className="ld-btn px-2.5 py-1 text-[11px]"
+                  className="ld-btn px-2.5 py-1 text-[11.5px]"
                 >
                   {showTechnicalDetails ? "Simple Mode" : "Technical Details"}
                 </button>
-              }
-            />
+              </div>
+            </div>
           )}
           {section === "domains" && (
             <PageBanner
@@ -1556,6 +1560,7 @@ export default function App() {
               showTechnicalDetails={showTechnicalDetails}
               onToggleTechnicalDetails={toggleTechnicalDetails}
               busy={loading}
+              bundledProgress={bundledProgress}
               onCreateProject={() => {
                 setAutoOpenCreateKey((k) => k + 1);
                 setSection("projects");
@@ -1786,6 +1791,7 @@ export default function App() {
               composerOverview={composerOverview}
               mysqlOverview={mysqlOverview}
               apacheInstalled={(apacheOverview?.managed.length ?? 0) > 0}
+              nginxInstalled={nginxInstallations.length > 0}
               autoOpenCreateKey={autoOpenCreateKey}
               onAutoOpenHandled={() => setAutoOpenCreateKey(0)}
               onProjectsChanged={(list, srvMap) => {
@@ -1823,11 +1829,287 @@ export default function App() {
             />
           )}
 
-          {(section === "runtimes" || section === "databases") && (
+          {section === "databases" && (
+            <MysqlManagerSection
+              overview={mysqlOverview}
+              phpMyAdmin={phpMyAdminStatus}
+              probe={mysqlProbe}
+              databases={mysqlDbs}
+              users={mysqlUsers}
+              backups={mysqlBackups}
+              logs={mysqlLogs}
+              busy={loading}
+              onOpenOfficialUrl={requestOpenUrl}
+              onInstallPhpMyAdmin={() => {
+                setPending({
+                  title: "Download and install official phpMyAdmin?",
+                  description:
+                    "Downloads the latest official phpMyAdmin release from files.phpmyadmin.net (GPLv2, SHA-256 verified) into <DataRoot>\\tools\\phpmyadmin\\.\n\nIt will be served strictly on 127.0.0.1 with cookie login (no passwords stored in config files).",
+                  confirmLabel: "Download & Install",
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      const st = await installPhpMyAdmin(true);
+                      setPhpMyAdminStatus(st);
+                      setNotice(`Installed phpMyAdmin ${st.version ?? ""}. Click Open phpMyAdmin to launch.`);
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+              onOpenPhpMyAdmin={() => {
+                setLoading(true);
+                setError(null);
+                void openPhpMyAdminInChrome()
+                  .then((st) => {
+                    setPhpMyAdminStatus(st);
+                    setNotice(
+                      st.chrome_detected
+                        ? `Opened phpMyAdmin in Google Chrome (${st.url ?? "127.0.0.1"}).`
+                        : `Opened phpMyAdmin in your default browser (${st.url ?? "127.0.0.1"}).`,
+                    );
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onStopPhpMyAdmin={() => {
+                setLoading(true);
+                setError(null);
+                void stopPhpMyAdmin()
+                  .then((st) => {
+                    setPhpMyAdminStatus(st);
+                    setNotice("Stopped phpMyAdmin server.");
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onSetActiveRuntime={(runtimeId) => {
+                setLoading(true);
+                setError(null);
+                void setActiveMysqlRuntime(runtimeId)
+                  .then(() => {
+                    setNotice(
+                      runtimeId
+                        ? `Active MySQL runtime set to '${runtimeId}'.`
+                        : "Cleared active MySQL runtime.",
+                    );
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onCreateInstance={(runtimeId, instanceId, port) => {
+                setLoading(true);
+                setError(null);
+                void createMysqlInstance(runtimeId, instanceId, "127.0.0.1", port)
+                  .then((inst) => {
+                    setNotice(`Created uninitialized MySQL instance '${inst.id}'.`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onQuickSetup={(runtimeId) => {
+                setLoading(true);
+                setError(null);
+                void quickSetupMysql(runtimeId, null)
+                  .then((inst) => {
+                    setNotice(
+                      `MySQL instance '${inst.id}' created and initialized on 127.0.0.1:${inst.port}.`,
+                    );
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestInitialize={(inst) => {
+                setPending({
+                  title: `Initialize new MySQL data directory '${inst.id}'?`,
+                  description: `Runs mysqld --initialize inside the empty isolated directory:\n${inst.data_dir}\n\nExisting non-empty directories are always refused. Root credential is stored in Windows Credential Manager (never logged).`,
+                  confirmLabel: "Initialize Instance",
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      await initializeMysqlInstance(inst.id);
+                      setNotice(`MySQL instance '${inst.id}' initialized safely.`);
+                      await refreshAll();
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+              onStart={(instanceId) => {
+                setLoading(true);
+                setError(null);
+                void startMysql(instanceId)
+                  .then(() => {
+                    setNotice(`MySQL instance '${instanceId}' started.`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onStop={(instanceId) => {
+                setLoading(true);
+                setError(null);
+                void stopMysql(instanceId)
+                  .then(() => {
+                    setNotice(`MySQL instance '${instanceId}' stopped gracefully.`);
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onTestConnection={(instanceId) => {
+                setLoading(true);
+                setError(null);
+                void testMysqlConnection(instanceId)
+                  .then((p) => {
+                    setMysqlProbe(p);
+                    setNotice(`Connected to MySQL ${p.server_version}.`);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onLoadMetadata={(instanceId) => {
+                setLoading(true);
+                setError(null);
+                void Promise.all([
+                  listMysqlDatabases(instanceId),
+                  listMysqlUsers(instanceId),
+                  listMysqlBackups(instanceId),
+                ])
+                  .then(([dbs, usrs, baks]) => {
+                    setMysqlDbs(dbs);
+                    setMysqlUsers(usrs);
+                    setMysqlBackups(baks);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onCreateDatabase={(instanceId, dbName) => {
+                setLoading(true);
+                setError(null);
+                void createMysqlDatabase(instanceId, dbName)
+                  .then(() => listMysqlDatabases(instanceId))
+                  .then((dbs) => {
+                    setMysqlDbs(dbs);
+                    setNotice(`Created database '${dbName}'.`);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestDropDatabase={(instanceId, dbName) => {
+                setPending({
+                  title: `Permanently DROP database '${dbName}'?`,
+                  description: `This action is irreversible without a verified backup! Confirm dropping '${dbName}' on instance '${instanceId}'.`,
+                  confirmLabel: `Drop ${dbName}`,
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      await dropMysqlDatabase(instanceId, dbName, dbName);
+                      setMysqlDbs(await listMysqlDatabases(instanceId));
+                      setNotice(`Dropped database '${dbName}'.`);
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+              onCreateUser={(instanceId, username, host, password) => {
+                setLoading(true);
+                setError(null);
+                void createMysqlUser(instanceId, username, host, password)
+                  .then(() => listMysqlUsers(instanceId))
+                  .then((usrs) => {
+                    setMysqlUsers(usrs);
+                    setNotice(`Created MySQL user '${username}'@'${host}'.`);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onGrantDatabase={(instanceId, username, host, dbName) => {
+                setLoading(true);
+                setError(null);
+                void grantMysqlDatabase(instanceId, username, host, dbName)
+                  .then(() => {
+                    setNotice(
+                      `Granted scoped privileges on '${dbName}' to '${username}'@'${host}'.`,
+                    );
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onUpdateUserPassword={(instanceId, username, host, newPassword) => {
+                setLoading(true);
+                setError(null);
+                void updateMysqlUserPassword(instanceId, username, host, newPassword)
+                  .then(() => {
+                    setNotice(`Updated password for '${username}'@'${host}'.`);
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestDeleteUser={(instanceId, username, host) => {
+                setPending({
+                  title: `Delete MySQL user '${username}'@'${host}'?`,
+                  description: `Removes account '${username}'@'${host}' from instance '${instanceId}'. Protected root/system accounts cannot be deleted.`,
+                  confirmLabel: `Delete ${username}`,
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      await deleteMysqlUser(instanceId, username, host);
+                      setMysqlUsers(await listMysqlUsers(instanceId));
+                      setNotice(`Deleted MySQL user '${username}'@'${host}'.`);
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+              onCreateBackup={(instanceId, dbName) => {
+                setLoading(true);
+                setError(null);
+                void createMysqlBackup(instanceId, dbName)
+                  .then((b) => {
+                    setNotice(`Verified backup created (${Math.round(b.size_bytes / 1024)} KB).`);
+                    return listMysqlBackups(instanceId);
+                  })
+                  .then(setMysqlBackups)
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onRequestRestoreBackup={(instanceId, backup) => {
+                setPending({
+                  title: `Restore MySQL backup?`,
+                  description: `Restoring ${backup.file_path} may overwrite existing tables in '${instanceId}'. SHA-256 and completion markers are verified before restore.`,
+                  confirmLabel: "Verify & Restore",
+                  run: async () => {
+                    setLoading(true);
+                    try {
+                      await restoreMysqlBackup(instanceId, backup.id, null);
+                      setNotice(`Backup restored safely into '${instanceId}'.`);
+                    } finally {
+                      setLoading(false);
+                    }
+                  },
+                });
+              }}
+              onLoadLogs={(instanceId) => {
+                void getMysqlLogs(instanceId, 200)
+                  .then(setMysqlLogs)
+                  .catch((e) => setError(formatError(e)));
+              }}
+            />
+          )}
+
+          {section === "runtimes" && (
             <div className="space-y-4">
-              {/* Clean Sub-Tabs */}
+              {/* Minimal Sub-Tabs (Runtimes only — never shown on Databases!) */}
               <div
-                className="flex flex-wrap gap-2 pb-1"
+                className="flex flex-wrap gap-1.5 border-b border-[var(--ld-border)] pb-2.5"
                 role="tablist"
                 aria-label="Runtime management tabs"
               >
@@ -1868,33 +2150,22 @@ export default function App() {
                     role="tab"
                     aria-selected={runtimeTab === t.id}
                     onClick={() => setRuntimeTab(t.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition cursor-pointer ${
+                    className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition cursor-pointer ${
                       runtimeTab === t.id
-                        ? "nav-pill-active text-white"
-                        : "border border-slate-900/10 bg-white/80 text-slate-600 hover:border-slate-900/20 hover:text-slate-900 dark:border-white/10 dark:bg-[#11172b]/80 dark:text-slate-300 dark:hover:border-white/25 dark:hover:text-white"
+                        ? "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                        : "text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)]"
                     }`}
                   >
                     {t.id !== "quick" && t.id !== "import" && (
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          t.ok
-                            ? "bg-emerald-400 shadow-[0_0_6px_rgba(74,222,128,0.8)]"
-                            : "bg-slate-500"
+                          t.ok ? "bg-emerald-500" : "bg-slate-300 dark:bg-zinc-600"
                         }`}
                       />
                     )}
                     {t.label}
                   </button>
                 ))}
-                <button
-                  type="button"
-                  disabled={!bridgeAvailable || checkingUpdates}
-                  onClick={handleCheckUpdates}
-                  title="Check official feeds for patch updates (read-only)"
-                  className="ld-btn ml-auto h-7 px-2.5 text-[11px]"
-                >
-                  {checkingUpdates ? "Checking…" : "Check Updates"}
-                </button>
               </div>
 
               {runtimeTab === "quick" && (
@@ -1902,6 +2173,7 @@ export default function App() {
                   bridgeAvailable={bridgeAvailable}
                   phpOverview={phpOverview}
                   composerOverview={composerOverview}
+                  nginxInstallations={nginxInstallations}
                   apacheOverview={apacheOverview}
                   mysqlOverview={mysqlOverview}
                   caBundle={caBundle}
@@ -2955,15 +3227,15 @@ export default function App() {
             setWizardError(null);
             try {
               const res = await completeOnboarding(dataRoot, useExisting);
-              setWizardOpen(false);
               setNotice(
                 useExisting
-                  ? `Connected existing Data Root (${res.settings.data_root}). Discovered ${res.discovered_runtimes_count} runtime(s)${res.incomplete_runtimes_count > 0 ? ` (${res.incomplete_runtimes_count} incomplete — open Runtimes to recover)` : ""}.`
-                  : `Initialized Data Root (${res.settings.data_root}). Open Runtimes anytime to import official PHP, Composer, Apache, or MySQL archives.`,
+                  ? `Connected workspace (${res.settings.data_root}). Discovered ${res.discovered_runtimes_count} runtime(s).`
+                  : `Workspace ready (${res.settings.data_root}).`,
               );
               await refreshAll();
             } catch (err) {
               setWizardError(formatError(err));
+              throw err;
             } finally {
               setWizardBusy(false);
             }

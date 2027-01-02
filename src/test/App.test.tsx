@@ -317,10 +317,12 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
         onToggleExtension={vi.fn()}
       />,
     );
+    // External PHP installs are collapsed by default in the clean UI.
+    expect(screen.queryByText("PHP 8.2.12")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /External installs detected \(read-only\)/i }));
     expect(screen.getByText("PHP 8.2.12")).toBeInTheDocument();
     expect(screen.queryByText("TS")).not.toBeInTheDocument();
     expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Windows PATH is never modified/i)).toBeInTheDocument();
 
     rerender(
       <PhpManagerSection
@@ -611,11 +613,17 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
         onLoadLogs={vi.fn()}
       />,
     );
+    // External MySQL/MariaDB installs are collapsed by default (no scary red MariaDB error text).
+    expect(screen.queryByText("MySQL 8.4.3")).not.toBeInTheDocument();
+    expect(screen.queryByText("MariaDB 10.4.32")).not.toBeInTheDocument();
+    expect(screen.queryByText(/unsupported in v1\.0/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /External installs detected \(read-only\)/i }));
     expect(screen.getByText("MySQL 8.4.3")).toBeInTheDocument();
     expect(screen.getByText("MariaDB 10.4.32")).toBeInTheDocument();
-    expect(screen.getByText(/Read-only \(laragon\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Read-only \(xampp\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/Detected MariaDB/i)).toBeInTheDocument();
+    expect(screen.getByText("(laragon)")).toBeInTheDocument();
+    expect(screen.getByText("(xampp)")).toBeInTheDocument();
+    expect(screen.getByText(/Read-only \(MariaDB not managed\)/i)).toBeInTheDocument();
   });
 
   it("renders DomainsPanel and requires explicit UAC checkbox before applying hosts diff", () => {
@@ -786,9 +794,7 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
       />,
     );
 
-    expect(
-      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Install Core Stack/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Check Official Versions/i })).toBeDisabled();
   });
 
@@ -796,12 +802,16 @@ describe("LocalDev Studio Shell & Diagnostics", () => {
     render(<App />);
     fireEvent.click(screen.getByRole("button", { name: /^Runtimes$/i }));
 
-    expect(
-      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
-    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Install Core Stack/i })).toBeDisabled();
     expect(screen.getByRole("button", { name: /Check Official Versions/i })).toBeDisabled();
     expect(
       screen.queryByText(/Cannot read properties of undefined \(reading 'invoke'\)/i),
     ).not.toBeInTheDocument();
+
+    // Databases view is cleanly separated from Runtimes (no runtime tab strip or purple banner).
+    fireEvent.click(screen.getByRole("button", { name: /^Databases$/i }));
+    expect(screen.queryByRole("tablist", { name: /Runtime management tabs/i })).not.toBeInTheDocument();
+    expect(screen.queryByText("Runtime Manager")).not.toBeInTheDocument();
+    expect(screen.queryByText(/GPLv2 · Guided ZIP import only/i)).not.toBeInTheDocument();
   });
 });

@@ -55,6 +55,8 @@ interface HomeDashboardProps {
   showTechnicalDetails?: boolean;
   onToggleTechnicalDetails?: () => void;
   busy: boolean;
+  bundledUnpacking?: boolean;
+  bundledProgress?: { step: number; total: number; label: string; status: string; detail: string }[];
   onCreateProject: () => void;
   onOpenProjectDetail: (projectId: string) => void;
   onOpenProjectUrl: (url: string) => void;
@@ -348,13 +350,35 @@ export function HomeDashboard(props: HomeDashboardProps) {
     : orderedProjectRows.slice(0, COLLAPSED_PROJECT_LIMIT);
   const hiddenProjectCount = Math.max(0, projectRows.length - COLLAPSED_PROJECT_LIMIT);
 
-  // Port conflicts (ignore uninstalled Apache / uninitialized MySQL; full list stays in Doctor)
+  // Port conflicts (ignore uninstalled web server / uninitialized MySQL; full list stays in Doctor)
+  const hasWebServer = Boolean(
+    props.nginxInstallations?.length || props.apacheOverview?.managed.length,
+  );
   const portConflicts = (props.doctor?.port_conflicts ?? []).filter((c) => {
     if (!c.in_use) return false;
     if (c.service === "apache" && !props.apacheOverview?.managed.length) return false;
+    if (c.service === "nginx" && !props.nginxInstallations?.length) return false;
+    if (c.service === "web" && !hasWebServer) return false;
     if (c.service === "mysql" && !mysqlInitialized) return false;
     return true;
   });
+
+  const unpackingActive = Boolean(
+    props.bundledUnpacking ||
+      (props.bundledProgress &&
+        props.bundledProgress.some((p) => p.status === "running")),
+  );
+  const unpackingTotal = props.bundledProgress?.[0]?.total ?? 6;
+  const unpackingDone = (props.bundledProgress ?? []).filter(
+    (p) => p.status === "done" || p.status === "skipped",
+  ).length;
+  const unpackingPct = Math.max(
+    12,
+    Math.min(100, Math.round((unpackingDone / Math.max(1, unpackingTotal)) * 100)),
+  );
+  const unpackingLabel =
+    props.bundledProgress?.find((p) => p.status === "running")?.label ??
+    "Setting up bundled runtimes…";
 
   const activityLines = props.bridgeAvailable
     ? (props.logs?.lines ?? [])
@@ -368,6 +392,28 @@ export function HomeDashboard(props: HomeDashboardProps) {
     <div className="mx-auto flex h-full w-full max-w-[920px] flex-col justify-between gap-6">
       {/* Main airy white workspace */}
       <div className="space-y-7 pt-1">
+        {/* Slim bundled runtime unpacking bar (never shows scary Not Installed text while unpacking) */}
+        {unpackingActive && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-blue-200/70 bg-blue-50/60 px-4 py-2.5 text-[12px] text-blue-900 dark:border-blue-500/25 dark:bg-blue-950/30 dark:text-blue-200"
+          >
+            <div className="flex items-center justify-between gap-2 pb-1.5">
+              <span className="font-medium">Setting up {unpackingLabel}</span>
+              <span className="font-mono text-[11px] tabular-nums opacity-80">
+                {unpackingDone}/{unpackingTotal}
+              </span>
+            </div>
+            <div className="h-1 w-full overflow-hidden rounded-full bg-blue-200/60 dark:bg-blue-900/60">
+              <div
+                className="h-full rounded-full bg-blue-600 transition-all duration-300"
+                style={{ width: `${unpackingPct}%` }}
+              />
+            </div>
+          </div>
+        )}
+
         {/* A. Compact Environment Line */}
         <div className="flex flex-wrap items-center justify-between gap-2 pb-1 text-[12.5px] text-[var(--ld-text-secondary)]">
           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -483,7 +529,11 @@ export function HomeDashboard(props: HomeDashboardProps) {
             <div className="flex items-center justify-end gap-3 text-[12.5px]">
               {!nginxReady ? (
                 <span className="text-[var(--ld-text-secondary)]">
-                  {props.bridgeAvailable ? "Not installed" : "Bundled"}
+                  {unpackingActive
+                    ? "Setting up…"
+                    : props.bridgeAvailable
+                      ? "Ready soon"
+                      : "Bundled"}
                 </span>
               ) : nginxRunning && props.onReloadNginx ? (
                 <button

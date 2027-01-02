@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Download,
@@ -15,6 +14,7 @@ import type {
   ComposerOverview,
   DetectedArchive,
   MysqlOverview,
+  NginxInstallation,
   OfficialVendorGuide,
   PhpOverview,
   RuntimeKind,
@@ -24,6 +24,7 @@ interface QuickSetupSectionProps {
   bridgeAvailable?: boolean;
   phpOverview: PhpOverview | null;
   composerOverview: ComposerOverview | null;
+  nginxInstallations?: NginxInstallation[];
   apacheOverview: ApacheOverview | null;
   mysqlOverview: MysqlOverview | null;
   caBundle: CaBundleInfo | null;
@@ -45,6 +46,7 @@ export function QuickSetupSection({
   bridgeAvailable = true,
   phpOverview,
   composerOverview,
+  nginxInstallations = [],
   apacheOverview,
   mysqlOverview,
   caBundle,
@@ -69,6 +71,7 @@ export function QuickSetupSection({
 
   const phpManaged = phpOverview?.managed ?? [];
   const compManaged = composerOverview?.managed ?? [];
+  const nginxActive = nginxInstallations.find((n) => n.is_default) ?? nginxInstallations[0] ?? null;
   const apacheManaged = apacheOverview?.managed ?? [];
   const mysqlManaged = mysqlOverview?.managed ?? [];
 
@@ -81,10 +84,8 @@ export function QuickSetupSection({
   const phpOffer = offers.find((o) => o.offer_kind === "php");
   const compOffer = offers.find((o) => o.offer_kind === "composer");
   const caOffer = offers.find((o) => o.offer_kind === "ca_bundle");
-
   const apacheGuide = guides.find((g) => g.kind === "apache");
   const mysqlGuide = guides.find((g) => g.kind === "mysql");
-
   const detectedApache = detected.find((d) => d.guessed_kind === "apache");
   const detectedMysql = detected.find((d) => d.guessed_kind === "mysql");
   const caReady = Boolean(caBundle?.exists && caBundle.certificate_count > 0);
@@ -94,263 +95,215 @@ export function QuickSetupSection({
 
   const rows: {
     key: string;
-    title: string;
-    subtitle: string;
-    ready: boolean;
-    readyLabel: string;
+    name: string;
+    version: string;
+    status: "Active" | "Installed" | "Optional" | "Setup";
     tab: RuntimeKind | "import";
-    primary: React.ReactNode;
+    action?: React.ReactNode;
   }[] = [
     {
       key: "php",
-      title: "PHP (NTS x64)",
-      subtitle: "Needed for Laravel CLI, Artisan, Composer & Apache FastCGI",
-      ready: phpManaged.length > 0,
-      readyLabel: phpManaged[0]
-        ? `PHP ${phpManaged[0].info.version} (${phpManaged[0].info.is_nts ? "NTS" : "TS"})`
-        : "Ready",
+      name: "PHP",
+      version: phpManaged[0] ? phpManaged[0].info.version : "8.4",
+      status: phpManaged.length > 0 ? "Active" : "Optional",
       tab: "php",
-      primary: phpOffer ? (
-        <button
-          type="button"
-          disabled={actionsDisabled}
-          title={desktopOnlyTitle}
-          onClick={() => onRequestDownloadInstall(phpOffer)}
-          className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
-        >
-          <Download className="h-3 w-3" /> Install {phpOffer.version}
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={actionsDisabled || offersLoading}
-          title={desktopOnlyTitle}
-          onClick={onRefreshOffers}
-          className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className={`h-3 w-3 ${offersLoading ? "animate-spin" : ""}`} /> Check Latest
-        </button>
-      ),
+      action:
+        phpManaged.length === 0 && phpOffer ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestDownloadInstall(phpOffer)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#1e3a8a] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#1e3373] disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="h-3 w-3" /> Install {phpOffer.version}
+          </button>
+        ) : undefined,
     },
     {
       key: "composer",
-      title: "Composer",
-      subtitle: "Needed to create Laravel projects & install PHP packages",
-      ready: compManaged.length > 0,
-      readyLabel: compManaged[0]?.version ? `Composer ${compManaged[0].version}` : "Ready",
+      name: "Composer",
+      version: compManaged[0]?.version ?? "2.x",
+      status: compManaged.length > 0 ? "Active" : "Optional",
       tab: "composer",
-      primary: compOffer ? (
-        <button
-          type="button"
-          disabled={actionsDisabled}
-          title={desktopOnlyTitle}
-          onClick={() => onRequestDownloadInstall(compOffer)}
-          className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
-        >
-          <Download className="h-3 w-3" /> Install {compOffer.version}
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={actionsDisabled || offersLoading}
-          title={desktopOnlyTitle}
-          onClick={onRefreshOffers}
-          className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className={`h-3 w-3 ${offersLoading ? "animate-spin" : ""}`} /> Check Latest
-        </button>
-      ),
+      action:
+        compManaged.length === 0 && compOffer ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestDownloadInstall(compOffer)}
+            className="inline-flex items-center gap-1 rounded-lg bg-[#1e3a8a] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-[#1e3373] disabled:opacity-50 cursor-pointer"
+          >
+            <Download className="h-3 w-3" /> Install {compOffer.version}
+          </button>
+        ) : undefined,
     },
     {
-      key: "ca_bundle",
-      title: "CA Bundle (cacert.pem)",
-      subtitle: "Enables secure HTTPS for Composer & curl (auto-wired into PHP)",
-      ready: Boolean(caBundle?.exists && caBundle.certificate_count > 0),
-      readyLabel: `${caBundle?.certificate_count ?? 0} certs`,
-      tab: "php",
-      primary: caOffer ? (
-        <button
-          type="button"
-          disabled={actionsDisabled}
-          title={desktopOnlyTitle}
-          onClick={() => onRequestDownloadInstall(caOffer)}
-          className="inline-flex items-center gap-1 rounded bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
-        >
-          <Download className="h-3 w-3" /> Install &amp; Wire
-        </button>
-      ) : (
-        <button
-          type="button"
-          disabled={actionsDisabled || offersLoading}
-          title={desktopOnlyTitle}
-          onClick={onRefreshOffers}
-          className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className={`h-3 w-3 ${offersLoading ? "animate-spin" : ""}`} /> Check Latest
-        </button>
-      ),
-    },
-    {
-      key: "apache",
-      title: "Apache 2.4 + mod_fcgid",
-      subtitle: "Optional local web server for .test domains (Apache Lounge official download)",
-      ready: apacheManaged.length > 0,
-      readyLabel: apacheManaged[0] ? `Apache ${apacheManaged[0].info.version}` : "Ready",
-      tab: "apache",
-      primary: (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {detectedApache && (
-            <button
-              type="button"
-              disabled={actionsDisabled}
-              title={desktopOnlyTitle}
-              onClick={() => onRequestQuickImport(detectedApache)}
-              className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
-            >
-              <FolderDown className="h-3 w-3" /> Import {detectedApache.guessed_version ?? "ZIP"}
-            </button>
-          )}
-          {apacheGuide && (
-            <button
-              type="button"
-              disabled={!bridgeAvailable}
-              title={desktopOnlyTitle}
-              onClick={() => onOpenOfficialUrl(apacheGuide.display_name, apacheGuide.official_url)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-            >
-              <ExternalLink className="h-3 w-3" /> Download Official
-            </button>
-          )}
-        </div>
-      ),
+      key: "nginx",
+      name: "Nginx",
+      version: nginxActive?.version ?? "1.30",
+      status: nginxActive ? "Active" : "Optional",
+      tab: "nginx",
     },
     {
       key: "mysql",
-      title: "MySQL 8.4 LTS",
-      subtitle: "Optional local database server (GPLv2 — SQLite works without MySQL)",
-      ready: mysqlManaged.length > 0 && !mysqlNeedsInit,
-      readyLabel: mysqlManaged[0]
-        ? mysqlNeedsInit
-          ? `MySQL ${mysqlManaged[0].info.version.raw} (needs init)`
-          : `MySQL ${mysqlManaged[0].info.version.raw}`
-        : "Ready",
+      name: "MySQL",
+      version: mysqlManaged[0]?.info.version.raw ?? "8.4 LTS",
+      status:
+        mysqlManaged.length > 0
+          ? mysqlNeedsInit
+            ? "Setup"
+            : "Installed"
+          : "Optional",
       tab: "mysql",
-      primary: (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {mysqlNeedsInit && onRequestQuickSetupMysql && mysqlManaged[0] && (
-            <button
-              type="button"
-              disabled={actionsDisabled}
-              title={desktopOnlyTitle}
-              onClick={() => onRequestQuickSetupMysql(mysqlManaged[0].id)}
-              className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
-            >
-              1-Click Initialize MySQL
-            </button>
-          )}
-          {detectedMysql && mysqlManaged.length === 0 && (
-            <button
-              type="button"
-              disabled={actionsDisabled}
-              title={desktopOnlyTitle}
-              onClick={() => onRequestQuickImport(detectedMysql)}
-              className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
-            >
-              <FolderDown className="h-3 w-3" /> Import {detectedMysql.guessed_version ?? "ZIP"}
-            </button>
-          )}
-          {mysqlGuide && mysqlManaged.length === 0 && (
-            <button
-              type="button"
-              disabled={!bridgeAvailable}
-              title={desktopOnlyTitle}
-              onClick={() => onOpenOfficialUrl(mysqlGuide.display_name, mysqlGuide.official_url)}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-            >
-              <ExternalLink className="h-3 w-3" /> Download Official
-            </button>
-          )}
-        </div>
-      ),
+      action:
+        mysqlNeedsInit && onRequestQuickSetupMysql && mysqlManaged[0] ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestQuickSetupMysql(mysqlManaged[0].id)}
+            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+          >
+            Initialize
+          </button>
+        ) : detectedMysql && mysqlManaged.length === 0 ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestQuickImport(detectedMysql)}
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
+          >
+            <FolderDown className="h-3 w-3" /> Import
+          </button>
+        ) : mysqlGuide && mysqlManaged.length === 0 ? (
+          <button
+            type="button"
+            disabled={!bridgeAvailable}
+            title={desktopOnlyTitle}
+            onClick={() => onOpenOfficialUrl(mysqlGuide.display_name, mysqlGuide.official_url)}
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
+          >
+            <ExternalLink className="h-3 w-3" /> Download
+          </button>
+        ) : undefined,
+    },
+    {
+      key: "ca_bundle",
+      name: "SSL CA Bundle",
+      version: caReady ? `${caBundle?.certificate_count ?? 0} certs` : "cacert.pem",
+      status: caReady ? "Active" : "Optional",
+      tab: "php",
+      action:
+        !caReady && caOffer ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestDownloadInstall(caOffer)}
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
+          >
+            <Download className="h-3 w-3" /> Install
+          </button>
+        ) : undefined,
+    },
+    {
+      key: "apache",
+      name: "Apache",
+      version: apacheManaged[0]?.info.version ?? "2.4",
+      status: apacheManaged.length > 0 ? "Installed" : "Optional",
+      tab: "apache",
+      action:
+        apacheManaged.length === 0 && detectedApache ? (
+          <button
+            type="button"
+            disabled={actionsDisabled}
+            title={desktopOnlyTitle}
+            onClick={() => onRequestQuickImport(detectedApache)}
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
+          >
+            <FolderDown className="h-3 w-3" /> Import
+          </button>
+        ) : apacheManaged.length === 0 && apacheGuide ? (
+          <button
+            type="button"
+            disabled={!bridgeAvailable}
+            title={desktopOnlyTitle}
+            onClick={() => onOpenOfficialUrl(apacheGuide.display_name, apacheGuide.official_url)}
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
+          >
+            <ExternalLink className="h-3 w-3" /> Official
+          </button>
+        ) : undefined,
     },
   ];
 
   return (
-    <div className="space-y-4 text-xs">
-      {/* One-Click Core Stack Banner */}
+    <div className="space-y-4 text-[12.5px]">
       {!coreReady && onRequestInstallCoreBundle && (
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-sky-500/25 bg-gradient-to-r from-sky-50 via-indigo-50 to-purple-50 px-4 py-3.5 text-slate-900 shadow-sm dark:border-cyan-400/25 dark:from-cyan-950/60 dark:via-slate-900/80 dark:to-purple-950/50 dark:text-slate-100 dark:shadow-lg">
-          <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold text-slate-900 dark:text-white">Fastest Way to Start Laravel</div>
-            <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
-              Install <strong>PHP (NTS x64)</strong>, <strong>Composer</strong>, and{" "}
-              <strong>CA Bundle</strong> in one click (official HTTPS + SHA-256 verified). SQLite
-              works out of the box — no MySQL download needed!
-            </p>
-          </div>
+        <section className="ld-card flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+          <span className="font-medium text-[var(--ld-text)]">
+            Install PHP 8.4, Composer, and SSL Certs in one click.
+          </span>
           <button
             type="button"
             disabled={actionsDisabled}
             title={desktopOnlyTitle}
             onClick={onRequestInstallCoreBundle}
-            className="btn-gradient-primary inline-flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#1e3a8a] px-3.5 py-1.5 text-[12px] font-medium text-white hover:bg-[#1e3373] disabled:opacity-50 cursor-pointer"
           >
-            <Download className="h-3.5 w-3.5" /> Install PHP + Composer + CA Bundle
+            <Download className="h-3.5 w-3.5" /> Install Core Stack
           </button>
         </section>
       )}
 
-      {/* Main Quick Setup Checklist */}
-      <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2.5 dark:border-slate-800">
-          <div>
-            <div className="text-xs font-semibold">Quick Setup</div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Install PHP &amp; Composer in one click (verified via SHA-256). Nothing downloads
-              until you confirm.
-            </div>
-          </div>
+      {/* Clean Scannable Runtime Rows */}
+      <section className="ld-card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ld-border)] px-5 py-3">
+          <span className="text-[13.5px] font-semibold text-[var(--ld-text)]">Quick Setup</span>
           <button
             type="button"
             disabled={actionsDisabled || offersLoading}
             title={desktopOnlyTitle}
             onClick={onRefreshOffers}
-            className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
+            className="ld-btn px-2.5 py-1 text-[11.5px]"
           >
             <RefreshCw className={`h-3 w-3 ${offersLoading ? "animate-spin" : ""}`} />
             {offersLoading ? "Checking…" : "Check Official Versions"}
           </button>
         </div>
 
-        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+        <div className="divide-y divide-[var(--ld-border)]">
           {rows.map((row) => (
             <div
               key={row.key}
-              className="flex flex-wrap items-center justify-between gap-3 px-3 py-3"
+              className="grid grid-cols-[minmax(0,1.2fr)_minmax(90px,0.7fr)_minmax(90px,0.6fr)_auto] items-center gap-3 px-5 py-3"
             >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="font-medium">{row.title}</span>
-                  {row.ready ? (
-                    <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                      <CheckCircle2 className="h-3 w-3" /> {row.readyLabel}
-                    </span>
-                  ) : (
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                      Not installed
-                    </span>
-                  )}
-                </div>
-                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  {row.subtitle}
-                </p>
+              <span className="font-medium text-[var(--ld-text)]">{row.name}</span>
+              <span className="font-mono text-[12px] text-[var(--ld-text-secondary)]">
+                {row.version}
+              </span>
+              <div>
+                <span
+                  className={
+                    row.status === "Active" || row.status === "Installed"
+                      ? "ld-pill-ready"
+                      : row.status === "Setup"
+                        ? "inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300"
+                        : "ld-pill-muted"
+                  }
+                >
+                  {row.status}
+                </span>
               </div>
-              <div className="flex items-center gap-2">
-                {row.primary}
+              <div className="flex items-center justify-end gap-1.5">
+                {row.action}
                 <button
                   type="button"
                   onClick={() => onOpenTab(row.tab)}
-                  className="rounded border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  className="ld-btn px-2.5 py-1 text-[11.5px]"
                 >
                   Manage
                 </button>
@@ -362,22 +315,20 @@ export function QuickSetupSection({
 
       {/* Auto-detected archives in Downloads */}
       {detected.length > 0 && (
-        <section className="rounded border border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30">
-          <div className="border-b border-emerald-200 px-3 py-2 text-[11px] font-semibold text-emerald-900 dark:border-emerald-900 dark:text-emerald-200">
-            Found {detected.length} runtime archive(s) in your Downloads folder
+        <section className="ld-card overflow-hidden">
+          <div className="border-b border-[var(--ld-border)] px-5 py-2.5 text-[12px] font-semibold text-[var(--ld-text)]">
+            Detected archives ({detected.length})
           </div>
-          <div className="divide-y divide-emerald-200/70 dark:divide-emerald-900/70">
+          <div className="divide-y divide-[var(--ld-border)]">
             {detected.map((item) => (
               <div
                 key={item.path}
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5"
               >
                 <div className="min-w-0">
-                  <div className="truncate font-mono text-[11px]">{item.filename}</div>
-                  <div className="text-[10px] text-slate-600 dark:text-slate-400">
+                  <div className="truncate font-mono text-[12px]">{item.filename}</div>
+                  <div className="text-[11px] text-[var(--ld-text-secondary)]">
                     {(item.size_bytes / (1024 * 1024)).toFixed(1)} MB · {item.source_label}
-                    {item.guessed_kind ? ` · ${item.guessed_kind.toUpperCase()}` : ""}
-                    {item.suggested_id ? ` → ${item.suggested_id}` : ""}
                   </div>
                 </div>
                 <button
@@ -385,7 +336,7 @@ export function QuickSetupSection({
                   disabled={actionsDisabled}
                   title={desktopOnlyTitle}
                   onClick={() => onRequestQuickImport(item)}
-                  className="inline-flex items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                  className="ld-btn px-2.5 py-1 text-[11.5px]"
                 >
                   <FolderDown className="h-3 w-3" /> 1-Click Import
                 </button>
@@ -395,13 +346,13 @@ export function QuickSetupSection({
         </section>
       )}
 
-      {/* Quiet collapsed external read-only installations summary */}
+      {/* Subtle collapsed external installs toggle */}
       {totalExternal > 0 && (
-        <section className="rounded border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <section className="ld-card overflow-hidden">
           <button
             type="button"
             onClick={() => setShowExternal((v) => !v)}
-            className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] text-slate-600 hover:bg-slate-50 dark:text-slate-400 dark:hover:bg-slate-800/50"
+            className="flex w-full items-center justify-between px-5 py-2.5 text-left text-[12px] text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)]/50 cursor-pointer"
           >
             <span className="inline-flex items-center gap-1.5">
               {showExternal ? (
@@ -409,23 +360,15 @@ export function QuickSetupSection({
               ) : (
                 <ChevronRight className="h-3.5 w-3.5" />
               )}
-              {totalExternal} external installation(s) detected on this PC (read-only — never
-              modified)
-            </span>
-            <span className="text-[10px] text-slate-400">
-              {showExternal ? "Hide" : "Show"}
+              External installs detected (read-only) · {totalExternal}
             </span>
           </button>
           {showExternal && (
-            <div className="space-y-1 border-t border-slate-200 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:text-slate-400">
+            <div className="space-y-1 border-t border-[var(--ld-border)] px-5 py-3 text-[11.5px] text-[var(--ld-text-secondary)]">
               {extPhpCount > 0 && <div>• PHP: {extPhpCount} external build(s)</div>}
               {extCompCount > 0 && <div>• Composer: {extCompCount} external build(s)</div>}
               {extApacheCount > 0 && <div>• Apache: {extApacheCount} external build(s)</div>}
               {extMysqlCount > 0 && <div>• MySQL/MariaDB: {extMysqlCount} external build(s)</div>}
-              <p className="pt-1 text-[10px] text-slate-500">
-                External installations (such as Laragon or XAMPP) are shown for reference only.
-                LocalDev Studio keeps its own isolated runtimes inside your Data Root.
-              </p>
             </div>
           )}
         </section>

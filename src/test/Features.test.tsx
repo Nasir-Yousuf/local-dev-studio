@@ -369,7 +369,7 @@ describe("Batch 2–6 New Features & Regressions", () => {
     expect(screen.getByText("C:\\LocalDev")).toBeInTheDocument();
     expect(container.textContent ?? "").not.toContain("\\\\?\\");
     expect(screen.getByText("Not initialized")).toBeInTheDocument();
-    expect(screen.getAllByText("Not installed").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Ready soon")).toBeInTheDocument();
     expect(
       screen.getByText(/^\[\d{2}:\d{2}:\d{2}\] INFO  LocalDev Studio started$/, {
         normalizer: (s) => s,
@@ -637,14 +637,14 @@ describe("Batch 2–6 New Features & Regressions", () => {
     render(
       <OnboardingWizard
         open
-        initialStep={4}
+        initialStep={2}
         status={status}
         busy={false}
         error={null}
         canClose
         bundledProgress={[
-          { step: 1, total: 3, label: "Mozilla CA Bundle", status: "done", detail: "Installed 113 certs" },
-          { step: 2, total: 3, label: "PHP 8.4.29", status: "error", detail: "Checksum mismatch" },
+          { step: 1, total: 6, label: "Mozilla CA Bundle", status: "done", detail: "Installed 113 certs" },
+          { step: 2, total: 6, label: "PHP 8.4.29", status: "error", detail: "Checksum mismatch" },
         ]}
         bundledError={{ errors: ["PHP checksum mismatch"], remediation: "Retry" }}
         onRetryBundled={onRetry}
@@ -660,11 +660,8 @@ describe("Batch 2–6 New Features & Regressions", () => {
     expect(screen.getByText(/Installed 113 certs/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry Setup" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
-
-    fireEvent.click(
-      screen.getByRole("button", { name: /Create Your First Laravel Project \(Instant SQLite\)/i }),
-    );
-    expect(onCreateSqlite).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Open Dashboard" })).toBeInTheDocument();
+    expect(onCreateSqlite).not.toHaveBeenCalled();
   });
 
   it("LogsView filters by source, severity, search text, and renders offline Error Explainer", async () => {

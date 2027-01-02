@@ -2,9 +2,12 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
   ExternalLink,
   FolderOpen,
-  FolderSearch,
+  Loader2,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
@@ -25,7 +28,7 @@ export interface BundledStepProgress {
 
 interface OnboardingWizardProps {
   open: boolean;
-  initialStep?: 1 | 2 | 3 | 4;
+  initialStep?: 1 | 2;
   status: OnboardingStatus;
   busy: boolean;
   error: string | null;
@@ -44,27 +47,27 @@ interface OnboardingWizardProps {
 export function HelperStatusBadge({ status }: { status: HelperStatus }) {
   if (status.state === "ready") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
         <CheckCircle2 className="h-3 w-3" /> Ready ({status.detected_version})
       </span>
     );
   }
   if (status.state === "incompatible_version") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
         <AlertTriangle className="h-3 w-3" /> Version mismatch
       </span>
     );
   }
   if (status.state === "invalid_binary") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
         <ShieldAlert className="h-3 w-3" /> Invalid binary
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+    <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
       <XCircle className="h-3 w-3" /> Missing
     </span>
   );
@@ -73,38 +76,40 @@ export function HelperStatusBadge({ status }: { status: HelperStatus }) {
 export function RuntimeReadinessBadge({ state }: { state: RuntimeReadinessState }) {
   if (state === "ready") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
         <CheckCircle2 className="h-3 w-3" /> Ready
       </span>
     );
   }
   if (state === "incomplete") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-red-50 px-1.5 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 dark:bg-red-950/60 dark:text-red-300">
         <AlertTriangle className="h-3 w-3" /> Incomplete
       </span>
     );
   }
   if (state === "warning") {
     return (
-      <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
         <AlertTriangle className="h-3 w-3" /> Attention
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-      Not installed
+    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+      Optional
     </span>
   );
 }
 
-const STEP_LABELS: Record<1 | 2 | 3 | 4, string> = {
-  1: "1. System Check",
-  2: "2. Data Root",
-  3: "3. Runtimes",
-  4: "4. Finish",
-};
+const BUNDLED_CHECKLIST: { id: string; label: string; match: RegExp }[] = [
+  { id: "php", label: "PHP 8.4", match: /php(?!myadmin)/i },
+  { id: "composer", label: "Composer", match: /composer/i },
+  { id: "nginx", label: "Nginx", match: /nginx/i },
+  { id: "mysql", label: "MySQL 8.4", match: /mysql/i },
+  { id: "phpmyadmin", label: "phpMyAdmin", match: /phpmyadmin/i },
+  { id: "ca", label: "SSL Certs", match: /ca\s*bundle|cacert|ssl|cert/i },
+];
 
 export function OnboardingWizard({
   open,
@@ -123,11 +128,18 @@ export function OnboardingWizard({
   onComplete,
   onClose,
 }: OnboardingWizardProps) {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(initialStep);
+  const corePrereqs = status.prerequisites.filter((p) => p.id !== "msvc_build_tools");
+  const hasPrereqIssue =
+    status.helper.state !== "ready" ||
+    corePrereqs.some((p) => p.state !== "ready");
+
+  const [step, setStep] = useState<1 | 2>(initialStep);
   const [rootInput, setRootInput] = useState(status.data_root);
   const [inspection, setInspection] = useState<DataRootInspection>(status.data_root_inspection);
   const [useExisting, setUseExisting] = useState(status.existing_root_detected);
   const [inspecting, setInspecting] = useState(false);
+  const [checksOpen, setChecksOpen] = useState(hasPrereqIssue);
+  const [setupDone, setSetupDone] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -135,11 +147,25 @@ export function OnboardingWizard({
     setRootInput(status.data_root);
     setInspection(status.data_root_inspection);
     setUseExisting(status.existing_root_detected);
-  }, [open, initialStep, status.data_root, status.data_root_inspection, status.existing_root_detected]);
+    setChecksOpen(hasPrereqIssue);
+    setSetupDone(false);
+  }, [
+    open,
+    initialStep,
+    status.data_root,
+    status.data_root_inspection,
+    status.existing_root_detected,
+    hasPrereqIssue,
+  ]);
 
   if (!open) return null;
 
   const existingFound = inspection.has_marker || inspection.has_existing_layout;
+  const writablePrereq = status.prerequisites.find((p) => p.id === "data_root_writable");
+  const isWritable =
+    inspection.valid &&
+    !inspection.marker_error &&
+    (writablePrereq ? writablePrereq.state === "ready" : true);
   const pathBlocked =
     !inspection.valid ||
     Boolean(inspection.marker_error) ||
@@ -163,445 +189,398 @@ export function OnboardingWizard({
     await handleInspect(picked);
   }
 
+  async function handleSetUpWorkspace() {
+    setStep(2);
+    setSetupDone(false);
+    try {
+      await onComplete(rootInput.trim(), useExisting);
+      setSetupDone(true);
+    } catch {
+      // Error surfaced via `error` prop
+    }
+  }
+
+  const checklistRows = BUNDLED_CHECKLIST.map((item) => {
+    const match = bundledProgress.find((p) => item.match.test(p.label));
+    if (match) {
+      const state: "done" | "running" | "error" | "pending" =
+        match.status === "done" || match.status === "skipped"
+          ? "done"
+          : match.status === "error"
+            ? "error"
+            : match.status === "running"
+              ? "running"
+              : "pending";
+      return { ...item, state, detail: match.detail };
+    }
+    if (setupDone && !bundledError) {
+      return { ...item, state: "done" as const, detail: "Ready" };
+    }
+    return {
+      ...item,
+      state: busy ? ("running" as const) : ("pending" as const),
+      detail: busy ? "Preparing…" : "Waiting",
+    };
+  });
+
+  const doneCount = checklistRows.filter((r) => r.state === "done").length;
+  const pct =
+    setupDone && !bundledError && bundledProgress.length === 0
+      ? 100
+      : Math.round((doneCount / checklistRows.length) * 100);
+  const allComplete =
+    (setupDone ||
+      (bundledProgress.length > 0 &&
+        bundledProgress.every((p) => p.status === "done" || p.status === "skipped"))) &&
+    !busy &&
+    !bundledError;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-white/55 p-4 backdrop-blur-[4px] dark:bg-black/60"
       role="dialog"
       aria-modal="true"
       aria-labelledby="onboarding-title"
     >
-      <div className="glass-card flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-[var(--ld-border)] text-xs text-[var(--ld-text)] shadow-2xl">
-        {/* Header */}
-        <div className="border-b border-[var(--ld-border)] bg-[var(--ld-bg-sidebar)] px-5 py-4">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <h2 id="onboarding-title" className="text-sm font-semibold text-[var(--ld-text)]">
-                Welcome to LocalDev Studio Setup
-              </h2>
-              <p className="mt-0.5 text-[11px] text-[var(--ld-text-secondary)]">
-                v{status.app_version} · Core runtimes (PHP, Composer, MySQL 8.4 LTS, phpMyAdmin) are pre-bundled offline · Windows PATH is never modified
-              </p>
-            </div>
-            {canClose && (
-              <button
-                type="button"
-                onClick={onClose}
-                disabled={busy}
-                className="rounded border border-slate-300 px-2 py-1 text-[11px] hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-              >
-                Close
-              </button>
-            )}
-          </div>
-
-          <div className="mt-3 grid grid-cols-4 gap-1.5">
-            {([1, 2, 3, 4] as const).map((s) => (
-              <button
-                key={s}
-                type="button"
-                onClick={() => setStep(s)}
-                disabled={busy}
-                className={`rounded-xl border px-2 py-1.5 text-center text-[11px] font-medium transition cursor-pointer ${
-                  step === s
-                    ? "nav-pill-active border-blue-200 dark:border-blue-500/40"
-                    : "border-[var(--ld-border)] bg-[var(--ld-bg-card)] text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)]"
+      <div className="w-full max-w-[540px] rounded-2xl border border-[var(--ld-border)] bg-[var(--ld-bg-card)] px-7 py-6 shadow-[0_24px_64px_-16px_rgba(15,23,42,0.16)]">
+        {/* Step pills matching mockup */}
+        <div className="mb-5 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-[12px]">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ${
+                step === 1
+                  ? "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                  : "text-[var(--ld-text-secondary)]"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  step === 1 ? "bg-blue-600" : "bg-emerald-500"
                 }`}
-              >
-                {STEP_LABELS[s]}
-              </button>
-            ))}
+              />
+              1. Workspace
+            </span>
+            <span className="h-px w-6 bg-[var(--ld-border)]" aria-hidden="true" />
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ${
+                step === 2
+                  ? "bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                  : "text-[var(--ld-text-secondary)]"
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  step === 2 ? "bg-blue-600" : "bg-slate-300 dark:bg-zinc-600"
+                }`}
+              />
+              2. Bundled Stack
+            </span>
           </div>
+          {canClose && !busy && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-md px-2 py-1 text-[11.5px] text-[var(--ld-text-secondary)] hover:bg-[var(--ld-bg-hover)] hover:text-[var(--ld-text)] cursor-pointer"
+            >
+              Close
+            </button>
+          )}
         </div>
 
-        {/* Body */}
-        <div className="flex-1 space-y-3 overflow-y-auto p-4">
-          {error && (
-            <div className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-              {error}
-            </div>
-          )}
+        {error && (
+          <div
+            role="alert"
+            className="mb-4 rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5 text-[12px] text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+          >
+            {error}
+          </div>
+        )}
 
-          {step === 1 && (
-            <div className="space-y-3">
-              <p className="text-slate-600 dark:text-slate-300">
-                Review your Windows environment before choosing your persistent Data Root. You can continue using LocalDev Studio even when optional runtimes are missing.
+        {step === 1 && (
+          <div className="space-y-5">
+            <div className="space-y-1.5">
+              <h2
+                id="onboarding-title"
+                className="text-[21px] font-semibold tracking-tight text-[var(--ld-text)]"
+              >
+                Welcome to LocalDev Studio
+              </h2>
+              <p className="text-[13px] text-[var(--ld-text-secondary)]">
+                Isolated PHP 8.4, Composer, Nginx, MySQL 8.4, and phpMyAdmin — zero global PATH changes.
               </p>
-
-              {/* Elevated Helper Verification */}
-              <div className="rounded border border-slate-200 p-3 dark:border-slate-700">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold">Elevated Helper (localdev-helper.exe)</span>
-                  <HelperStatusBadge status={status.helper} />
-                </div>
-                <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
-                  {status.helper.message}
-                </p>
-                {status.helper.remediation && (
-                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
-                    {status.helper.remediation}
-                  </p>
-                )}
-              </div>
-
-              {/* Prerequisites */}
-              <div className="rounded border border-slate-200 dark:border-slate-700">
-                <div className="border-b border-slate-200 px-3 py-2 font-semibold dark:border-slate-700">
-                  System Prerequisites
-                </div>
-                <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {status.prerequisites
-                    .filter((p) => p.id !== "msvc_build_tools")
-                    .map((p) => (
-                      <div key={p.id} className="px-3 py-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="font-medium">{p.label}</span>
-                            {p.detected_version && (
-                              <code className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] dark:bg-slate-800">
-                                {p.detected_version}
-                              </code>
-                            )}
-                          </div>
-                          {p.state === "ready" ? (
-                            <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                              Ready
-                            </span>
-                          ) : p.state === "warning" ? (
-                            <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                              Warning
-                            </span>
-                          ) : (
-                            <span className="text-[11px] font-medium text-red-700 dark:text-red-300">
-                              Missing
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
-                          {p.detail}
-                        </p>
-                        {p.official_url && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenOfficialUrl(p.label, p.official_url!)}
-                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-sky-700 hover:underline dark:text-sky-400"
-                          >
-                            <ExternalLink className="h-3 w-3" /> Official Microsoft download page
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                </div>
-              </div>
-
-              {/* Ports summary */}
-              <div className="rounded border border-slate-200 px-3 py-2 dark:border-slate-700">
-                <div className="font-semibold">Default Service Ports</div>
-                <div className="mt-1 flex flex-wrap gap-3 text-[11px]">
-                  {status.port_conflicts.map((c) => (
-                    <span key={c.service}>
-                      <span className="capitalize font-medium">{c.service}</span> :{c.configured_port}{" "}
-                      {c.in_use ? (
-                        <span className="text-amber-700 dark:text-amber-300">
-                          (in use externally — you can switch to :{c.suggested_port} in System Doctor)
-                        </span>
-                      ) : (
-                        <span className="text-emerald-700 dark:text-emerald-300">(available)</span>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              </div>
             </div>
-          )}
 
-          {step === 2 && (
-            <div className="space-y-3">
-              <p className="text-slate-600 dark:text-slate-300">
-                Your <strong>Data Root</strong> stores projects, MySQL databases, imported runtimes, configs, and backups. It lives separately from the application installer and metadata, and is <strong>never deleted on uninstall</strong>.
-              </p>
-
-              <div className="space-y-1.5">
-                <label htmlFor="onboarding-data-root" className="block font-medium">
-                  Data Root Directory
-                </label>
-                <div className="flex gap-2">
+            {/* Workspace Directory */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="onboarding-data-root"
+                className="block text-[12px] font-medium text-[var(--ld-text-secondary)]"
+              >
+                Workspace Directory
+              </label>
+              <div className="flex items-center gap-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3 py-2 focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/15">
+                  <FolderOpen className="h-4 w-4 shrink-0 text-[var(--ld-text-secondary)]" />
                   <input
                     id="onboarding-data-root"
                     type="text"
                     value={rootInput}
                     onChange={(e) => setRootInput(e.target.value)}
+                    onBlur={() => {
+                      if (rootInput.trim() && rootInput.trim() !== inspection.path) {
+                        void handleInspect(rootInput.trim());
+                      }
+                    }}
                     placeholder="C:\LocalDev"
-                    className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                    className="min-w-0 flex-1 bg-transparent font-mono text-[13px] text-[var(--ld-text)] outline-none"
                   />
-                  <button
-                    type="button"
-                    disabled={busy || inspecting}
-                    onClick={() => void handleBrowse()}
-                    className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" /> Browse…
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy || inspecting || !rootInput.trim()}
-                    onClick={() => void handleInspect(rootInput)}
-                    className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:hover:bg-slate-800"
-                  >
-                    <FolderSearch className="h-3.5 w-3.5" /> Inspect
-                  </button>
+                  {isWritable ? (
+                    <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                      Writable
+                    </span>
+                  ) : (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
+                      Check path
+                    </span>
+                  )}
                 </div>
-              </div>
-
-              {/* Validation Error */}
-              {!inspection.valid && inspection.validation_error && (
-                <div className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-                  <strong>Invalid Data Root:</strong> {inspection.validation_error}
-                </div>
-              )}
-
-              {/* Corrupt Marker Error */}
-              {inspection.marker_error && (
-                <div className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-                  <strong>Marker error:</strong> {inspection.marker_error} LocalDev Studio will never overwrite a corrupt <code>.localdev-root.json</code>.
-                </div>
-              )}
-
-              {/* Existing Data Root Banner */}
-              {inspection.valid && !inspection.marker_error && existingFound && (
-                <div className="rounded border border-sky-300 bg-sky-50 p-3 text-[11px] text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
-                  <div className="font-semibold">Existing LocalDev Data Root Detected</div>
-                  <p className="mt-1">
-                    {inspection.marker
-                      ? `Found .localdev-root.json (Root ID: ${inspection.marker.root_id.slice(0, 8)}…, created by v${inspection.marker.app_version}).`
-                      : `Found existing LocalDev folders: ${inspection.detected_subdirs.join(", ")}.`}
-                  </p>
-                  <label className="mt-2 flex items-center gap-2 font-medium">
-                    <input
-                      type="checkbox"
-                      checked={useExisting}
-                      onChange={(e) => setUseExisting(e.target.checked)}
-                    />
-                    Use existing Data Root and rescan runtimes (preserves all files & projects)
-                  </label>
-                </div>
-              )}
-
-              {/* Missing folder warning if user picked Use Existing */}
-              {inspection.valid && !inspection.marker_error && !existingFound && !inspection.is_directory && (
-                <div className="rounded border border-slate-200 bg-slate-50 p-2.5 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300">
-                  Folder does not exist yet. Completing setup will create the standard LocalDev directory layout and <code>.localdev-root.json</code> marker here.
-                </div>
-              )}
-
-              {/* Path Warnings */}
-              {(inspection.warnings.has_spaces ||
-                inspection.warnings.exceeds_recommended_length ||
-                inspection.warnings.in_program_files) && (
-                <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                  <strong>Path recommendation:</strong>{" "}
-                  {[
-                    inspection.warnings.has_spaces && "contains spaces",
-                    inspection.warnings.exceeds_recommended_length && "exceeds 64 characters",
-                    inspection.warnings.in_program_files && "inside Program Files",
-                  ]
-                    .filter(Boolean)
-                    .join(", ")}
-                  . Short space-free paths like <code>C:\LocalDev</code> work most reliably with Apache, PHP, and MySQL.
-                </div>
-              )}
-
-              <div className="rounded border border-slate-200 p-2.5 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-400">
-                <div><strong>App Metadata:</strong> <code className="font-mono">{status.metadata_dir}</code> (replaceable SQLite index)</div>
-                <div className="mt-1"><strong>User Data Root:</strong> <code className="font-mono">{rootInput || status.data_root}</code> (projects, databases, runtimes, backups)</div>
+                <button
+                  type="button"
+                  disabled={busy || inspecting}
+                  onClick={() => void handleBrowse()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--ld-border-strong)] bg-[var(--ld-bg-card)] px-3.5 py-2 text-[12.5px] font-medium text-[var(--ld-text)] transition hover:bg-[var(--ld-bg-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  <FolderOpen className="h-4 w-4 text-[var(--ld-text-secondary)]" />
+                  Browse
+                </button>
               </div>
             </div>
-          )}
 
-          {step === 3 && (
-            <div className="space-y-3">
-              <p className="text-slate-600 dark:text-slate-300">
-                LocalDev Studio pre-bundles standalone verified archives for <strong>PHP 8.4 LTS</strong>,{" "}
-                <strong>Composer</strong>, <strong>Mozilla CA Bundle</strong>,{" "}
-                <strong>MySQL 8.4 LTS (GPLv2)</strong>, and <strong>phpMyAdmin (GPLv2)</strong> so
-                you can start immediately with zero downloads. <strong>Apache 2.4 + mod_fcgid</strong>{" "}
-                remains optional via guided official import in <strong>Runtimes</strong>.
-              </p>
+            {!inspection.valid && inspection.validation_error && (
+              <div className="rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5 text-[12px] text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                {inspection.validation_error}
+              </div>
+            )}
 
-              <div className="divide-y divide-slate-200 rounded border border-slate-200 dark:divide-slate-800 dark:border-slate-700">
-                {status.runtimes.map((rt) => (
-                  <div key={rt.kind} className="px-3 py-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <span className="font-medium">{rt.label}</span>
-                        <span className="ml-2 text-[10px] text-slate-500">{rt.required_for}</span>
-                      </div>
-                      <RuntimeReadinessBadge state={rt.state} />
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
-                      {rt.active_label ? `${rt.active_label} · ` : ""}
-                      {rt.detail}
-                    </p>
-                    {rt.remediation && (
-                      <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        Next step: {rt.remediation}
-                      </p>
-                    )}
-                  </div>
-                ))}
-                <div className="px-3 py-2.5">
+            {inspection.marker_error && (
+              <div className="rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5 text-[12px] text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                <strong>Marker error:</strong> {inspection.marker_error}
+              </div>
+            )}
+
+            {inspection.valid && !inspection.marker_error && existingFound && (
+              <div className="rounded-xl border border-blue-200 bg-blue-50/60 px-3.5 py-2.5 text-[12px] text-blue-900 dark:border-blue-800/60 dark:bg-blue-950/40 dark:text-blue-200">
+                <label className="flex cursor-pointer items-center gap-2 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={useExisting}
+                    onChange={(e) => setUseExisting(e.target.checked)}
+                  />
+                  Existing workspace detected — reuse it and preserve all projects
+                </label>
+              </div>
+            )}
+
+            {/* Collapsible System Checks */}
+            <div className="rounded-xl border border-[var(--ld-border)] bg-[var(--ld-bg-subtle)]/50">
+              <button
+                type="button"
+                aria-expanded={checksOpen}
+                onClick={() => setChecksOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[12.5px] cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2 font-medium text-[var(--ld-text)]">
+                  {hasPrereqIssue ? (
+                    <AlertTriangle className="h-4 w-4 text-amber-500" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                  )}
+                  {hasPrereqIssue
+                    ? "System checks need attention"
+                    : "System checks (All Ready)"}
+                </span>
+                {checksOpen ? (
+                  <ChevronDown className="h-4 w-4 text-[var(--ld-text-secondary)]" />
+                ) : (
+                  <ChevronRight className="h-4 w-4 text-[var(--ld-text-secondary)]" />
+                )}
+              </button>
+
+              {checksOpen && (
+                <div className="space-y-2 border-t border-[var(--ld-border)] px-3.5 py-3 text-[11.5px]">
                   <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <span className="font-medium">CA Certificate Bundle (cacert.pem)</span>
-                      <span className="ml-2 text-[10px] text-slate-500">HTTPS verification for Composer/curl</span>
-                    </div>
-                    <RuntimeReadinessBadge state={status.ca_bundle.state} />
+                    <span className="text-[var(--ld-text)]">Elevated Helper</span>
+                    <HelperStatusBadge status={status.helper} />
                   </div>
-                  <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
-                    {status.ca_bundle.detail}
-                  </p>
-                </div>
-              </div>
-
-              {status.detected_archives_count > 0 && (
-                <div className="rounded border border-emerald-300 bg-emerald-50 p-2.5 text-[11px] text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
-                  Detected {status.detected_archives_count} downloaded archive(s) inside your cache downloads folder. Open <strong>Runtimes</strong> after setup to verify and import them.
-                </div>
-              )}
-            </div>
-          )}
-
-          {step === 4 && (
-            <div className="space-y-3">
-              <p className="text-slate-600 dark:text-slate-300">
-                Review your setup summary before initializing LocalDev Studio. Existing projects, databases, and runtime files are never overwritten.
-              </p>
-
-              <dl className="grid grid-cols-[140px_1fr] gap-y-1.5 rounded border border-slate-200 p-3 text-[11px] dark:border-slate-700">
-                <dt className="text-slate-500">Data Root</dt>
-                <dd className="font-mono break-all">{rootInput}</dd>
-                <dt className="text-slate-500">Setup Mode</dt>
-                <dd>
-                  {useExisting
-                    ? "Use existing Data Root & rescan .localdev-runtime.json markers"
-                    : "Initialize layout & write .localdev-root.json if absent"}
-                </dd>
-                <dt className="text-slate-500">Helper Binary</dt>
-                <dd><HelperStatusBadge status={status.helper} /></dd>
-                <dt className="text-slate-500">Runtimes Ready</dt>
-                <dd>
-                  {status.runtimes.filter((r) => r.state === "ready").length} of{" "}
-                  {status.runtimes.length} managed
-                </dd>
-              </dl>
-
-              {status.helper.state !== "ready" && (
-                <div className="rounded border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                  <strong>Note:</strong> {status.helper.message} Elevated hosts-file updates will stay disabled until resolved. All non-privileged features remain available.
-                </div>
-              )}
-
-              {bundledProgress.length > 0 && (
-                <div className="space-y-1.5 rounded border border-slate-200 p-2.5 text-[11px] dark:border-slate-700" aria-live="polite">
-                  <div className="font-semibold">Core Runtime Provisioning Progress</div>
-                  {bundledProgress.map((p) => (
-                    <div key={`${p.step}-${p.label}`} className="flex items-center justify-between gap-2">
-                      <span>
-                        {p.step}/{p.total} · {p.label}
-                      </span>
-                      <span
-                        className={
-                          p.status === "done" || p.status === "skipped"
-                            ? "text-emerald-700 dark:text-emerald-300"
-                            : p.status === "error"
-                              ? "text-rose-700 dark:text-rose-300"
-                              : "text-sky-700 dark:text-sky-300"
-                        }
-                      >
-                        {p.detail}
-                      </span>
+                  {corePrereqs.map((p) => (
+                    <div key={p.id} className="space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--ld-text)]">{p.label}</span>
+                        <span
+                          className={
+                            p.state === "ready"
+                              ? "font-medium text-emerald-600 dark:text-emerald-400"
+                              : p.state === "warning"
+                                ? "font-medium text-amber-600 dark:text-amber-400"
+                                : "font-medium text-rose-600 dark:text-rose-400"
+                          }
+                        >
+                          {p.state === "ready"
+                            ? p.detected_version ?? "Ready"
+                            : p.state === "warning"
+                              ? "Warning"
+                              : "Missing"}
+                        </span>
+                      </div>
+                      {p.official_url && p.state !== "ready" && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenOfficialUrl(p.label, p.official_url!)}
+                          className="inline-flex items-center gap-1 text-[11px] text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
+                        >
+                          <ExternalLink className="h-3 w-3" /> Official download
+                        </button>
+                      )}
                     </div>
                   ))}
-                </div>
-              )}
-
-              {bundledError && (
-                <div role="alert" className="rounded border border-red-300 bg-red-50 p-2.5 text-[11px] text-red-800 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200">
-                  <div className="font-semibold">Bundled setup reported error(s)</div>
-                  <ul className="mt-1 list-disc pl-4">
-                    {bundledError.errors.map((e, i) => (
-                      <li key={`${i}-${e.slice(0, 12)}`}>{e}</li>
-                    ))}
-                  </ul>
-                  {onRetryBundled && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={onRetryBundled}
-                      className="mt-2 rounded bg-red-700 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
-                    >
-                      Retry Setup
-                    </button>
+                  {status.port_conflicts.length > 0 && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--ld-border)] pt-2 text-[11px] text-[var(--ld-text-secondary)]">
+                      {status.port_conflicts.map((c) => (
+                        <span key={c.service}>
+                          <span className="capitalize">{c.service === "web" ? "Web" : c.service}</span>{" "}
+                          :{c.configured_port}{" "}
+                          {c.in_use ? `(in use — auto :${c.suggested_port})` : "✓"}
+                        </span>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}
-
-              {onCreateFirstSqliteProject && (
-                <div className="rounded border border-emerald-300 bg-emerald-50 p-3 text-[11px] text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200">
-                  <div className="font-semibold">Ready to build right away?</div>
-                  <p className="mt-0.5">
-                    Skip MySQL/Apache for now and launch a Laravel project immediately with SQLite.
-                  </p>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={onCreateFirstSqliteProject}
-                    className="mt-2 rounded bg-emerald-700 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 cursor-pointer"
-                  >
-                    Create Your First Laravel Project (Instant SQLite)
-                  </button>
-                </div>
-              )}
             </div>
-          )}
-        </div>
 
-        {/* Footer */}
-        <div className="flex items-center justify-between border-t border-[var(--ld-border)] bg-[var(--ld-bg-sidebar)] px-5 py-3">
-          <button
-            type="button"
-            disabled={busy || step === 1}
-            onClick={() => setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : 1))}
-            className="rounded border border-slate-300 px-3 py-1 text-[11px] font-medium hover:bg-slate-100 disabled:opacity-40 dark:border-slate-600 dark:hover:bg-slate-800"
-          >
-            Back
-          </button>
-
-          <div className="flex items-center gap-2">
-            {step < 4 ? (
-              <button
-                type="button"
-                disabled={busy || (step === 2 && pathBlocked)}
-                onClick={() => setStep((prev) => (prev < 4 ? ((prev + 1) as 1 | 2 | 3 | 4) : 4))}
-                className="rounded bg-slate-900 px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
-              >
-                Next
-              </button>
-            ) : (
+            <div className="flex justify-end pt-1">
               <button
                 type="button"
                 disabled={busy || pathBlocked}
-                onClick={() => void onComplete(rootInput.trim(), useExisting)}
-                className="rounded bg-slate-900 px-3 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-sky-600 dark:hover:bg-sky-500"
+                onClick={() => void handleSetUpWorkspace()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a8a] px-5 py-2.5 text-[13px] font-medium text-white shadow-sm transition hover:bg-[#1e3373] disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
               >
-                {busy
-                  ? "Saving…"
-                  : useExisting
-                    ? "Use Existing Data Root & Open Studio"
-                    : "Initialize & Open Studio"}
+                Set Up Workspace
+                <ChevronRight className="h-4 w-4" />
               </button>
-            )}
+            </div>
           </div>
-        </div>
+        )}
+
+        {step === 2 && (
+          <div className="space-y-4">
+            <div className="space-y-1">
+              <h2
+                id="onboarding-title"
+                className="text-[19px] font-semibold tracking-tight text-[var(--ld-text)]"
+              >
+                {allComplete
+                  ? "Your workspace is ready"
+                  : "Setting up bundled stack…"}
+              </h2>
+              <p className="text-[12.5px] text-[var(--ld-text-secondary)]">
+                {allComplete
+                  ? `All core runtimes are configured inside ${rootInput}.`
+                  : `Unpacking isolated runtimes into ${rootInput}.`}
+              </p>
+            </div>
+
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--ld-bg-subtle)]">
+              <div
+                className="h-full rounded-full bg-[#1e3a8a] transition-all duration-500 ease-out dark:bg-blue-500"
+                style={{ width: `${Math.max(allComplete ? 100 : 12, pct)}%` }}
+              />
+            </div>
+
+            <div
+              className="grid grid-cols-1 divide-y divide-[var(--ld-border)] rounded-xl border border-[var(--ld-border)]"
+              aria-live="polite"
+            >
+              {checklistRows.map((row) => (
+                <div
+                  key={row.id}
+                  className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12.5px]"
+                >
+                  <div className="flex items-center gap-2.5">
+                    {row.state === "done" ? (
+                      <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                    ) : row.state === "running" ? (
+                      <Loader2 className="h-4 w-4 animate-spin text-blue-600 dark:text-blue-400" />
+                    ) : row.state === "error" ? (
+                      <XCircle className="h-4 w-4 text-rose-500" />
+                    ) : (
+                      <Circle className="h-4 w-4 text-slate-300 dark:text-zinc-600" />
+                    )}
+                    <span className="font-medium text-[var(--ld-text)]">{row.label}</span>
+                  </div>
+                  <span
+                    className={`truncate text-[11.5px] ${
+                      row.state === "done"
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : row.state === "error"
+                          ? "text-rose-600 dark:text-rose-400"
+                          : "text-[var(--ld-text-secondary)]"
+                    }`}
+                  >
+                    {row.detail}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {bundledError && (
+              <div
+                role="alert"
+                className="rounded-xl border border-red-200 bg-red-50/80 p-3 text-[12px] text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
+              >
+                <div className="font-semibold">Setup hit an issue</div>
+                <ul className="mt-1 list-disc pl-4 text-[11.5px]">
+                  {bundledError.errors.map((e, i) => (
+                    <li key={`${i}-${e.slice(0, 12)}`}>{e}</li>
+                  ))}
+                </ul>
+                {onRetryBundled && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onRetryBundled}
+                    className="mt-2 rounded-lg bg-red-700 px-3 py-1 text-[11.5px] font-medium text-white hover:bg-red-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    Retry Setup
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {onCreateFirstSqliteProject && allComplete ? (
+                <button
+                  type="button"
+                  onClick={onCreateFirstSqliteProject}
+                  className="text-[12px] font-medium text-blue-600 hover:underline dark:text-blue-400 cursor-pointer"
+                >
+                  Create First Laravel Project →
+                </button>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                disabled={busy && !setupDone}
+                onClick={onClose}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#1e3a8a] px-5 py-2.5 text-[13px] font-medium text-white shadow-sm transition hover:bg-[#1e3373] disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              >
+                Open Dashboard
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

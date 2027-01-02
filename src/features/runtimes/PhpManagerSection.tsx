@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, Lock, ShieldCheck, Terminal, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Lock, ShieldCheck, Terminal, XCircle } from "lucide-react";
 import type { CaBundleInfo, ExtensionToggle, PhpInspection, PhpOverview } from "../../types/ipc";
 import { stripVerbatimPath } from "../../utils/format";
 
@@ -228,6 +228,7 @@ export function PhpManagerSection({
   const [caPath, setCaPath] = useState("");
   const [caSha, setCaSha] = useState("");
   const [showCaAdvanced, setShowCaAdvanced] = useState(false);
+  const [showExternal, setShowExternal] = useState(false);
 
   return (
     <section className="rounded border border-slate-200 bg-white text-xs dark:border-slate-800 dark:bg-slate-900">
@@ -253,11 +254,6 @@ export function PhpManagerSection({
             </button>
           )}
         </div>
-      </div>
-
-      <div className="border-b border-slate-200 bg-slate-50 px-3 py-1.5 text-[10px] text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-        Selection is app-scoped (reversible anytime; Windows PATH is never modified). External PHP
-        installations (XAMPP, Laragon, system PATH) are strictly read-only.
       </div>
 
       {onImportCaBundle && (
@@ -386,22 +382,36 @@ export function PhpManagerSection({
 
       {overview && overview.external.length > 0 && (
         <div className="border-t border-slate-200 dark:border-slate-800">
-          <div className="bg-slate-50 px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-slate-500 dark:bg-slate-950">
-            Detected External PHP (Read-Only)
-          </div>
-          <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {overview.external.map((item) => (
-              <PhpCard
-                key={item.info.executable_path}
-                item={item}
-                isActive={false}
-                busy={busy}
-                showTechnicalDetails={showTechnicalDetails}
-                onSetActive={onSetActive}
-                onToggleExtension={onToggleExtension}
-              />
-            ))}
-          </div>
+          <button
+            type="button"
+            aria-expanded={showExternal}
+            onClick={() => setShowExternal((v) => !v)}
+            className="flex w-full items-center justify-between px-3 py-2 text-left text-[11px] text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1">
+              {showExternal ? (
+                <ChevronDown className="h-3 w-3" />
+              ) : (
+                <ChevronRight className="h-3 w-3" />
+              )}
+              External installs detected (read-only) · {overview.external.length}
+            </span>
+          </button>
+          {showExternal && (
+            <div className="divide-y divide-slate-200 border-t border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+              {overview.external.map((item) => (
+                <PhpCard
+                  key={item.info.executable_path}
+                  item={item}
+                  isActive={false}
+                  busy={busy}
+                  showTechnicalDetails={showTechnicalDetails}
+                  onSetActive={onSetActive}
+                  onToggleExtension={onToggleExtension}
+                />
+              ))}
+            </div>
+          )}
         </div>
       )}
 

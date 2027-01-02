@@ -54,17 +54,16 @@ function makeStatus(overrides: Partial<OnboardingStatus> = {}): OnboardingStatus
         detail: "WebView2 Runtime is installed.",
       },
       {
-        id: "vc_redist_x64",
-        label: "Visual C++ Redistributable (x64)",
-        state: "warning",
-        detected_version: "14.36",
-        detail: "Older VC++ 14.x runtime detected.",
-        official_url: "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist",
+        id: "data_root_writable",
+        label: "Data Root Write Access",
+        state: "ready",
+        detected_version: null,
+        detail: "C:\\LocalDev is writable by the current user.",
       },
     ],
     port_conflicts: [
       {
-        service: "apache",
+        service: "nginx",
         configured_port: 80,
         in_use: false,
         owners: [],
@@ -77,46 +76,19 @@ function makeStatus(overrides: Partial<OnboardingStatus> = {}): OnboardingStatus
         suggested_port: 3307,
       },
     ],
-    runtimes: [
-      {
-        kind: "php",
-        label: "PHP (NTS x64)",
-        required_for: "CLI, Artisan, Composer & Apache FastCGI",
-        optional: true,
-        state: "not_installed",
-        managed_count: 0,
-        incomplete_count: 0,
-        external_count: 1,
-        active_label: null,
-        detail: "No managed runtime imported yet. 1 external install(s) detected read-only.",
-        remediation: "Open Runtimes to import an official PHP NTS x64 ZIP.",
-      },
-      {
-        kind: "mysql",
-        label: "MySQL 8.4 LTS",
-        required_for: "Local database server",
-        optional: true,
-        state: "incomplete",
-        managed_count: 1,
-        incomplete_count: 1,
-        external_count: 0,
-        active_label: null,
-        detail: "1 managed installation(s) are incomplete, interrupted, or failed validation.",
-        remediation: "Open Runtimes to run Recovery.",
-      },
-    ],
+    runtimes: [],
     ca_bundle: {
-      state: "not_installed",
-      certificate_count: 0,
-      detail: "No managed CA bundle imported yet.",
+      state: "ready",
+      certificate_count: 113,
+      detail: "ok",
     },
-    detected_archives_count: 2,
+    detected_archives_count: 0,
     setup_warnings: [],
     ...overrides,
   };
 }
 
-describe("First-Launch Onboarding Wizard", () => {
+describe("2-Step Minimal Onboarding Wizard", () => {
   it("renders HelperStatusBadge for all helper verification states", () => {
     const { rerender } = render(
       <HelperStatusBadge
@@ -171,8 +143,9 @@ describe("First-Launch Onboarding Wizard", () => {
     expect(screen.getByText("Missing")).toBeInTheDocument();
   });
 
-  it("walks through all 4 onboarding steps and completes initialization with optional runtimes missing", async () => {
+  it("shows calm 2-step flow with collapsed checks when ready and runs setup on Step 2", async () => {
     const onComplete = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
     render(
       <OnboardingWizard
         open
@@ -184,27 +157,69 @@ describe("First-Launch Onboarding Wizard", () => {
         onPickFolder={vi.fn().mockResolvedValue(null)}
         onOpenOfficialUrl={vi.fn()}
         onComplete={onComplete}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByText("Welcome to LocalDev Studio")).toBeInTheDocument();
+    expect(screen.getByText("Writable")).toBeInTheDocument();
+    expect(screen.getByText("System checks (All Ready)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Workspace Directory")).toHaveValue("C:\\LocalDev");
+
+    // Collapsed by default when all checks pass
+    expect(screen.queryByText("Elevated Helper")).not.toBeInTheDocument();
+
+    // Expanding shows port details
+    fireEvent.click(screen.getByRole("button", { name: /System checks \(All Ready\)/i }));
+    expect(screen.getByText("Elevated Helper")).toBeInTheDocument();
+    expect(screen.getByText(/auto :3307/i)).toBeInTheDocument();
+
+    // Clicking Set Up Workspace transitions to Step 2 and runs onComplete immediately
+    fireEvent.click(screen.getByRole("button", { name: /Set Up Workspace/i }));
+    await waitFor(() => {
+      expect(onComplete).toHaveBeenCalledWith("C:\\LocalDev", false);
+    });
+
+    expect(screen.getByText("PHP 8.4")).toBeInTheDocument();
+    expect(screen.getByText("Composer")).toBeInTheDocument();
+    expect(screen.getByText("Nginx")).toBeInTheDocument();
+    expect(screen.getByText("MySQL 8.4")).toBeInTheDocument();
+    expect(screen.getByText("phpMyAdmin")).toBeInTheDocument();
+    expect(screen.getByText("SSL Certs")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open Dashboard" }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("auto-expands system checks when a prerequisite warning exists", () => {
+    render(
+      <OnboardingWizard
+        open
+        status={makeStatus({
+          prerequisites: [
+            {
+              id: "vc_redist_x64",
+              label: "Visual C++ Redistributable (x64)",
+              state: "warning",
+              detected_version: "14.36",
+              detail: "Older runtime.",
+              official_url: "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist",
+            },
+          ],
+        })}
+        busy={false}
+        error={null}
+        canClose
+        onInspectPath={vi.fn()}
+        onPickFolder={vi.fn()}
+        onOpenOfficialUrl={vi.fn()}
+        onComplete={vi.fn()}
         onClose={vi.fn()}
       />,
     );
 
-    expect(screen.getByText("Welcome to LocalDev Studio Setup")).toBeInTheDocument();
-    expect(screen.getByText("Ready (0.1.0)")).toBeInTheDocument();
-    expect(screen.getByText(/suggested|switch to :3307/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(screen.getByLabelText("Data Root Directory")).toHaveValue("C:\\LocalDev");
-
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(screen.getByText("Incomplete")).toBeInTheDocument();
-    expect(screen.getByText(/Detected 2 downloaded archive/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    fireEvent.click(screen.getByRole("button", { name: "Initialize & Open Studio" }));
-
-    await waitFor(() => {
-      expect(onComplete).toHaveBeenCalledWith("C:\\LocalDev", false);
-    });
+    expect(screen.getByText("System checks need attention")).toBeInTheDocument();
+    expect(screen.getByText("Visual C++ Redistributable (x64)")).toBeInTheDocument();
   });
 
   it("detects existing .localdev-root.json marker and passes useExisting=true", async () => {
@@ -214,12 +229,6 @@ describe("First-Launch Onboarding Wizard", () => {
       exists: true,
       is_directory: true,
       has_marker: true,
-      marker: {
-        schema: 1,
-        root_id: "12345678-abcd-ef01-2345-678901234567",
-        created_at: "2026-12-29T00:00:00Z",
-        app_version: "0.1.0",
-      },
       has_existing_layout: true,
       detected_subdirs: ["runtimes", "projects"],
     });
@@ -227,7 +236,6 @@ describe("First-Launch Onboarding Wizard", () => {
     render(
       <OnboardingWizard
         open
-        initialStep={2}
         status={makeStatus()}
         busy={false}
         error={null}
@@ -242,13 +250,10 @@ describe("First-Launch Onboarding Wizard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Browse/i }));
     await waitFor(() => {
-      expect(screen.getByText("Existing LocalDev Data Root Detected")).toBeInTheDocument();
+      expect(screen.getByText(/Existing workspace detected/i)).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    fireEvent.click(screen.getByRole("button", { name: /Use Existing Data Root & Open Studio/i }));
-
+    fireEvent.click(screen.getByRole("button", { name: /Set Up Workspace/i }));
     await waitFor(() => {
       expect(onComplete).toHaveBeenCalledWith("D:\\MyLocalDev", true);
     });
@@ -265,7 +270,6 @@ describe("First-Launch Onboarding Wizard", () => {
     render(
       <OnboardingWizard
         open
-        initialStep={2}
         status={makeStatus({ data_root_inspection: corruptInspection })}
         busy={false}
         error={null}
@@ -279,6 +283,6 @@ describe("First-Launch Onboarding Wizard", () => {
     );
 
     expect(screen.getByText(/Marker error:/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Set Up Workspace/i })).toBeDisabled();
   });
 });

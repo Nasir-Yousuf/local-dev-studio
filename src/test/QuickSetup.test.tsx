@@ -63,7 +63,7 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
     );
 
     expect(screen.getByText("Quick Setup")).toBeInTheDocument();
-    expect(screen.getByText(/1 external installation\(s\) detected/i)).toBeInTheDocument();
+    expect(screen.getByText(/External installs detected \(read-only\) · 1/i)).toBeInTheDocument();
     expect(screen.queryByText(/PHP: 1 external build/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Install 8\.4\.5/i }));
@@ -72,11 +72,11 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
     fireEvent.click(screen.getByRole("button", { name: /1-Click Import/i }));
     expect(onRequestQuickImport).toHaveBeenCalledWith(detectedApache);
 
-    fireEvent.click(screen.getByText(/1 external installation\(s\) detected/i));
+    fireEvent.click(screen.getByText(/External installs detected \(read-only\) · 1/i));
     expect(screen.getByText(/PHP: 1 external build/i)).toBeInTheDocument();
   });
 
-  it("shows inline 1-click install and SQLite default in ProjectCreateWizard when no managed PHP exists", async () => {
+  it("shows inline install button and SQLite toggle in ProjectCreateWizard when no managed PHP exists", async () => {
     const onGoToRuntimes = vi.fn();
     const onInstallCoreBundle = vi.fn().mockResolvedValue(undefined);
     const onClose = vi.fn();
@@ -96,15 +96,14 @@ describe("QuickSetupSection & ProjectCreateWizard UX", () => {
       />,
     );
 
-    fireEvent.change(screen.getByPlaceholderText(/Shop App/i), { target: { value: "My Blog" } });
-    fireEvent.click(screen.getByRole("button", { name: /Next/i }));
-    expect(screen.getByText(/Database: SQLite/i)).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: /SQLite \(Instant\)/i })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: /Install Stack/i })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Install PHP \+ Composer \+ CA Bundle/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Confirm & Install Now/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Install Stack/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm Install/i }));
     await waitFor(() => {
       expect(onInstallCoreBundle).toHaveBeenCalledTimes(1);
     });

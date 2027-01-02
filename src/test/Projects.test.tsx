@@ -159,7 +159,7 @@ describe("Laravel Project Manager UI (Phase 5 M5)", () => {
     expect(screen.queryByText("Broken Blog")).not.toBeInTheDocument();
   });
 
-  it("walks through 3-step create wizard and gates submit on explicit confirmation", () => {
+  it("submits compact single-form create modal with SQLite default and zero confirmation checkbox", () => {
     const onSubmit = vi.fn();
     render(
       <ProjectCreateWizard
@@ -175,20 +175,102 @@ describe("Laravel Project Manager UI (Phase 5 M5)", () => {
       />,
     );
 
+    // Single PHP runtime shows quiet badge rather than dropdown
+    expect(screen.getByText("PHP 8.4.29")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Confirm running Composer/i })).not.toBeInTheDocument();
+
     fireEvent.change(screen.getByPlaceholderText("Shop App"), { target: { value: "Billing App" } });
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    expect(screen.getByText(/Managed PHP Runtime/i)).toBeInTheDocument();
+    expect(screen.getByText("billing-app.test")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
-    const createBtn = screen.getByRole("button", { name: "Create Project" });
-    expect(createBtn).toBeDisabled();
-
-    fireEvent.click(screen.getByRole("checkbox", { name: /Confirm running Composer/i }));
-    expect(createBtn).toBeEnabled();
-    fireEvent.click(createBtn);
+    fireEvent.click(screen.getByRole("button", { name: "Create Project" }));
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit.mock.calls[0][0].request.folder_name).toBe("billing-app");
     expect(onSubmit.mock.calls[0][0].domain).toBe("billing-app.test");
+    expect(onSubmit.mock.calls[0][0].provisionDb).toBe(false);
+  });
+
+  it("renders live creation progress, ready actions, and error retry state inside modal", () => {
+    const onOpenBrowser = vi.fn();
+    const onOpenEditor = vi.fn();
+    const onRetry = vi.fn();
+    const onClose = vi.fn();
+
+    const { rerender } = render(
+      <ProjectCreateWizard
+        open={true}
+        dataRoot="C:\\LocalDev"
+        apachePort={80}
+        phpRuntimes={[{ id: "php-8.4-nts", version: "8.4.29", isNts: true }]}
+        composerRuntimeIds={["composer-2.10"]}
+        mysqlInstanceIds={["mysql-8.4"]}
+        busy={true}
+        phase="creating"
+        creatingName="Billing App"
+        progressSteps={[
+          { step: 1, label: "Prepared PHP 8.4.29 & Composer", status: "done" },
+          { step: 2, label: "Installing Laravel via Composer (30–60s)", status: "running", detail: "Downloading packages" },
+          { step: 3, label: "Configuring SQLite & migrations", status: "pending" },
+          { step: 4, label: "Starting local server & Nginx site", status: "pending" },
+        ]}
+        onSubmit={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByText("Creating Billing App…")).toBeInTheDocument();
+    expect(screen.getByText("Prepared PHP 8.4.29 & Composer")).toBeInTheDocument();
+    expect(screen.getByText("Downloading packages")).toBeInTheDocument();
+    expect(screen.getByText("0:00")).toBeInTheDocument();
+
+    rerender(
+      <ProjectCreateWizard
+        open={true}
+        dataRoot="C:\\LocalDev"
+        apachePort={80}
+        phpRuntimes={[{ id: "php-8.4-nts", version: "8.4.29", isNts: true }]}
+        composerRuntimeIds={["composer-2.10"]}
+        mysqlInstanceIds={["mysql-8.4"]}
+        busy={false}
+        phase="ready"
+        createdProject={{
+          id: "billing-app-1",
+          name: "Billing App",
+          domain: "billing-app.test",
+          url: "http://127.0.0.1:8000/",
+        }}
+        onOpenCreatedBrowser={onOpenBrowser}
+        onOpenCreatedEditor={onOpenEditor}
+        onSubmit={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByText("Project Ready!")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Open in Browser/i }));
+    expect(onOpenBrowser).toHaveBeenCalledWith("http://127.0.0.1:8000/");
+    fireEvent.click(screen.getByRole("button", { name: /Open in VS Code/i }));
+    expect(onOpenEditor).toHaveBeenCalledWith("billing-app-1");
+
+    rerender(
+      <ProjectCreateWizard
+        open={true}
+        dataRoot="C:\\LocalDev"
+        apachePort={80}
+        phpRuntimes={[{ id: "php-8.4-nts", version: "8.4.29", isNts: true }]}
+        composerRuntimeIds={["composer-2.10"]}
+        mysqlInstanceIds={["mysql-8.4"]}
+        busy={false}
+        phase="error"
+        createError="Composer timed out"
+        onRetryCreate={onRetry}
+        onSubmit={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByText("Composer timed out")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it("gates import registration on valid Laravel discovery", () => {

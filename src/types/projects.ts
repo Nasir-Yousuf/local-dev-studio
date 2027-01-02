@@ -266,6 +266,15 @@ export interface ProjectServerLogEntry {
   text: string;
 }
 
+export interface ProjectCreateProgressEvent {
+  project_name: string;
+  step: number;
+  total: number;
+  stage: "running" | "done" | "failed";
+  message: string;
+  detail?: string | null;
+}
+
 export interface ProjectServerLogsResult {
   project_id: string;
   running: boolean;
