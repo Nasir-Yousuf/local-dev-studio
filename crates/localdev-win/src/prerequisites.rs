@@ -357,20 +357,50 @@ pub fn check_disk_space(path: &Path) -> Option<DiskSpaceReport> {
     })
 }
 
-/// Tests whether `path` (or its nearest existing ancestor) is writable by the current user
-/// by creating and deleting a uniquely named probe file.
+/// Tests whether `path` (or its nearest existing ancestor) is writable by the current user.
+///
+/// When `path` does not exist yet and the nearest existing ancestor is a Windows drive root
+/// (e.g. `C:\`, where standard users can create subdirectories like `C:\LocalDev` even though
+/// `FILE_ADD_FILE` returns `os error 5`), probes by creating and immediately removing a
+/// uniquely named temporary directory instead of a file.
 pub fn check_dir_writable(path: &Path) -> Result<(), String> {
     let mut probe = path;
+    let walked_up = !probe.exists();
     while !probe.exists() {
         probe = probe
             .parent()
             .ok_or_else(|| format!("No existing parent directory found for {}", path.display()))?;
     }
 
+    let is_root = probe.parent().is_none();
+    if walked_up && is_root {
+        return probe_dir_creation(probe);
+    }
+
     let marker = probe.join(format!(".localdev-write-probe-{}", uuid::Uuid::new_v4()));
-    std::fs::write(&marker, b"ok")
-        .map_err(|e| format!("Directory {} is not writable: {e}", probe.display()))?;
-    let _ = std::fs::remove_file(&marker);
+    match std::fs::write(&marker, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&marker);
+            Ok(())
+        }
+        Err(file_err) => {
+            if walked_up {
+                probe_dir_creation(probe)
+            } else {
+                Err(format!(
+                    "Directory {} is not writable: {file_err}",
+                    probe.display()
+                ))
+            }
+        }
+    }
+}
+
+fn probe_dir_creation(parent: &Path) -> Result<(), String> {
+    let probe_dir = parent.join(format!(".localdev-write-probe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&probe_dir)
+        .map_err(|e| format!("Directory {} is not writable: {e}", parent.display()))?;
+    let _ = std::fs::remove_dir(&probe_dir);
     Ok(())
 }
 
@@ -457,6 +487,15 @@ mod tests {
     fn checks_writable_temp_dir_and_disk_space() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(check_dir_writable(tmp.path()).is_ok());
+
+        let nested_missing = tmp.path().join("nonexistent").join("LocalDev");
+        assert!(check_dir_writable(&nested_missing).is_ok());
+        assert!(probe_dir_creation(tmp.path()).is_ok());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+
+        let drive_root = Path::new(r"C:\");
+        assert!(drive_root.parent().is_none());
+        assert!(Path::new(r"C:\LocalDev").parent().is_some());
 
         let space = check_disk_space(tmp.path()).expect("disk space should be readable");
         assert!(space.total_bytes > 0);

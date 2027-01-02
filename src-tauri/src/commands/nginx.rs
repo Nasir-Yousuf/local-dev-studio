@@ -247,7 +247,13 @@ pub async fn nginx_start(state: State<'_, AppState>) -> Result<ProcessSummary, A
     }
 
     let port = settings.nginx_port;
-    let _ = sync_all_nginx_sites(&state, &paths, &db_path, &info, port).await;
+    if let Err(err) = sync_all_nginx_sites(&state, &paths, &db_path, &info, port).await {
+        tracing::warn!(
+            error = %err.message,
+            detail = ?err.detail,
+            "Failed to sync Nginx site configs before starting Nginx"
+        );
+    }
     let conf_path = write_managed_nginx_conf(&paths, &info, port).map_err(ApiError::from)?;
     let summary = start_managed_nginx(&state.process_manager, &paths, &info, &conf_path, port)
         .await
@@ -278,7 +284,15 @@ pub async fn nginx_reload(state: State<'_, AppState>) -> Result<String, ApiError
         let (_, info) = resolve_active_nginx_info(&paths, &db)?;
         (paths, db_path, settings, info)
     };
-    let _ = sync_all_nginx_sites(&state, &paths, &db_path, &info, settings.nginx_port).await;
+    if let Err(err) =
+        sync_all_nginx_sites(&state, &paths, &db_path, &info, settings.nginx_port).await
+    {
+        tracing::warn!(
+            error = %err.message,
+            detail = ?err.detail,
+            "Failed to sync Nginx site configs before reloading Nginx"
+        );
+    }
     let conf_path =
         write_managed_nginx_conf(&paths, &info, settings.nginx_port).map_err(ApiError::from)?;
     reload_managed_nginx(&paths, &info, &conf_path)

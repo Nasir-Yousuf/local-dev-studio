@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use localdev_composer::discover_managed_composers;
 use localdev_core::{ApiError, ErrorCode, MetadataDb};
 use localdev_php::{discover_managed_php_installations, resolve_and_verify_cli_php};
-use localdev_win::{inspect_service_ports, run_prerequisite_checks};
+use localdev_win::{inspect_service_ports_for_web, run_prerequisite_checks};
 use tauri::State;
 
 use crate::local_https::{HttpsTrustPreview, LocalHttpsStatus};
@@ -72,7 +72,16 @@ pub fn support_bundle_export(
         app_logs_dir: paths.app_logs_dir().display().to_string(),
         path_warnings: localdev_core::StoragePaths::inspect_path_warnings(paths.data_root()),
         prerequisites: run_prerequisite_checks(paths.data_root()),
-        port_conflicts: inspect_service_ports(settings.apache_port, settings.mysql_port),
+        port_conflicts: {
+            let (web_service, web_port) = if settings.default_nginx_runtime_id.is_some() {
+                ("nginx", settings.nginx_port)
+            } else if settings.default_apache_runtime_id.is_some() {
+                ("apache", settings.apache_port)
+            } else {
+                ("web", settings.nginx_port)
+            };
+            inspect_service_ports_for_web(web_service, web_port, settings.mysql_port)
+        },
         is_loopback_bind: settings.is_loopback_bind(),
     };
     let dest = dest_path

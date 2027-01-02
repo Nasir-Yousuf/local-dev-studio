@@ -7,7 +7,8 @@ pub mod secure_file;
 pub use credentials::{delete_secret, read_secret, store_secret};
 pub use ports::{
     ListeningPort, PortConflictReport, PortOwner, allocate_loopback_port, inspect_service_ports,
-    is_loopback_port_available, list_listening_tcp_ports, pick_free_loopback_port,
+    inspect_service_ports_for_web, is_loopback_port_available, list_listening_tcp_ports,
+    pick_free_loopback_port,
 };
 pub use prerequisites::{
     BuildToolsReport, DiskSpaceReport, OFFICIAL_MSVC_BUILD_TOOLS_URL, OFFICIAL_VC_REDIST_URL,

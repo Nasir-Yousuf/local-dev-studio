@@ -4,7 +4,7 @@ use localdev_apache::*;
 use localdev_core::*;
 use localdev_domains::*;
 use localdev_laravel::*;
-use tauri::State;
+use tauri::{Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
 
@@ -131,6 +131,76 @@ pub async fn project_get_detail(
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
 }
 
+pub const PROJECT_CREATE_PROGRESS_EVENT: &str = "localdev://project-create-progress";
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProjectCreateProgressEvent {
+    pub project_name: String,
+    pub step: usize,
+    pub total: usize,
+    /// `"running"` | `"done"` | `"failed"`
+    pub stage: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn emit_project_create_progress(
+    app: &tauri::AppHandle,
+    project_name: &str,
+    step: usize,
+    stage: &str,
+    message: &str,
+    detail: Option<String>,
+) {
+    let _ = app.emit(
+        PROJECT_CREATE_PROGRESS_EVENT,
+        ProjectCreateProgressEvent {
+            project_name: project_name.to_string(),
+            step,
+            total: 4,
+            stage: stage.to_string(),
+            message: message.to_string(),
+            detail,
+        },
+    );
+}
+
+fn resolve_project_php_and_composer_paths(
+    paths: &StoragePaths,
+    db: &MetadataDb,
+    php_runtime_id: Option<&str>,
+    composer_runtime_id: Option<&str>,
+) -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let resolved_php_id = match php_runtime_id {
+        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+        _ => db
+            .get_settings()
+            .ok()
+            .and_then(|s| s.default_php_runtime_id),
+    };
+    let php = resolved_php_id
+        .as_deref()
+        .and_then(|id| localdev_php::resolve_and_verify_cli_php(paths, db, id).ok());
+    let php_exe = php.as_ref().map(|p| PathBuf::from(&p.php_exe));
+    let php_ini = php
+        .as_ref()
+        .and_then(|p| p.php_ini.as_deref())
+        .map(PathBuf::from);
+    let comp_id = match composer_runtime_id {
+        Some(id) if !id.trim().is_empty() => Some(id.to_string()),
+        _ => db
+            .get_settings()
+            .ok()
+            .and_then(|s| s.default_composer_runtime_id),
+    };
+    let composer_dir = comp_id
+        .as_deref()
+        .and_then(|cid| db.get_runtime(cid).ok().flatten())
+        .map(|r| PathBuf::from(r.install_path));
+    (php_exe, php_ini, composer_dir)
+}
+
 #[tauri::command]
 pub async fn project_create(
     app: tauri::AppHandle,
@@ -138,6 +208,7 @@ pub async fn project_create(
     request: CreateLaravelProjectRequest,
     task_id: Option<String>,
 ) -> Result<CreateLaravelProjectResult, ApiError> {
+    let project_name = request.name.clone();
     let (paths, db_path, redactor) = {
         let db = state
             .db
@@ -160,6 +231,15 @@ pub async fn project_create(
             None,
         )
         .await?;
+
+    emit_project_create_progress(
+        &app,
+        &project_name,
+        1,
+        "running",
+        "Preparing PHP & Composer environment",
+        None,
+    );
     // Ensure required PHP extensions & CA bundle are enabled before Composer runs.
     let pre_paths = paths.clone();
     let pre_db = db_path.clone();
@@ -172,15 +252,34 @@ pub async fn project_create(
     })
     .await;
 
+    emit_project_create_progress(
+        &app,
+        &project_name,
+        2,
+        "running",
+        "Creating Laravel project via Composer",
+        Some("Downloading packages — may take 30–60s".into()),
+    );
     let timeout = std::time::Duration::from_secs(600);
     let res = create_laravel_project(&paths, &db_path, &request, timeout, &redactor, &cancel).await;
     match res {
         Ok(ok) => {
-            // Sync DB_PORT automatically when active managed MySQL runs on an auto-shifted port.
+            emit_project_create_progress(
+                &app,
+                &project_name,
+                3,
+                "running",
+                "Configuring VS Code PHP isolation, .env, & database",
+                None,
+            );
+            // Sync DB_PORT automatically when active managed MySQL runs on an auto-shifted port,
+            // and write isolated .vscode/settings.json for VS Code / Cursor / Antigravity.
             let sync_paths = paths.clone();
             let sync_db = db_path.clone();
             let proj_id_sync = ok.project.id.clone();
             let proj_root_sync = PathBuf::from(&ok.project.root_path);
+            let php_rt_sync = ok.project.php_runtime_id.clone();
+            let comp_rt_sync = ok.project.composer_runtime_id.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(db) = MetadataDb::open(&sync_db) else {
                     return;
@@ -211,14 +310,43 @@ pub async fn project_create(
                         );
                     }
                 }
+                let (php_exe, php_ini, comp_dir) = resolve_project_php_and_composer_paths(
+                    &sync_paths,
+                    &db,
+                    php_rt_sync.as_deref(),
+                    comp_rt_sync.as_deref(),
+                );
+                if let Some(ref exe) = php_exe
+                    && let Err(err) = crate::editors::ensure_vscode_project_php_settings(
+                        &proj_root_sync,
+                        exe,
+                        php_ini.as_deref(),
+                        comp_dir.as_deref(),
+                    )
+                {
+                    tracing::warn!(
+                        project = %proj_id_sync,
+                        error = %err.message,
+                        "Failed to configure .vscode/settings.json for new project"
+                    );
+                }
             })
             .await;
 
+            emit_project_create_progress(
+                &app,
+                &project_name,
+                4,
+                "running",
+                "Registering Nginx .test site & starting local server",
+                None,
+            );
             crate::commands::nginx::sync_nginx_if_running(&state).await;
             state
                 .task_registry
                 .finish_task(&snap.id, TaskStatus::Succeeded, None, Some(&mut guard))
                 .await;
+            emit_project_create_progress(&app, &project_name, 4, "done", "Project ready", None);
             crate::tray::refresh_system_tray(app);
             Ok(ok)
         }
@@ -229,6 +357,14 @@ pub async fn project_create(
                 TaskStatus::Failed
             };
             let api_err = ApiError::from(err);
+            emit_project_create_progress(
+                &app,
+                &project_name,
+                2,
+                "failed",
+                &api_err.message,
+                api_err.detail.clone(),
+            );
             state
                 .task_registry
                 .finish_task(&snap.id, status, Some(&api_err.message), Some(&mut guard))
@@ -1429,13 +1565,46 @@ pub fn project_open_in_editor(
                 format!("Editor '{valid_id}' is not installed on this machine."),
             )
         })?;
-    let root = {
+    let (root, php_exe, php_ini, comp_dir) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
-        resolve_validated_project_folder(&db, &project_id)?
+        let (_, paths) = current_paths(&db)?;
+        let root = resolve_validated_project_folder(&db, &project_id)?;
+        let row = db.get_project(&project_id).ok().flatten();
+        let (php_exe, php_ini, comp_dir) = resolve_project_php_and_composer_paths(
+            &paths,
+            &db,
+            row.as_ref().and_then(|r| r.php_runtime_id.as_deref()),
+            row.as_ref().and_then(|r| r.composer_runtime_id.as_deref()),
+        );
+        (root, php_exe, php_ini, comp_dir)
     };
+    if matches!(valid_id, "vscode" | "cursor" | "antigravity") {
+        if let Some(ref exe) = php_exe
+            && let Err(err) = crate::editors::ensure_vscode_project_php_settings(
+                &root,
+                exe,
+                php_ini.as_deref(),
+                comp_dir.as_deref(),
+            )
+        {
+            tracing::warn!(
+                project = %project_id,
+                editor = valid_id,
+                error = %err.message,
+                "Failed to update .vscode/settings.json before opening editor"
+            );
+        }
+        return crate::editors::open_project_dir_with_editor_env(
+            Path::new(&editor.executable_path),
+            &root,
+            php_exe.as_deref(),
+            php_ini.as_deref(),
+            comp_dir.as_deref(),
+        );
+    }
     crate::editors::open_project_dir_with_editor(Path::new(&editor.executable_path), &root)
 }
 

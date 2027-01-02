@@ -457,16 +457,28 @@ fn count_temp_owned_processes(exe_substring: &str) -> usize {
     }
 }
 
+fn resolve_approved_php84_zip() -> PathBuf {
+    let cached = PathBuf::from(APPROVED_PHP84_NTS_ZIP);
+    if cached.is_file() {
+        return cached;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("bundled-runtimes")
+        .join("php-8.4.29-nts-Win32-vs17-x64.zip")
+}
+
 #[tokio::test]
 async fn real_apache_mod_fcgid_php_nts_http_execution() {
-    let zip_path = Path::new(APPROVED_PHP84_NTS_ZIP);
+    let zip_path_buf = resolve_approved_php84_zip();
+    let zip_path = zip_path_buf.as_path();
     let fcgid_so = Path::new(LARAGON_MOD_FCGID_VS18);
     let Some(apache_root) = find_host_apache_root() else {
         panic!("Host Apache 2.4.71 VS18 not found; required for approved FastCGI test.");
     };
     assert!(
         zip_path.is_file(),
-        "Approved PHP 8.4.29 NTS archive missing at {APPROVED_PHP84_NTS_ZIP}"
+        "Approved PHP 8.4.29 NTS archive missing at {} (and fallback {APPROVED_PHP84_NTS_ZIP})",
+        zip_path.display()
     );
     assert!(
         fcgid_so.is_file(),
@@ -503,7 +515,7 @@ async fn real_apache_mod_fcgid_php_nts_http_execution() {
         kind: RuntimeKind::Php,
         version: "8.4.29".into(),
         arch: RuntimeArch::X64,
-        archive_path: APPROVED_PHP84_NTS_ZIP.into(),
+        archive_path: zip_path.display().to_string(),
         signature_path: None,
         checksum_algorithm: ChecksumAlgorithm::Sha256,
         expected_checksum: Some(APPROVED_PHP84_NTS_SHA256.into()),

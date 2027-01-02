@@ -20,7 +20,7 @@ use localdev_runtime::{
     list_registered_runtimes, validate_runtime_installation,
 };
 use localdev_win::{
-    PortConflictReport, PrerequisiteCheck, PrerequisiteState, inspect_service_ports,
+    PortConflictReport, PrerequisiteCheck, PrerequisiteState, inspect_service_ports_for_web,
     run_prerequisite_checks,
 };
 use serde::{Deserialize, Serialize};
@@ -440,7 +440,14 @@ pub fn build_onboarding_status(
 
     let helper = check_bundled_helper(env!("CARGO_PKG_VERSION"));
     let prerequisites = run_prerequisite_checks(&data_root_path);
-    let port_conflicts = inspect_service_ports(settings.apache_port, settings.mysql_port);
+    let (web_service, web_port) = if settings.default_nginx_runtime_id.is_some() {
+        ("nginx", settings.nginx_port)
+    } else if settings.default_apache_runtime_id.is_some() {
+        ("apache", settings.apache_port)
+    } else {
+        ("web", settings.nginx_port)
+    };
+    let port_conflicts = inspect_service_ports_for_web(web_service, web_port, settings.mysql_port);
     let runtimes = build_runtime_readiness(paths, db, &settings);
     let ca_bundle = build_ca_readiness(paths);
     let detected_archives_count = if data_root_inspection.is_directory {

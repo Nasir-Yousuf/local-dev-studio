@@ -154,6 +154,7 @@ pub fn build_php_cgi_process_spec(
                 "PHPRC".into(),
                 strip_verbatim_path(parent).display().to_string(),
             );
+            spec.env.insert("PHP_INI_SCAN_DIR".into(), String::new());
         }
     }
     spec.args = args;

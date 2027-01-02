@@ -277,16 +277,21 @@ fn find_free_fallback(preferred: u16, occupied: &BTreeSet<u16>) -> u16 {
     preferred
 }
 
-/// Evaluates Apache and MySQL ports against active listeners and suggests non-conflicting
-/// alternatives (`8080` / `3307`) **without** modifying config or killing processes (OQ-5).
-pub fn inspect_service_ports(apache_port: u16, mysql_port: u16) -> Vec<PortConflictReport> {
+/// Evaluates the active web server (`"web"`, `"nginx"`, or `"apache"`) and MySQL ports
+/// against active listeners and suggests non-conflicting alternatives (`8080` / `3307`)
+/// **without** modifying config or killing processes (OQ-5).
+pub fn inspect_service_ports_for_web(
+    web_service: &str,
+    web_port: u16,
+    mysql_port: u16,
+) -> Vec<PortConflictReport> {
     let listeners = list_listening_tcp_ports();
     let occupied: BTreeSet<u16> = listeners.iter().map(|l| l.port).collect();
 
     vec![
         build_report(
-            "apache",
-            apache_port,
+            web_service,
+            web_port,
             SUGGESTED_ALT_APACHE_PORT,
             &listeners,
             &occupied,
@@ -299,6 +304,13 @@ pub fn inspect_service_ports(apache_port: u16, mysql_port: u16) -> Vec<PortConfl
             &occupied,
         ),
     ]
+}
+
+/// Evaluates the default web server (`"web"`) and MySQL ports against active listeners and
+/// suggests non-conflicting alternatives (`8080` / `3307`) **without** modifying config or
+/// killing processes (OQ-5).
+pub fn inspect_service_ports(web_port: u16, mysql_port: u16) -> Vec<PortConflictReport> {
+    inspect_service_ports_for_web("web", web_port, mysql_port)
 }
 
 fn build_report(
@@ -380,11 +392,15 @@ mod tests {
         let current_pid = std::process::id();
 
         let reports = inspect_service_ports(port, 0);
-        let apache = &reports[0];
-        assert!(apache.in_use, "expected bound port {port} to be detected");
-        assert!(apache.owners.iter().any(|o| o.pid == current_pid));
-        assert!(apache.suggested_port.is_some());
-        assert!(apache.explanation.is_some());
+        let web = &reports[0];
+        assert_eq!(web.service, "web");
+        assert!(web.in_use, "expected bound port {port} to be detected");
+        assert!(web.owners.iter().any(|o| o.pid == current_pid));
+        assert!(web.suggested_port.is_some());
+        assert!(web.explanation.is_some());
+
+        let nginx_reports = inspect_service_ports_for_web("nginx", port, 0);
+        assert_eq!(nginx_reports[0].service, "nginx");
     }
 
     #[test]

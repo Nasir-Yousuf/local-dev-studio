@@ -288,7 +288,14 @@ pub fn system_get_doctor(state: State<'_, AppState>) -> Result<DoctorSnapshot, A
         instructions: None,
         official_url: Some(localdev_nginx::OFFICIAL_NGINX_DOWNLOAD_URL.into()),
     });
-    let port_conflicts = inspect_service_ports(settings.apache_port, settings.mysql_port);
+    let (web_service, web_port) = if settings.default_nginx_runtime_id.is_some() {
+        ("nginx", settings.nginx_port)
+    } else if settings.default_apache_runtime_id.is_some() {
+        ("apache", settings.apache_port)
+    } else {
+        ("web", settings.nginx_port)
+    };
+    let port_conflicts = inspect_service_ports_for_web(web_service, web_port, settings.mysql_port);
 
     Ok(DoctorSnapshot {
         data_root: clean_display_path(settings.data_root.clone()),
@@ -312,8 +319,16 @@ pub fn system_get_port_conflicts(
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         db.get_settings().map_err(ApiError::from)?
     };
-    Ok(inspect_service_ports(
-        settings.apache_port,
+    let (web_service, web_port) = if settings.default_nginx_runtime_id.is_some() {
+        ("nginx", settings.nginx_port)
+    } else if settings.default_apache_runtime_id.is_some() {
+        ("apache", settings.apache_port)
+    } else {
+        ("web", settings.nginx_port)
+    };
+    Ok(inspect_service_ports_for_web(
+        web_service,
+        web_port,
         settings.mysql_port,
     ))
 }

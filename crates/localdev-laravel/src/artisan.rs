@@ -253,9 +253,10 @@ pub fn build_artisan_args(
     Ok(args)
 }
 
-/// Builds a strictly allow-listed environment map matching M0.3 Composer isolation.
-/// Omits `PHPRC`, `PHP_INI_SCAN_DIR`, `COMPOSER*`, and system PHP paths.
-pub fn build_artisan_env(php_exe: &Path, _php_ini: Option<&Path>) -> BTreeMap<String, String> {
+/// Builds a strictly allow-listed environment map matching M0.3 Composer isolation,
+/// setting `PHPRC` to the managed `php.ini` directory and clearing `PHP_INI_SCAN_DIR`
+/// so child PHP workers (e.g. `php -S` spawned by `php artisan serve`) load the managed INI.
+pub fn build_artisan_env(php_exe: &Path, php_ini: Option<&Path>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for &allowed in ALLOWED_AMBIENT_WINDOWS_ENV {
         if let Ok(val) = std::env::var(allowed)
@@ -276,6 +277,10 @@ pub fn build_artisan_env(php_exe: &Path, _php_ini: Option<&Path>) -> BTreeMap<St
     parts.push(sys_root.clone());
     parts.push(format!(r"{sys_root}\System32\Wbem"));
     env.insert("PATH".into(), parts.join(";"));
+    if let Some(ini_dir) = php_ini.and_then(|ini| ini.parent()) {
+        env.insert("PHPRC".into(), clean_path_str(ini_dir));
+        env.insert("PHP_INI_SCAN_DIR".into(), String::new());
+    }
     env
 }
 
@@ -442,4 +447,29 @@ pub async fn run_artisan_action(
         stdout_lines: out_task.await.unwrap_or_default(),
         stderr_lines: err_task.await.unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_artisan_env_sets_phprc_and_clears_scan_dir_when_ini_provided() {
+        let php_exe = Path::new(r"\\?\C:\LocalDev\runtimes\php\8.4\php.exe");
+        let php_ini = Path::new(r"\\?\C:\LocalDev\config\php\8.4\php.ini");
+        let env = build_artisan_env(php_exe, Some(php_ini));
+        assert_eq!(
+            env.get("PHPRC").map(String::as_str),
+            Some(r"C:\LocalDev\config\php\8.4")
+        );
+        assert_eq!(env.get("PHP_INI_SCAN_DIR").map(String::as_str), Some(""));
+        assert!(
+            env.get("PATH")
+                .is_some_and(|p| p.starts_with(r"C:\LocalDev\runtimes\php\8.4;"))
+        );
+
+        let env_no_ini = build_artisan_env(php_exe, None);
+        assert!(!env_no_ini.contains_key("PHPRC"));
+        assert!(!env_no_ini.contains_key("PHP_INI_SCAN_DIR"));
+    }
 }
