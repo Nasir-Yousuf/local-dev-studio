@@ -114,6 +114,12 @@ This runs `scripts/prepare-helper.ps1` (builds `localdev-helper.exe` with `+crt-
 
 ---
 
+## Code Signing & Verification
+
+Free code signing is prepared via [SignPath.io](https://signpath.io/) with certificates from the [SignPath Foundation](https://signpath.org/) for tagged Windows releases. See [CODE-SIGNING.md](./CODE-SIGNING.md) for the signing policy, team roles, privacy statement, and `Get-AuthenticodeSignature` / `signtool verify /pa /v` + `SHA256SUMS.txt` verification steps.
+
+---
+
 ## Current Beta Status & Known Limitations
 
 LocalDev Studio is **not yet production-ready or publicly code-signed**. Key open items before a broad public `v1.0` release:

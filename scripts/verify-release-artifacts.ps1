@@ -120,6 +120,16 @@ if (-not (Test-Path -LiteralPath $BundleManifest -PathType Leaf)) {
     throw "Missing bundled runtime manifest: $BundleManifest"
 }
 $ManifestJson = Get-Content -LiteralPath $BundleManifest -Raw | ConvertFrom-Json
+$ExpectedKinds = @("ca_bundle", "php", "composer", "nginx", "mysql", "phpmyadmin")
+$ActualKinds = @($ManifestJson.items | ForEach-Object { $_.kind })
+foreach ($k in $ExpectedKinds) {
+    if ($ActualKinds -notcontains $k) {
+        throw "Bundled runtime manifest missing expected runtime kind '$k' (found: $($ActualKinds -join ', '))"
+    }
+}
+if ($ManifestJson.items.Count -ne $ExpectedKinds.Count) {
+    throw "Expected $($ExpectedKinds.Count) bundled runtimes in bundle-manifest.json, found $($ManifestJson.items.Count)"
+}
 foreach ($entry in $ManifestJson.items) {
     $fp = Join-Path $BundledDir $entry.filename
     if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {
@@ -130,7 +140,7 @@ foreach ($entry in $ManifestJson.items) {
         throw "Bundled runtime SHA-256 mismatch for $($entry.filename): expected $($entry.sha256), got $actual"
     }
 }
-Write-Host "[verify-release] Bundled runtimes verified (PHP + Composer + CA bundle + MySQL 8.4 LTS + phpMyAdmin SHA-256 OK)."
+Write-Host "[verify-release] Bundled runtimes verified (all 6: ca_bundle + php + composer + nginx + mysql + phpmyadmin SHA-256 OK)."
 $UnexpectedSidecars = @(Get-ChildItem -LiteralPath (Join-Path $RepoRoot "src-tauri\binaries") -File |
     Where-Object { $_.Name -ne "localdev-helper-x86_64-pc-windows-msvc.exe" })
 if ($UnexpectedSidecars.Count -gt 0) {
