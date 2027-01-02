@@ -23,6 +23,7 @@ import type {
   DoctorSnapshot,
   LogTailResult,
   MysqlOverview,
+  NginxInstallation,
   OnboardingStatus,
   PhpOverview,
   PortConflictReport,
@@ -31,7 +32,7 @@ import type {
 import type { ProjectServerStatus, ProjectSummaryView } from "../../types/projects";
 import { stripVerbatimPath } from "../../utils/format";
 
-export type RuntimeTabTarget = "quick" | "php" | "composer" | "apache" | "mysql" | "import";
+export type RuntimeTabTarget = "quick" | "php" | "composer" | "nginx" | "apache" | "mysql" | "import";
 
 interface HomeDashboardProps {
   bridgeAvailable: boolean;
@@ -41,6 +42,7 @@ interface HomeDashboardProps {
   composerOverview: ComposerOverview | null;
   mysqlOverview: MysqlOverview | null;
   apacheOverview: ApacheOverview | null;
+  nginxInstallations?: NginxInstallation[];
   stackStatus: StackStatus | null;
   mailCatcherStatus?: MailCatcherStatus | null;
   logs: LogTailResult | null;
@@ -72,6 +74,8 @@ interface HomeDashboardProps {
   onRequestPortChange?: (conflict: PortConflictReport) => void;
   onToggleApache: (start: boolean) => void;
   onReloadApache?: () => void;
+  onToggleNginx?: (start: boolean) => void;
+  onReloadNginx?: () => void;
   onToggleMysql: (start: boolean) => void;
   onToggleMailCatcher?: (start: boolean) => void;
   onEditorError?: (msg: string) => void;
@@ -181,6 +185,20 @@ export function HomeDashboard(props: HomeDashboardProps) {
     ? compManaged?.version ?? compExternal?.version ?? "Not installed"
     : "2.11.4";
 
+  const nginxActive =
+    props.nginxInstallations?.find((n) => n.is_default) ?? props.nginxInstallations?.[0] ?? null;
+  const nginxLabel = props.bridgeAvailable
+    ? nginxActive
+      ? `Nginx ${nginxActive.version}`
+      : "Nginx"
+    : "Nginx 1.30.9";
+  const nginxPort = props.stackStatus?.nginx_port ?? 80;
+  const nginxAutoFrom = props.stackStatus?.nginx_auto_port_from ?? null;
+  const nginxRunning = props.bridgeAvailable
+    ? isRunningState(props.stackStatus?.nginx_state)
+    : false;
+  const nginxReady = props.bridgeAvailable && Boolean(nginxActive);
+
   const apacheManaged = props.apacheOverview?.managed[0];
   const apacheExternal = props.apacheOverview?.external[0];
   const apacheLabel = props.bridgeAvailable
@@ -227,7 +245,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
     ? Object.values(props.projectServers).some((s) => s.running)
     : false;
   const anyServiceRunning =
-    apacheRunning || mysqlRunning || mailRunning || anyProjectServerRunning;
+    nginxRunning || apacheRunning || mysqlRunning || mailRunning || anyProjectServerRunning;
 
   const dataRootLabel = stripVerbatimPath(
     props.dataRoot ?? props.doctor?.data_root ?? "C:\\LocalDev",
@@ -285,7 +303,8 @@ export function HomeDashboard(props: HomeDashboardProps) {
           status = "Configured";
         }
         const canOpen = Boolean(
-          srv?.running || (p.vhost_enabled && apacheRunning && p.domain_state === "Active"),
+          srv?.running ||
+            (p.vhost_enabled && (nginxRunning || apacheRunning) && p.domain_state === "Active"),
         );
         return {
           id: p.id,
@@ -418,7 +437,79 @@ export function HomeDashboard(props: HomeDashboardProps) {
 
         {/* B. Clean 3-Column Service Rows (Laragon Clarity — Zero Heavy Boxes) */}
         <section aria-label="Services" className="divide-y divide-[var(--ld-border)] border-y border-[var(--ld-border)]">
-          {/* Row 1: Apache */}
+          {/* Row 1: Nginx (bundled by default) */}
+          <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(72px,0.6fr)_minmax(110px,1fr)] items-center gap-4 py-3.5">
+            <div className="flex min-w-0 items-center gap-3">
+              {nginxReady && props.onToggleNginx ? (
+                <ToggleSwitch
+                  checked={nginxRunning}
+                  disabled={props.busy}
+                  label="Toggle Nginx Web Server"
+                  onToggle={props.onToggleNginx}
+                />
+              ) : (
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-full bg-slate-300 dark:bg-zinc-600"
+                  aria-hidden="true"
+                />
+              )}
+              <Server className="h-4 w-4 shrink-0 text-emerald-600/80 dark:text-emerald-400/80" />
+              <button
+                type="button"
+                onClick={() => props.onOpenRuntimesTab("nginx")}
+                className="truncate text-[14px] font-medium text-[var(--ld-text)] hover:text-[var(--ld-accent)] cursor-pointer"
+              >
+                {nginxLabel}
+              </button>
+              {props.showTechnicalDetails && props.stackStatus?.nginx_pid && (
+                <span className="font-mono text-[11px] text-[var(--ld-text-secondary)]">
+                  PID {props.stackStatus.nginx_pid}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 font-mono text-[13.5px] tabular-nums text-[var(--ld-text)]">
+              <span>{nginxPort}</span>
+              {nginxAutoFrom && nginxAutoFrom !== nginxPort && (
+                <span
+                  className="font-sans text-[11px] font-normal text-[var(--ld-text-secondary)]"
+                  title={`Port ${nginxAutoFrom} is used by another app, so LocalDev Studio chose ${nginxPort} automatically.`}
+                >
+                  (auto)
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-3 text-[12.5px]">
+              {!nginxReady ? (
+                <span className="text-[var(--ld-text-secondary)]">
+                  {props.bridgeAvailable ? "Not installed" : "Bundled"}
+                </span>
+              ) : nginxRunning && props.onReloadNginx ? (
+                <button
+                  type="button"
+                  disabled={props.busy}
+                  onClick={props.onReloadNginx}
+                  className="font-medium text-[var(--ld-accent)] hover:underline disabled:opacity-50 cursor-pointer"
+                >
+                  Reload
+                </button>
+              ) : (
+                <span
+                  className={
+                    nginxRunning
+                      ? "font-medium text-emerald-600 dark:text-emerald-400"
+                      : "text-[var(--ld-text-secondary)]"
+                  }
+                >
+                  {nginxRunning ? "Running" : "Stopped"}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Optional Row: Apache (only shown when user explicitly installed a managed Apache runtime) */}
+          {apacheReady && (
           <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(72px,0.6fr)_minmax(110px,1fr)] items-center gap-4 py-3.5">
             <div className="flex min-w-0 items-center gap-3">
               {apacheReady ? (
@@ -497,6 +588,7 @@ export function HomeDashboard(props: HomeDashboardProps) {
               )}
             </div>
           </div>
+          )}
 
           {/* Row 2: MySQL */}
           <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(72px,0.6fr)_minmax(110px,1fr)] items-center gap-4 py-3.5">

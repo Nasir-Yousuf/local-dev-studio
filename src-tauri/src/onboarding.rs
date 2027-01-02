@@ -10,6 +10,7 @@ use localdev_core::{
 };
 use localdev_domains::{HelperStatus, HelperStatusState, check_bundled_helper};
 use localdev_mysql::{detect_external_mysql_installations, discover_managed_mysql_installations};
+use localdev_nginx::discover_managed_nginx_installations;
 use localdev_php::{
     detect_external_php_installations, discover_managed_php_installations,
     get_composer_php_context, inspect_managed_ca_bundle,
@@ -259,6 +260,22 @@ pub fn build_runtime_readiness(
                 .unwrap_or_else(|| c.id.clone())
         });
 
+    let nginx_managed = if data_root_present {
+        discover_managed_nginx_installations(paths, db).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let nginx_incomplete = if data_root_present {
+        count_incomplete_for_kind(paths, db, RuntimeKind::Nginx)
+    } else {
+        0
+    };
+    let nginx_active = nginx_managed
+        .iter()
+        .find(|n| Some(n.id.as_str()) == settings.default_nginx_runtime_id.as_deref())
+        .or_else(|| nginx_managed.first())
+        .map(|n| format!("Nginx {}", n.version));
+
     let apache_managed = if data_root_present {
         discover_managed_apache_installations(paths, db).unwrap_or_default()
     } else {
@@ -319,6 +336,19 @@ pub fn build_runtime_readiness(
                 active_label: comp_active,
             },
             "Open Runtimes to import a verified composer.phar archive.",
+        ),
+        build_item(
+            RuntimeKind::Nginx,
+            "Nginx for Windows",
+            "Bundled web server & instant .test domains (BSD-2-Clause)",
+            true,
+            RuntimeCounts {
+                managed: nginx_managed.len(),
+                incomplete: nginx_incomplete,
+                external: 0,
+                active_label: nginx_active,
+            },
+            "Bundled Nginx auto-provisions on launch. Click Retry Setup if missing.",
         ),
         build_item(
             RuntimeKind::Apache,
@@ -530,6 +560,7 @@ pub fn complete_onboarding_impl(
     let incomplete_runtimes_count = [
         RuntimeKind::Php,
         RuntimeKind::Composer,
+        RuntimeKind::Nginx,
         RuntimeKind::Apache,
         RuntimeKind::Mysql,
     ]

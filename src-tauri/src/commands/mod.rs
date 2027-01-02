@@ -2,6 +2,7 @@ pub mod apache;
 pub mod composer;
 pub mod domains;
 pub mod mysql;
+pub mod nginx;
 pub mod onboarding;
 pub mod php;
 pub mod projects;

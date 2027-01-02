@@ -81,6 +81,8 @@ pub(crate) const ALLOWED_EXTERNAL_URLS: &[&str] = &[
     OFFICIAL_COMPOSER_HOME_URL,
     OFFICIAL_COMPOSER_DOWNLOAD_URL,
     OFFICIAL_COMPOSER_PUBKEYS_URL,
+    localdev_nginx::OFFICIAL_NGINX_HOME_URL,
+    localdev_nginx::OFFICIAL_NGINX_DOWNLOAD_URL,
     crate::phpmyadmin::OFFICIAL_PHPMYADMIN_HOME_URL,
 ];
 
@@ -294,7 +296,7 @@ pub fn run() {
                                 "localdev://bundled-error",
                                 crate::bundled::BundledErrorEvent {
                                     errors: rep.errors,
-                                    remediation: "Click Retry Setup to re-run bundled PHP, Composer, CA certificate, MySQL 8.4 LTS, and phpMyAdmin provisioning."
+                                    remediation: "Click Retry Setup to re-run bundled PHP, Composer, CA certificate, Nginx, MySQL 8.4 LTS, and phpMyAdmin provisioning."
                                         .into(),
                                 },
                             );
@@ -399,6 +401,12 @@ pub fn run() {
             commands::apache::apache_upsert_vhost,
             commands::apache::apache_set_vhost_enabled,
             commands::apache::apache_remove_vhost,
+            commands::nginx::nginx_list_installations,
+            commands::nginx::nginx_start,
+            commands::nginx::nginx_stop,
+            commands::nginx::nginx_reload,
+            commands::nginx::nginx_validate_config,
+            commands::nginx::nginx_get_logs,
             commands::domains::domain_list,
             commands::domains::domain_validate_name,
             commands::domains::domain_preview_hosts_diff,

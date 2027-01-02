@@ -39,6 +39,7 @@ import {
   getDoctorSnapshot,
   getMysqlLogs,
   getMysqlRootPassword,
+  getNginxLogs,
   getOnboardingStatus,
   getPhpMyAdminStatus,
   getProcessDiagnostics,
@@ -65,6 +66,7 @@ import {
   listMysqlDatabases,
   listMysqlInstallations,
   listMysqlUsers,
+  listNginxInstallations,
   listPhpInstallations,
   listProcesses,
   listRuntimes,
@@ -80,6 +82,7 @@ import {
   readComposerConfig,
   recoverInterruptedImports,
   reloadApache,
+  reloadNginx,
   removeApacheVhost,
   removeManagedHosts,
   removeRuntime,
@@ -96,10 +99,12 @@ import {
   setDomainIpv6,
   startApache,
   startMysql,
+  startNginx,
   startProcess,
   startStackAll,
   stopApache,
   stopMysql,
+  stopNginx,
   stopPhpMyAdmin,
   stopProcess,
   stopStackAll,
@@ -111,6 +116,7 @@ import {
   updateSettings,
   upsertApacheVhost,
   validateApacheConfig,
+  validateNginxConfig,
   validateRuntime,
   wireCaBundle,
 } from "./api/client";
@@ -158,6 +164,7 @@ import { ProcessDiagnosticsPanel } from "./features/processes/ProcessDiagnostics
 import { ApacheManagerSection } from "./features/runtimes/ApacheManagerSection";
 import { ComposerManagerSection } from "./features/runtimes/ComposerManagerSection";
 import { MysqlManagerSection } from "./features/runtimes/MysqlManagerSection";
+import { NginxManagerSection } from "./features/runtimes/NginxManagerSection";
 import { PhpManagerSection } from "./features/runtimes/PhpManagerSection";
 import { QuickSetupSection } from "./features/runtimes/QuickSetupSection";
 import { RuntimeManagerPanel } from "./features/runtimes/RuntimeManagerPanel";
@@ -184,6 +191,9 @@ import type {
   MysqlLogResult,
   MysqlOverview,
   MysqlUserInfo,
+  NginxInstallation,
+  NginxLogResult,
+  NginxValidationReport,
   OfficialVendorGuide,
   PhpMyAdminStatus,
   PhpOverview,
@@ -204,7 +214,7 @@ type NavSection =
   | "doctor"
   | "logs"
   | "settings";
-type RuntimeTab = "quick" | "php" | "composer" | "apache" | "mysql" | "import";
+type RuntimeTab = "quick" | "php" | "composer" | "nginx" | "apache" | "mysql" | "import";
 
 interface PendingAction {
   title: string;
@@ -269,6 +279,7 @@ export default function App() {
     setStackStatus,
     lastStackReport,
     setLastStackReport,
+    nginxUp,
     apacheUp,
     mysqlUp,
   } = useStackStatus(bridgeAvailable);
@@ -309,6 +320,9 @@ export default function App() {
   const [mysqlUsers, setMysqlUsers] = useState<MysqlUserInfo[]>([]);
   const [mysqlBackups, setMysqlBackups] = useState<BackupRecord[]>([]);
   const [mysqlLogs, setMysqlLogs] = useState<MysqlLogResult | null>(null);
+  const [nginxInstallations, setNginxInstallations] = useState<NginxInstallation[]>([]);
+  const [nginxValidation, setNginxValidation] = useState<NginxValidationReport | null>(null);
+  const [nginxLogs, setNginxLogs] = useState<NginxLogResult | null>(null);
   const [caBundle, setCaBundle] = useState<CaBundleInfo | null>(null);
   const [vhosts, setVhosts] = useState<VirtualHostDbRow[]>([]);
 
@@ -411,6 +425,7 @@ export default function App() {
         listProjectServers(),
         getPhpMyAdminStatus(),
         getMailCatcherStatus(),
+        listNginxInstallations(),
       ]);
 
       const doc = pick(results[0], "Doctor");
@@ -425,6 +440,7 @@ export default function App() {
       const projSrvList = pick(results[9], "Dev Servers");
       const pmaData = pick(results[10], "phpMyAdmin");
       const mailData = pick(results[11], "Mail Catcher");
+      const nginxData = pick(results[12], "Nginx");
 
       if (doc) setDoctor(doc);
       if (cfg) {
@@ -444,6 +460,7 @@ export default function App() {
       if (myData) setMysqlOverview(myData);
       if (pmaData) setPhpMyAdminStatus(pmaData);
       if (mailData) setMailCatcherStatus(mailData);
+      if (nginxData) setNginxInstallations(nginxData);
       if (projList) setHomeProjects(projList);
       if (projSrvList) {
         const srvMap: Record<string, ProjectServerStatus> = {};
@@ -696,10 +713,13 @@ export default function App() {
 
   function handleSmartStartAll() {
     if (!ensureBridge()) return;
+    const hasNginx = nginxInstallations.length > 0;
     const hasApache = Boolean(apacheOverview?.managed.length);
     const mysqlInst = mysqlOverview?.instances.find((i) => i.initialized);
     const hasMysql = Boolean(mysqlInst);
     const targetProj =
+      !hasNginx &&
+      !nginxUp &&
       activeOverviewProject &&
       !homeProjectServers[activeOverviewProject.id]?.running &&
       activeOverviewProject.php_runtime_id
@@ -714,7 +734,24 @@ export default function App() {
         const started: string[] = [];
         const errors: string[] = [];
 
-        if (hasApache && hasMysql) {
+        if (hasNginx) {
+          if (mysqlInst && !mysqlUp) {
+            try {
+              await startMysql(mysqlInst.id);
+              started.push(`MySQL (${mysqlInst.id})`);
+            } catch (e) {
+              errors.push(`MySQL: ${formatError(e)}`);
+            }
+          }
+          if (!nginxUp) {
+            try {
+              await startNginx();
+              started.push("Nginx");
+            } catch (e) {
+              errors.push(`Nginx: ${formatError(e)}`);
+            }
+          }
+        } else if (hasApache && hasMysql) {
           const rep = await startStackAll();
           setLastStackReport(rep);
           if (rep.succeeded) started.push("MySQL & Apache");
@@ -767,6 +804,7 @@ export default function App() {
           setNotice(`Started ${started.join(", ")}.`);
         } else if (errors.length === 0) {
           if (
+            hasNginx ||
             hasApache ||
             hasMysql ||
             mailCatcherStatus?.running ||
@@ -775,7 +813,7 @@ export default function App() {
             setNotice("All configured services are already running.");
           } else {
             setNotice(
-              "Nothing configured to start yet. Create a Laravel project or set up Apache/MySQL in Runtimes.",
+              "Nothing configured to start yet. Create a Laravel project or set up Nginx/MySQL in Runtimes.",
             );
           }
         }
@@ -799,6 +837,14 @@ export default function App() {
       try {
         const stopped: string[] = [];
         const errors: string[] = [];
+        if (nginxUp) {
+          try {
+            await stopNginx();
+            stopped.push("Nginx");
+          } catch (e) {
+            errors.push(`Nginx: ${formatError(e)}`);
+          }
+        }
         if (apacheUp && mysqlUp) {
           const rep = await stopStackAll();
           setLastStackReport(rep);
@@ -870,7 +916,7 @@ export default function App() {
       if (
         activeOverviewProject.vhost_enabled &&
         activeOverviewProject.effective_url &&
-        apacheUp
+        (nginxUp || apacheUp)
       ) {
         void openProjectInBrowser(activeOverviewProject.effective_url).catch((e) =>
           setError(formatError(e)),
@@ -1497,6 +1543,7 @@ export default function App() {
               composerOverview={composerOverview}
               mysqlOverview={mysqlOverview}
               apacheOverview={apacheOverview}
+              nginxInstallations={nginxInstallations}
               stackStatus={stackStatus}
               mailCatcherStatus={mailCatcherStatus}
               logs={logs}
@@ -1578,6 +1625,28 @@ export default function App() {
                 void (start ? startApache() : stopApache())
                   .then(() => {
                     setNotice(start ? "Apache started." : "Apache stopped gracefully.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onToggleNginx={(start) => {
+                setLoading(true);
+                setError(null);
+                void (start ? startNginx() : stopNginx())
+                  .then(() => {
+                    setNotice(start ? "Nginx started." : "Nginx stopped gracefully.");
+                    return refreshAll();
+                  })
+                  .catch((e) => setError(formatError(e)))
+                  .finally(() => setLoading(false));
+              }}
+              onReloadNginx={() => {
+                setLoading(true);
+                setError(null);
+                void reloadNginx()
+                  .then(() => {
+                    setNotice("Nginx configuration reloaded.");
                     return refreshAll();
                   })
                   .catch((e) => setError(formatError(e)))
@@ -1774,6 +1843,11 @@ export default function App() {
                       id: "composer",
                       label: "Composer",
                       ok: (composerOverview?.managed.length ?? 0) > 0,
+                    },
+                    {
+                      id: "nginx",
+                      label: "Nginx",
+                      ok: nginxInstallations.length > 0,
                     },
                     {
                       id: "apache",
@@ -2080,6 +2154,69 @@ export default function App() {
                 }}
               />
               )}
+              {runtimeTab === "nginx" && (
+                <NginxManagerSection
+                  installations={nginxInstallations}
+                  port={stackStatus?.nginx_port ?? settings?.nginx_port ?? 80}
+                  autoPortFrom={stackStatus?.nginx_auto_port_from ?? settings?.nginx_auto_port_from ?? null}
+                  running={nginxUp}
+                  pid={stackStatus?.nginx_pid ?? null}
+                  busy={loading}
+                  validationReport={nginxValidation}
+                  logs={nginxLogs}
+                  onStart={() => {
+                    setLoading(true);
+                    setError(null);
+                    void startNginx()
+                      .then(() => {
+                        setNotice("Nginx started.");
+                        return refreshAll();
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
+                  }}
+                  onStop={() => {
+                    setLoading(true);
+                    setError(null);
+                    void stopNginx()
+                      .then(() => {
+                        setNotice("Nginx stopped gracefully.");
+                        return refreshAll();
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
+                  }}
+                  onReload={() => {
+                    setLoading(true);
+                    setError(null);
+                    void reloadNginx()
+                      .then(() => {
+                        setNotice("Nginx configuration reloaded.");
+                        return refreshAll();
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
+                  }}
+                  onValidate={() => {
+                    setLoading(true);
+                    setError(null);
+                    void validateNginxConfig()
+                      .then((rep) => {
+                        setNginxValidation(rep);
+                        if (rep.valid) setNotice("Nginx config syntax OK.");
+                        else setError(rep.output || "Nginx config validation failed.");
+                      })
+                      .catch((e) => setError(formatError(e)))
+                      .finally(() => setLoading(false));
+                  }}
+                  onLoadLogs={(kind) => {
+                    void getNginxLogs(kind, 200)
+                      .then(setNginxLogs)
+                      .catch((e) => setError(formatError(e)));
+                  }}
+                />
+              )}
+
               {runtimeTab === "apache" && (
               <ApacheManagerSection
                 overview={apacheOverview}

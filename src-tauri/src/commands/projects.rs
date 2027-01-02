@@ -21,20 +21,27 @@ use crate::{AppState, current_paths};
 
 #[tauri::command]
 pub async fn project_list(state: State<'_, AppState>) -> Result<Vec<ProjectSummaryView>, ApiError> {
-    let (db_path, apache_port) = {
+    let (db_path, effective_web_port) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (settings, paths) = current_paths(&db)?;
-        (paths.metadata_db_path(), settings.apache_port)
+        let port = if settings.default_apache_runtime_id.is_none()
+            && settings.default_nginx_runtime_id.is_some()
+        {
+            settings.nginx_port
+        } else {
+            settings.apache_port
+        };
+        (paths.metadata_db_path(), port)
     };
     tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
         let raw_hosts = system_hosts_path()
             .ok()
             .and_then(|p| read_live_hosts_bytes(&p).ok());
-        list_project_summaries_impl(&db, apache_port, raw_hosts.as_deref())
+        list_project_summaries_impl(&db, effective_web_port, raw_hosts.as_deref())
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))?
@@ -78,6 +85,7 @@ pub async fn project_register(
     })
     .await
     .map_err(|e| ApiError::new(ErrorCode::InternalError, e.to_string()))??;
+    crate::commands::nginx::sync_nginx_if_running(&state).await;
     crate::tray::refresh_system_tray(app);
     Ok(row)
 }
@@ -87,17 +95,20 @@ pub async fn project_get_detail(
     state: State<'_, AppState>,
     project_id: String,
 ) -> Result<ProjectDetailView, ApiError> {
-    let (paths, db_path, apache_port) = {
+    let (paths, db_path, effective_web_port) = {
         let db = state
             .db
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::InternalError, "Metadata lock poisoned."))?;
         let (settings, paths) = current_paths(&db)?;
-        (
-            paths.clone(),
-            paths.metadata_db_path(),
-            settings.apache_port,
-        )
+        let port = if settings.default_apache_runtime_id.is_none()
+            && settings.default_nginx_runtime_id.is_some()
+        {
+            settings.nginx_port
+        } else {
+            settings.apache_port
+        };
+        (paths.clone(), paths.metadata_db_path(), port)
     };
     tokio::task::spawn_blocking(move || {
         let db = MetadataDb::open(&db_path).map_err(ApiError::from)?;
@@ -112,7 +123,7 @@ pub async fn project_get_detail(
             &db,
             &project_id,
             apache_info.as_ref(),
-            apache_port,
+            effective_web_port,
             raw_hosts.as_deref(),
         )
     })
@@ -203,6 +214,7 @@ pub async fn project_create(
             })
             .await;
 
+            crate::commands::nginx::sync_nginx_if_running(&state).await;
             state
                 .task_registry
                 .finish_task(&snap.id, TaskStatus::Succeeded, None, Some(&mut guard))

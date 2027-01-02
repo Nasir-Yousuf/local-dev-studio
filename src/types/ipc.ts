@@ -74,6 +74,10 @@ export interface AppSettings {
   onboarding_completed?: boolean;
   apache_auto_port_from?: number | null;
   mysql_auto_port_from?: number | null;
+  nginx_port?: number;
+  nginx_auto_port_from?: number | null;
+  default_nginx_runtime_id?: string | null;
+  auto_start_nginx?: boolean;
 }
 
 export interface PathWarnings {
@@ -183,7 +187,7 @@ export interface ProcessDiagnostics {
   transitions: StateTransition[];
 }
 
-export type RuntimeKind = "php" | "apache" | "mysql" | "composer";
+export type RuntimeKind = "php" | "apache" | "nginx" | "mysql" | "composer";
 export type RuntimeArch = "x64" | "x86";
 export type ChecksumAlgorithm = "sha256" | "sha384";
 export type DistributionSource = "official_guide" | "local_import" | "external_detected";
@@ -567,6 +571,10 @@ export interface StackStatus {
   apache_auto_port_from?: number | null;
   apache_state: string;
   apache_pid: number | null;
+  nginx_port?: number | null;
+  nginx_auto_port_from?: number | null;
+  nginx_state?: string;
+  nginx_pid?: number | null;
   any_running: boolean;
   active_services: string[];
   recovery_outcomes: RecoveryOutcome[];
@@ -1070,4 +1078,36 @@ export interface OnboardingCompleteResult {
   discovered_runtimes_count: number;
   incomplete_runtimes_count: number;
   helper: HelperStatus;
+}
+
+export interface NginxBuildInfo {
+  runtime_id: string | null;
+  install_dir: string;
+  nginx_exe: string;
+  conf_dir: string;
+  version: string;
+  valid: boolean;
+  issues: string[];
+}
+
+export interface NginxInstallation {
+  id: string;
+  version: string;
+  install_dir: string;
+  source: string;
+  is_default: boolean;
+  info: NginxBuildInfo;
+}
+
+export interface NginxValidationReport {
+  valid: boolean;
+  conf_path: string;
+  output: string;
+}
+
+export interface NginxLogResult {
+  log_kind: string;
+  file_path: string;
+  lines: string[];
+  truncated: boolean;
 }

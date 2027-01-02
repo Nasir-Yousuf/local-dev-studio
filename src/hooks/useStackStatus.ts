@@ -10,6 +10,7 @@ export function useStackStatus(bridgeAvailable: boolean) {
   const [stackStatus, setStackStatus] = useState<StackStatus | null>(null);
   const [lastStackReport, setLastStackReport] = useState<StackOperationReport | null>(null);
 
+  const nginxUp = bridgeAvailable ? isServiceRunningState(stackStatus?.nginx_state) : false;
   const apacheUp = bridgeAvailable ? isServiceRunningState(stackStatus?.apache_state) : true;
   const mysqlUp = bridgeAvailable ? isServiceRunningState(stackStatus?.mysql_state) : false;
 
@@ -18,6 +19,7 @@ export function useStackStatus(bridgeAvailable: boolean) {
     setStackStatus,
     lastStackReport,
     setLastStackReport,
+    nginxUp,
     apacheUp,
     mysqlUp,
   };

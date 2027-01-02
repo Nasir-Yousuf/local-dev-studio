@@ -254,7 +254,40 @@ pub fn system_get_doctor(state: State<'_, AppState>) -> Result<DoctorSnapshot, A
     };
 
     let data_root_path = paths.data_root();
-    let prerequisites = run_prerequisite_checks(data_root_path);
+    let mut prerequisites = run_prerequisite_checks(data_root_path);
+    let nginx_ready = std::fs::read_dir(paths.runtime_nginx_dir())
+        .ok()
+        .is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().join("nginx.exe").is_file())
+        });
+    prerequisites.push(localdev_win::PrerequisiteCheck {
+        id: "nginx_bundled".into(),
+        label: "Nginx for Windows (Bundled)".into(),
+        state: if nginx_ready {
+            localdev_win::PrerequisiteState::Ready
+        } else {
+            localdev_win::PrerequisiteState::Missing
+        },
+        detected_version: nginx_ready.then(|| "bundled".into()),
+        detail: if nginx_ready {
+            format!(
+                "Managed Nginx installed (127.0.0.1:{}{}).",
+                settings.nginx_port,
+                settings
+                    .nginx_auto_port_from
+                    .filter(|f| *f != settings.nginx_port)
+                    .map(|f| format!(" auto-shifted from {f}"))
+                    .unwrap_or_default()
+            )
+        } else {
+            "Bundled Nginx is not unpacked yet. Restart LocalDev Studio or click Retry Setup."
+                .into()
+        },
+        instructions: None,
+        official_url: Some(localdev_nginx::OFFICIAL_NGINX_DOWNLOAD_URL.into()),
+    });
     let port_conflicts = inspect_service_ports(settings.apache_port, settings.mysql_port);
 
     Ok(DoctorSnapshot {
@@ -483,6 +516,8 @@ pub async fn stack_get_status(state: State<'_, AppState>) -> Result<StackStatus,
     .await;
     status.mysql_auto_port_from = settings.mysql_auto_port_from;
     status.apache_auto_port_from = settings.apache_auto_port_from;
+    status.nginx_port = Some(settings.nginx_port);
+    status.nginx_auto_port_from = settings.nginx_auto_port_from;
     Ok(status)
 }
 

@@ -318,12 +318,13 @@ describe("Batch 2–6 New Features & Regressions", () => {
     );
 
     expect(container.querySelectorAll('button[role="switch"]').length).toBe(0);
-    expect(screen.getAllByText("External detected")).toHaveLength(2);
-    const installApacheBtn = screen.getByRole("button", { name: "Install Apache →" });
+    expect(screen.getAllByText("External detected")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Install Apache →" })).not.toBeInTheDocument();
+    const nginxBtn = screen.getByRole("button", { name: "Nginx" });
     const setupMysqlBtn = screen.getByRole("button", { name: "Setup →" });
-    fireEvent.click(installApacheBtn);
+    fireEvent.click(nginxBtn);
     fireEvent.click(setupMysqlBtn);
-    expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(1, "apache");
+    expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(1, "nginx");
     expect(onOpenRuntimesTab).toHaveBeenNthCalledWith(2, "mysql");
   });
 

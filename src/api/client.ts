@@ -40,6 +40,9 @@ import type {
   MysqlLogResult,
   MysqlOverview,
   MysqlUserInfo,
+  NginxInstallation,
+  NginxLogResult,
+  NginxValidationReport,
   OfficialVendorGuide,
   OnboardingCompleteResult,
   OnboardingStatus,
@@ -693,4 +696,31 @@ export interface BundledProvisionReport {
 
 export async function retryBundledProvision(): Promise<BundledProvisionReport> {
   return tauriInvoke<BundledProvisionReport>("bundled_retry_provision");
+}
+
+export async function listNginxInstallations(): Promise<NginxInstallation[]> {
+  return tauriInvoke<NginxInstallation[]>("nginx_list_installations");
+}
+
+export async function startNginx(): Promise<ProcessSummary> {
+  return tauriInvoke<ProcessSummary>("nginx_start");
+}
+
+export async function stopNginx(): Promise<void> {
+  return tauriInvoke<void>("nginx_stop");
+}
+
+export async function reloadNginx(): Promise<string> {
+  return tauriInvoke<string>("nginx_reload");
+}
+
+export async function validateNginxConfig(): Promise<NginxValidationReport> {
+  return tauriInvoke<NginxValidationReport>("nginx_validate_config");
+}
+
+export async function getNginxLogs(
+  logKind: "error" | "access",
+  maxLines = 200,
+): Promise<NginxLogResult> {
+  return tauriInvoke<NginxLogResult>("nginx_get_logs", { logKind, maxLines });
 }

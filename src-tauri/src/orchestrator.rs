@@ -12,6 +12,7 @@ use localdev_mysql::{
     managed_my_ini_path, map_process_state as map_mysql_state, mysql_process_id,
     start_managed_mysql, stop_managed_mysql, verify_instance_identity,
 };
+use localdev_nginx::{NGINX_PROCESS_ID, map_process_state as map_nginx_state};
 use localdev_process::{
     PersistedProcessRecord, ProcessManager, ProcessState, RecoveryOutcome, RecoveryStatus,
     verify_mysql_recovery_server, verify_persisted_identity,
@@ -52,6 +53,14 @@ pub struct StackStatus {
     pub apache_auto_port_from: Option<u16>,
     pub apache_state: String,
     pub apache_pid: Option<u32>,
+    #[serde(default)]
+    pub nginx_port: Option<u16>,
+    #[serde(default)]
+    pub nginx_auto_port_from: Option<u16>,
+    #[serde(default)]
+    pub nginx_state: String,
+    #[serde(default)]
+    pub nginx_pid: Option<u32>,
     pub any_running: bool,
     pub active_services: Vec<String>,
     pub recovery_outcomes: Vec<RecoveryOutcome>,
@@ -990,6 +999,16 @@ pub async fn build_stack_status(
         }
     }
 
+    let mut nginx_state = "NotStarted".to_string();
+    let mut nginx_pid = None;
+    if let Ok(d) = manager.diagnostics(NGINX_PROCESS_ID).await {
+        nginx_state = format!("{:?}", map_nginx_state(d.summary.state));
+        nginx_pid = d.summary.identity.as_ref().map(|i| i.pid);
+        if d.summary.state.is_active() {
+            active_services.push("Nginx Web Server".into());
+        }
+    }
+
     let any_running = !active_services.is_empty();
     StackStatus {
         mysql_instance_id: mysql_instance.as_ref().map(|(id, _)| id.clone()),
@@ -1001,6 +1020,10 @@ pub async fn build_stack_status(
         apache_auto_port_from: None,
         apache_state,
         apache_pid,
+        nginx_port: None,
+        nginx_auto_port_from: None,
+        nginx_state,
+        nginx_pid,
         any_running,
         active_services,
         recovery_outcomes,

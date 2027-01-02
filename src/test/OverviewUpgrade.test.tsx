@@ -181,6 +181,24 @@ describe("Overview Upgrade, Auto-Port Hints, 1-Click phpMyAdmin & Brand Attribut
         composerOverview={null}
         mysqlOverview={mkMysqlOverview(true)}
         apacheOverview={mkEmptyApache()}
+        nginxInstallations={[
+          {
+            id: "nginx-1.30.9",
+            version: "1.30.9",
+            install_dir: "C:\\LocalDev\\runtimes\\nginx\\nginx-1.30.9",
+            source: "managed",
+            is_default: true,
+            info: {
+              runtime_id: "nginx-1.30.9",
+              install_dir: "C:\\LocalDev\\runtimes\\nginx\\nginx-1.30.9",
+              nginx_exe: "C:\\LocalDev\\runtimes\\nginx\\nginx-1.30.9\\nginx.exe",
+              conf_dir: "C:\\LocalDev\\runtimes\\nginx\\nginx-1.30.9\\conf",
+              version: "1.30.9",
+              valid: true,
+              issues: [],
+            },
+          },
+        ]}
         stackStatus={{
           mysql_instance_id: "default",
           mysql_port: 3307,
@@ -191,8 +209,12 @@ describe("Overview Upgrade, Auto-Port Hints, 1-Click phpMyAdmin & Brand Attribut
           apache_auto_port_from: 80,
           apache_state: "NotStarted",
           apache_pid: null,
-          any_running: false,
-          active_services: [],
+          nginx_port: 8080,
+          nginx_auto_port_from: 80,
+          nginx_state: "Running",
+          nginx_pid: 4242,
+          any_running: true,
+          active_services: ["Nginx Web Server"],
           recovery_outcomes: [],
         }}
         mailCatcherStatus={{
@@ -219,6 +241,8 @@ describe("Overview Upgrade, Auto-Port Hints, 1-Click phpMyAdmin & Brand Attribut
         onOpenRuntimesTab={vi.fn()}
         onOpenDatabases={vi.fn()}
         onToggleApache={vi.fn()}
+        onToggleNginx={vi.fn()}
+        onReloadNginx={vi.fn()}
         onToggleMysql={vi.fn()}
         onToggleMailCatcher={vi.fn()}
       />,
@@ -235,9 +259,10 @@ describe("Overview Upgrade, Auto-Port Hints, 1-Click phpMyAdmin & Brand Attribut
       screen.getByRole("radio", { name: "Select epsilon as active project" }),
     ).toHaveAttribute("aria-checked", "true");
 
-    // Auto-port subtle hints and tooltips
+    // Auto-port subtle hints and tooltips (Nginx + MySQL + Mail Catcher)
     const autoBadges = screen.getAllByText("(auto)");
     expect(autoBadges).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Reload" })).toBeInTheDocument();
     expect(
       screen.getByTitle(
         "Port 3306 is used by another app, so LocalDev Studio chose 3307 automatically.",
@@ -266,9 +291,9 @@ describe("Overview Upgrade, Auto-Port Hints, 1-Click phpMyAdmin & Brand Attribut
     fireEvent.click(screen.getByRole("button", { name: "All Projects →" }));
     expect(onViewAllProjects).toHaveBeenCalledTimes(1);
 
-    // Uninstalled Apache shows Install Apache → (not a disabled switch)
-    expect(screen.getByRole("button", { name: "Install Apache →" })).toBeInTheDocument();
-    // MySQL + Mail Catcher have live working toggle switches
+    // Optional Apache is hidden when uninstalled; bundled Nginx + MySQL + Mail Catcher have live toggle switches
+    expect(screen.queryByRole("button", { name: "Install Apache →" })).not.toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Toggle Nginx Web Server" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Toggle MySQL 8.4 LTS" })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Toggle Mail Catcher" })).toBeInTheDocument();
   });
