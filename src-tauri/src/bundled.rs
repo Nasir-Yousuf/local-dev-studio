@@ -6,6 +6,7 @@ use localdev_mysql::{
     MysqlConfigSettings, apply_managed_my_ini, create_mysql_instance,
     discover_managed_mysql_installations, initialize_mysql_instance,
 };
+use localdev_nginx::{discover_managed_nginx_installations, write_managed_nginx_conf};
 use localdev_php::{
     ExtensionToggle, discover_managed_php_installations, ensure_managed_ini_from_template,
     import_ca_bundle, inspect_managed_ca_bundle, update_managed_php_ini,
@@ -181,7 +182,7 @@ pub struct BundledManifest {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BundledRuntimeItem {
-    /// `"php"`, `"composer"`, `"ca_bundle"`, `"mysql"`, or `"phpmyadmin"`.
+    /// `"php"`, `"composer"`, `"ca_bundle"`, `"nginx"`, `"mysql"`, or `"phpmyadmin"`.
     pub kind: String,
     pub id: String,
     pub version: String,
@@ -379,15 +380,16 @@ pub fn provision_bundled_runtimes_with_redactor(
         ..Default::default()
     };
 
-    // Provision in dependency order: CA -> PHP -> Composer -> MySQL -> phpMyAdmin.
+    // Provision in dependency order: CA -> PHP -> Composer -> Nginx -> MySQL -> phpMyAdmin.
     let mut items = manifest.items;
     items.sort_by_key(|it| match it.kind.as_str() {
         "ca_bundle" => 0,
         "php" => 1,
         "composer" => 2,
-        "mysql" => 3,
-        "phpmyadmin" => 4,
-        _ => 5,
+        "nginx" => 3,
+        "mysql" => 4,
+        "phpmyadmin" => 5,
+        _ => 6,
     });
 
     let total_steps = items.len().max(1);
@@ -397,6 +399,7 @@ pub fn provision_bundled_runtimes_with_redactor(
             "ca_bundle" => "Mozilla CA Bundle (cacert.pem)".to_string(),
             "php" => format!("PHP {} (NTS x64)", item.version),
             "composer" => format!("Composer {}", item.version),
+            "nginx" => format!("Nginx {}", item.version),
             "mysql" => format!("MySQL {} LTS", item.version),
             "phpmyadmin" => format!("phpMyAdmin {}", item.version),
             other => other.to_string(),
@@ -627,6 +630,96 @@ pub fn provision_bundled_runtimes_with_redactor(
                     }
                     Err(e) => {
                         let msg = format!("Bundled Composer import failed: {e}");
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "error".into(),
+                            detail: msg.clone(),
+                        });
+                        report.errors.push(msg);
+                    }
+                }
+            }
+            "nginx" => {
+                let existing = discover_managed_nginx_installations(paths, db).unwrap_or_default();
+                if !existing.is_empty() {
+                    report.skipped.push("nginx".into());
+                    on_progress(BundledProgressEvent {
+                        step: step_num,
+                        total: total_steps,
+                        label: step_label,
+                        status: "skipped".into(),
+                        detail: "Already installed.".into(),
+                    });
+                    continue;
+                }
+                let req = ImportRuntimeRequest {
+                    id: item.id.clone(),
+                    kind: RuntimeKind::Nginx,
+                    version: item.version.clone(),
+                    arch: RuntimeArch::X64,
+                    archive_path: archive_path.display().to_string(),
+                    signature_path: None,
+                    checksum_algorithm: ChecksumAlgorithm::Sha256,
+                    expected_checksum: Some(item.sha256.clone()),
+                    allow_unverified: false,
+                    required_relative_files: vec![],
+                    notes: Some(format!(
+                        "Bundled standalone archive ({}, mere aggregation)",
+                        item.license
+                    )),
+                    source: DistributionSource::OfficialGuide,
+                };
+                match import_runtime_archive(
+                    paths,
+                    db,
+                    &req,
+                    &ExtractionLimits::default(),
+                    &CancellationToken::new(),
+                ) {
+                    Ok(meta) => {
+                        let mut detail = format!("Installed Nginx {}.", meta.version);
+                        if let Ok(mut settings) = db.get_settings() {
+                            if settings.default_nginx_runtime_id.is_none() {
+                                settings.default_nginx_runtime_id = Some(meta.id.clone());
+                            }
+                            let preferred = settings.nginx_port;
+                            let fallback_start = if preferred == 80 {
+                                8080
+                            } else {
+                                preferred.saturating_add(1)
+                            };
+                            let (chosen_port, shifted_from) =
+                                localdev_win::allocate_loopback_port(preferred, fallback_start, 50)
+                                    .unwrap_or((fallback_start, Some(preferred)));
+                            settings.nginx_port = chosen_port;
+                            settings.nginx_auto_port_from = shifted_from;
+                            let _ = db.save_settings(&settings);
+                            if let Ok(installed) = discover_managed_nginx_installations(paths, db)
+                                && let Some(inst) = installed.into_iter().find(|n| n.id == meta.id)
+                            {
+                                let _ = write_managed_nginx_conf(paths, &inst.info, chosen_port);
+                            }
+                            let shift_note = shifted_from
+                                .map(|from| format!(" (auto-shifted from {from})"))
+                                .unwrap_or_default();
+                            detail = format!(
+                                "Installed Nginx {} on 127.0.0.1:{chosen_port}{shift_note}.",
+                                meta.version
+                            );
+                        }
+                        on_progress(BundledProgressEvent {
+                            step: step_num,
+                            total: total_steps,
+                            label: step_label,
+                            status: "done".into(),
+                            detail,
+                        });
+                        report.provisioned.push(format!("Nginx {}", meta.version));
+                    }
+                    Err(e) => {
+                        let msg = format!("Bundled Nginx import failed: {e}");
                         on_progress(BundledProgressEvent {
                             step: step_num,
                             total: total_steps,

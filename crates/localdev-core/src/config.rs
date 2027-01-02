@@ -8,6 +8,8 @@ use crate::paths::{DEFAULT_DATA_ROOT, validate_data_root_path};
 
 pub const DEFAULT_APACHE_PORT: u16 = 80;
 pub const SUGGESTED_ALT_APACHE_PORT: u16 = 8080;
+pub const DEFAULT_NGINX_PORT: u16 = 80;
+pub const SUGGESTED_ALT_NGINX_PORT: u16 = 8080;
 pub const DEFAULT_MYSQL_PORT: u16 = 3306;
 pub const SUGGESTED_ALT_MYSQL_PORT: u16 = 3307;
 pub const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1";
@@ -55,6 +57,18 @@ pub struct AppSettings {
     pub apache_auto_port_from: Option<u16>,
     #[serde(default)]
     pub mysql_auto_port_from: Option<u16>,
+    #[serde(default = "default_nginx_port")]
+    pub nginx_port: u16,
+    #[serde(default)]
+    pub nginx_auto_port_from: Option<u16>,
+    #[serde(default)]
+    pub default_nginx_runtime_id: Option<String>,
+    #[serde(default)]
+    pub auto_start_nginx: bool,
+}
+
+fn default_nginx_port() -> u16 {
+    DEFAULT_NGINX_PORT
 }
 
 impl Default for AppSettings {
@@ -79,6 +93,10 @@ impl Default for AppSettings {
             onboarding_completed: false,
             apache_auto_port_from: None,
             mysql_auto_port_from: None,
+            nginx_port: DEFAULT_NGINX_PORT,
+            nginx_auto_port_from: None,
+            default_nginx_runtime_id: None,
+            auto_start_nginx: false,
         }
     }
 }
@@ -106,6 +124,19 @@ impl AppSettings {
             return Err(CoreError::Validation(
                 "MySQL port must be between 1 and 65535.".into(),
             ));
+        }
+
+        if self.nginx_port == 0 {
+            return Err(CoreError::Validation(
+                "Nginx port must be between 1 and 65535.".into(),
+            ));
+        }
+
+        if self.nginx_port == self.mysql_port {
+            return Err(CoreError::Validation(format!(
+                "Nginx and MySQL cannot share the same port ({}).",
+                self.nginx_port
+            )));
         }
 
         if self.apache_port == self.mysql_port {

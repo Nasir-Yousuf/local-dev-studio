@@ -8,6 +8,7 @@ members = [
     "crates/localdev-php",
     "crates/localdev-composer",
     "crates/localdev-apache",
+    "crates/localdev-nginx",
     "crates/localdev-mysql",
     "crates/localdev-domains",
     "crates/localdev-laravel",

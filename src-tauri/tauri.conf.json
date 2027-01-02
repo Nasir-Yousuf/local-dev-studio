@@ -29,7 +29,7 @@
     "targets": ["nsis"],
     "category": "DeveloperTool",
     "shortDescription": "Lightweight Windows local development environment for PHP and Laravel",
-    "longDescription": "LocalDev Studio manages local PHP, Composer, Apache, MySQL 8.4 LTS, phpMyAdmin, and Laravel development environments on Windows x64. Uses mere aggregation for standalone bundled archives (PHP NTS x64, Composer, Mozilla cacert.pem, MySQL 8.4 LTS GPLv2, and phpMyAdmin GPLv2); Apache Lounge remains unbundled via guided official import.",
+    "longDescription": "LocalDev Studio manages local PHP, Composer, Nginx, Apache, MySQL 8.4 LTS, phpMyAdmin, and Laravel development environments on Windows x64. Uses mere aggregation for standalone bundled archives (PHP NTS x64, Composer, Mozilla cacert.pem, Nginx for Windows BSD-2-Clause, MySQL 8.4 LTS GPLv2, and phpMyAdmin GPLv2); Apache Lounge remains unbundled via guided official import.",
     "externalBin": ["binaries/localdev-helper"],
     "resources": ["bundled-runtimes/*"],
     "icon": [

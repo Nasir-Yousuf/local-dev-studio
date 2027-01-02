@@ -1,7 +1,7 @@
 # Stages verified standalone runtimes (PHP NTS x64, Composer, cacert.pem,
-# MySQL 8.4 LTS Win64, phpMyAdmin 5.2.3) into `src-tauri/bundled-runtimes/` for Tauri NSIS bundling.
-# - MySQL 8.4 LTS (GPLv2) and phpMyAdmin (GPLv2) are bundled as separate unmodified archives
-#   (mere aggregation, never linked into the MIT Rust binary).
+# Nginx for Windows, MySQL 8.4 LTS Win64, phpMyAdmin 5.2.3) into `src-tauri/bundled-runtimes/` for Tauri NSIS bundling.
+# - Nginx for Windows (BSD-2-Clause), MySQL 8.4 LTS (GPLv2), and phpMyAdmin (GPLv2) are bundled
+#   as separate unmodified archives (mere aggregation, never linked into the MIT Rust binary).
 # - Reuses existing verified local files (cache or already staged) so rebuilds stay fast/offline.
 # - Never bundles or re-hosts Apache Lounge builds.
 # - Fails closed on any SHA-256 mismatch.
@@ -62,6 +62,22 @@ $Items = @(
             "C:\LocalDev\runtimes\ca\cacert.pem",
             "C:\LocalDev\cache\downloads\cacert.pem",
             (Join-Path $env:USERPROFILE "Downloads\cacert.pem")
+        )
+    },
+    @{
+        kind     = "nginx"
+        id       = "nginx-1.30.9"
+        version  = "1.30.9"
+        arch     = "x64"
+        filename = "nginx-1.30.9.zip"
+        url      = "https://nginx.org/download/nginx-1.30.9.zip"
+        sha256   = "db2abd0f1a9fcee92a07ecaeb929a721fe40efe1171ea8cecb3317297791559a"
+        license  = "BSD-2-Clause"
+        sources  = @(
+            (Join-Path $OutDir "nginx-1.30.9.zip"),
+            "C:\LocalDev\cache\downloads\nginx-1.30.9.zip",
+            "C:\LocalDev\cache\nginx-1.30.9.zip",
+            (Join-Path $env:USERPROFILE "Downloads\nginx-1.30.9.zip")
         )
     },
     @{

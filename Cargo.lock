@@ -2207,6 +2207,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "localdev-nginx"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "localdev-core",
+ "localdev-php",
+ "localdev-process",
+ "localdev-runtime",
+ "localdev-win",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "localdev-php"
 version = "0.1.0"
 dependencies = [
@@ -2270,6 +2289,7 @@ dependencies = [
  "localdev-domains",
  "localdev-laravel",
  "localdev-mysql",
+ "localdev-nginx",
  "localdev-php",
  "localdev-process",
  "localdev-runtime",

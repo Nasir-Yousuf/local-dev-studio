@@ -18,7 +18,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
 
-const LATEST_SCHEMA_VERSION: i64 = 5;
+const LATEST_SCHEMA_VERSION: i64 = 6;
 const SETTINGS_KEY: &str = "app_settings";
 
 const MIGRATION_V1: &str = r#"
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE TABLE IF NOT EXISTS runtimes (
     id TEXT PRIMARY KEY NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('php', 'apache', 'mysql', 'composer')),
+    kind TEXT NOT NULL CHECK (kind IN ('php', 'apache', 'nginx', 'mysql', 'composer')),
     version TEXT NOT NULL,
     source TEXT NOT NULL CHECK (source IN ('managed', 'external')),
     install_path TEXT NOT NULL,
@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS mysql_instances (
 );
 
 CREATE TABLE IF NOT EXISTS services (
-    name TEXT PRIMARY KEY NOT NULL CHECK (name IN ('apache', 'mysql')),
+    name TEXT PRIMARY KEY NOT NULL CHECK (name IN ('apache', 'nginx', 'mysql')),
     desired_port INTEGER NOT NULL,
     bind_address TEXT NOT NULL,
     auto_start INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +166,58 @@ CREATE INDEX IF NOT EXISTS idx_projects_mysql_instance_id
     ON projects(mysql_instance_id);
 CREATE INDEX IF NOT EXISTS idx_projects_vhost_id
     ON projects(vhost_id);
+"#;
+
+const MIGRATION_V6_REBUILD_TABLES: &str = r#"
+CREATE TABLE runtimes_new (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('php', 'apache', 'nginx', 'mysql', 'composer')),
+    version TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('managed', 'external')),
+    install_path TEXT NOT NULL,
+    sha256 TEXT,
+    verified_at TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    metadata_json TEXT,
+    install_status TEXT NOT NULL DEFAULT 'installed',
+    verification_status TEXT NOT NULL DEFAULT 'unverified',
+    arch TEXT NOT NULL DEFAULT 'x64'
+);
+INSERT INTO runtimes_new (
+    id, kind, version, source, install_path, sha256, verified_at, is_default,
+    created_at, metadata_json, install_status, verification_status, arch
+)
+SELECT
+    id, kind, version, source, install_path, sha256, verified_at, is_default,
+    created_at, metadata_json, install_status, verification_status, arch
+FROM runtimes;
+DROP TABLE runtimes;
+ALTER TABLE runtimes_new RENAME TO runtimes;
+
+CREATE TABLE services_new (
+    name TEXT PRIMARY KEY NOT NULL CHECK (name IN ('apache', 'nginx', 'mysql')),
+    desired_port INTEGER NOT NULL,
+    bind_address TEXT NOT NULL,
+    auto_start INTEGER NOT NULL DEFAULT 0,
+    last_clean_stop_at TEXT,
+    last_pid INTEGER,
+    last_pid_start_time TEXT,
+    exe_path TEXT,
+    runtime_id TEXT,
+    config_path TEXT,
+    data_dir TEXT
+);
+INSERT INTO services_new (
+    name, desired_port, bind_address, auto_start, last_clean_stop_at, last_pid,
+    last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+)
+SELECT
+    name, desired_port, bind_address, auto_start, last_clean_stop_at, last_pid,
+    last_pid_start_time, exe_path, runtime_id, config_path, data_dir
+FROM services;
+DROP TABLE services;
+ALTER TABLE services_new RENAME TO services;
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -659,6 +711,22 @@ impl MetadataDb {
                 params![5_i64, Utc::now().to_rfc3339()],
             )?;
             tx.commit()?;
+        }
+
+        if current < 6 {
+            self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+            let mig_res = (|| -> Result<(), CoreError> {
+                let tx = self.conn.transaction()?;
+                tx.execute_batch(MIGRATION_V6_REBUILD_TABLES)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                    params![6_i64, Utc::now().to_rfc3339()],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })();
+            let _ = self.conn.pragma_update(None, "foreign_keys", "ON");
+            mig_res?;
         }
 
         Ok(())
@@ -3060,7 +3128,7 @@ mod tests {
         }
 
         let db = MetadataDb::open(&db_path).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
         assert!(db_path.with_extension("sqlite.v4.bak").exists());
 
         let legacy = db.get_project("legacy-1").unwrap().unwrap();

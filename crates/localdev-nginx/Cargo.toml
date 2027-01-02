@@ -1,0 +1,25 @@
+[package]
+name = "localdev-nginx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+localdev-core = { path = "../localdev-core" }
+localdev-win = { path = "../localdev-win" }
+localdev-process = { path = "../localdev-process" }
+localdev-runtime = { path = "../localdev-runtime" }
+localdev-php = { path = "../localdev-php" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-util.workspace = true

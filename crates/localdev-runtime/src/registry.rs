@@ -64,6 +64,7 @@ pub fn kind_base_dir(paths: &StoragePaths, kind: RuntimeKind) -> PathBuf {
     match kind {
         RuntimeKind::Php => paths.runtime_php_dir(),
         RuntimeKind::Apache => paths.runtime_apache_dir(),
+        RuntimeKind::Nginx => paths.runtime_nginx_dir(),
         RuntimeKind::Mysql => paths.runtime_mysql_dir(),
         RuntimeKind::Composer => paths.runtime_composer_dir(),
     }
@@ -255,6 +256,18 @@ pub fn import_runtime_archive(
         return Err(err);
     }
 
+    // Official Nginx for Windows ZIPs wrap contents in a single top-level directory
+    // (`nginx-1.30.9/nginx.exe`). Unwrap safely inside staging so callers always find
+    // `<install_dir>\nginx.exe` directly.
+    if format == ArchiveFormat::Zip
+        && req.kind == RuntimeKind::Nginx
+        && let Err(err) = unwrap_single_wrapper_dir(&staging_dir, Path::new("nginx.exe"), "Nginx")
+    {
+        cleanup_staging_dir(&staging_dir);
+        let _ = db.delete_runtime(&req.id);
+        return Err(err);
+    }
+
     // Validate required relative marker files inside staging (without executing anything!).
     for rel in &req.required_relative_files {
         let checked = StoragePaths::ensure_within(&staging_dir, Path::new(rel));
@@ -312,7 +325,22 @@ pub fn import_runtime_archive(
 /// directory that does (standard Oracle `mysql-8.4.x-winx64.zip` layout), safely moves that
 /// directory's entries up into `staging_dir` without escaping or overwriting anything.
 pub fn unwrap_single_mysql_wrapper_dir(staging_dir: &Path) -> Result<(), RuntimeError> {
-    if staging_dir.join("bin").join("mysqld.exe").is_file() {
+    unwrap_single_wrapper_dir(
+        staging_dir,
+        &PathBuf::from("bin").join("mysqld.exe"),
+        "MySQL",
+    )
+}
+
+/// If `staging_dir` does not directly contain `marker_rel`, and holds exactly one child
+/// directory that does (standard Oracle MySQL or nginx.org ZIP layout), safely moves that
+/// directory's entries up into `staging_dir` without escaping or overwriting anything.
+pub fn unwrap_single_wrapper_dir(
+    staging_dir: &Path,
+    marker_rel: &Path,
+    label: &str,
+) -> Result<(), RuntimeError> {
+    if staging_dir.join(marker_rel).is_file() {
         return Ok(());
     }
     let entries: Vec<PathBuf> = fs::read_dir(staging_dir)
@@ -327,11 +355,11 @@ pub fn unwrap_single_mysql_wrapper_dir(staging_dir: &Path) -> Result<(), Runtime
     }
     let wrapper = &entries[0];
     if localdev_core::paths::is_reparse_point(wrapper).unwrap_or(true) {
-        return Err(RuntimeError::SecurityViolation(
-            "Refused symlink or reparse-point wrapper directory inside MySQL archive.".into(),
-        ));
+        return Err(RuntimeError::SecurityViolation(format!(
+            "Refused symlink or reparse-point wrapper directory inside {label} archive."
+        )));
     }
-    if !wrapper.join("bin").join("mysqld.exe").is_file() {
+    if !wrapper.join(marker_rel).is_file() {
         return Ok(());
     }
 
@@ -349,17 +377,16 @@ pub fn unwrap_single_mysql_wrapper_dir(staging_dir: &Path) -> Result<(), Runtime
         };
         let dest = StoragePaths::ensure_within(staging_dir, Path::new(name))?;
         if dest == *wrapper {
-            // Rare collision if nested folder has same name as wrapper — rename wrapper aside first.
             let tmp_wrap = staging_dir.join(format!(".wrap-{}", Uuid::new_v4().simple()));
             fs::rename(wrapper, &tmp_wrap).map_err(|source| RuntimeError::Io {
                 path: wrapper.display().to_string(),
                 source,
             })?;
-            return unwrap_single_mysql_wrapper_dir(staging_dir);
+            return unwrap_single_wrapper_dir(staging_dir, marker_rel, label);
         }
         if dest.exists() {
             return Err(RuntimeError::InvalidArchive(format!(
-                "Collision while flattening MySQL archive entry '{}'.",
+                "Collision while flattening {label} archive entry '{}'.",
                 dest.display()
             )));
         }
@@ -423,6 +450,7 @@ pub fn discover_runtimes_from_disk(
     for kind in [
         RuntimeKind::Php,
         RuntimeKind::Apache,
+        RuntimeKind::Nginx,
         RuntimeKind::Mysql,
         RuntimeKind::Composer,
     ] {

@@ -9,6 +9,7 @@ pub const RUNTIME_MARKER_FILENAME: &str = ".localdev-runtime.json";
 pub enum RuntimeKind {
     Php,
     Apache,
+    Nginx,
     Mysql,
     Composer,
 }
@@ -18,6 +19,7 @@ impl RuntimeKind {
         match self {
             RuntimeKind::Php => "php",
             RuntimeKind::Apache => "apache",
+            RuntimeKind::Nginx => "nginx",
             RuntimeKind::Mysql => "mysql",
             RuntimeKind::Composer => "composer",
         }
@@ -27,6 +29,7 @@ impl RuntimeKind {
         match s {
             "php" => Some(RuntimeKind::Php),
             "apache" => Some(RuntimeKind::Apache),
+            "nginx" => Some(RuntimeKind::Nginx),
             "mysql" => Some(RuntimeKind::Mysql),
             "composer" => Some(RuntimeKind::Composer),
             _ => None,
@@ -197,6 +200,14 @@ pub fn official_vendor_guides() -> Vec<OfficialVendorGuide> {
             verification_note: "Verify SHA-256 against the official windows.php.net releases.json manifest.".into(),
         },
         OfficialVendorGuide {
+            kind: RuntimeKind::Nginx,
+            display_name: "Nginx for Windows (stable)".into(),
+            official_url: "https://nginx.org/en/download.html".into(),
+            license: "BSD-2-Clause".into(),
+            filename_hint: "nginx-1.x.y.zip".into(),
+            verification_note: "Bundled standalone archive verified by SHA-256 from nginx.org.".into(),
+        },
+        OfficialVendorGuide {
             kind: RuntimeKind::Apache,
             display_name: "Apache HTTP Server 2.4 (Win64 + mod_fcgid)".into(),
             official_url: "https://www.apachelounge.com/download/".into(),
@@ -318,6 +329,22 @@ pub fn parse_runtime_filename(filename: &str) -> Option<ParsedArchiveName> {
             .unwrap_or_else(|| "mysql-local".into());
         return Some(ParsedArchiveName {
             kind: RuntimeKind::Mysql,
+            version,
+            arch: RuntimeArch::X64,
+            suggested_id,
+            is_nts: None,
+        });
+    }
+
+    if lower.starts_with("nginx-") && lower.ends_with(".zip") {
+        let rest = lower.strip_prefix("nginx-").unwrap_or("");
+        let version = extract_leading_version(rest);
+        let suggested_id = version
+            .as_deref()
+            .map(|v| format!("nginx-{v}"))
+            .unwrap_or_else(|| "nginx-local".into());
+        return Some(ParsedArchiveName {
+            kind: RuntimeKind::Nginx,
             version,
             arch: RuntimeArch::X64,
             suggested_id,

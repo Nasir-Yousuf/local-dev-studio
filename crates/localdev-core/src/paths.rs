@@ -600,6 +600,10 @@ impl StoragePaths {
         self.runtimes_dir().join("apache")
     }
 
+    pub fn runtime_nginx_dir(&self) -> PathBuf {
+        self.runtimes_dir().join("nginx")
+    }
+
     pub fn runtime_mysql_dir(&self) -> PathBuf {
         self.runtimes_dir().join("mysql")
     }
@@ -630,6 +634,18 @@ impl StoragePaths {
 
     pub fn config_apache_custom_dir(&self) -> PathBuf {
         self.config_apache_dir().join("custom")
+    }
+
+    pub fn config_nginx_dir(&self) -> PathBuf {
+        self.config_dir().join("nginx")
+    }
+
+    pub fn config_nginx_sites_dir(&self) -> PathBuf {
+        self.config_nginx_dir().join("sites")
+    }
+
+    pub fn nginx_cache_dir(&self) -> PathBuf {
+        self.data_root.join("cache").join("nginx")
     }
 
     pub fn apache_htdocs_dir(&self) -> PathBuf {
@@ -680,6 +696,10 @@ impl StoragePaths {
         self.logs_dir().join("apache")
     }
 
+    pub fn nginx_logs_dir(&self) -> PathBuf {
+        self.logs_dir().join("nginx")
+    }
+
     pub fn mysql_logs_dir(&self) -> PathBuf {
         self.logs_dir().join("mysql")
     }
@@ -728,6 +748,7 @@ impl StoragePaths {
             self.metadata_dir.clone(),
             self.runtime_php_dir(),
             self.runtime_apache_dir(),
+            self.runtime_nginx_dir(),
             self.runtime_mysql_dir(),
             self.runtime_composer_dir(),
             self.runtime_ca_dir(),
@@ -735,8 +756,11 @@ impl StoragePaths {
             self.config_apache_dir(),
             self.config_apache_vhosts_dir(),
             self.config_apache_custom_dir(),
+            self.config_nginx_dir(),
+            self.config_nginx_sites_dir(),
             self.apache_htdocs_dir(),
             self.apache_run_dir(),
+            self.nginx_cache_dir(),
             self.config_php_dir(),
             self.config_mysql_dir(),
             self.config_composer_dir(),
@@ -745,6 +769,7 @@ impl StoragePaths {
             self.backups_hosts_dir(),
             self.app_logs_dir(),
             self.apache_logs_dir(),
+            self.nginx_logs_dir(),
             self.mysql_logs_dir(),
             self.php_logs_dir(),
             self.task_logs_dir(),
